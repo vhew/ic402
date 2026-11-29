@@ -97,6 +97,12 @@ const exampleIdl = () =>
     liftEvmPayerCooldown: IDL.Func([IDL.Nat, IDL.Text, IDL.Text], [IDL.Bool], []),
     // 2.23.2: lift a chain's gas stop (controller-only).
     liftEvmGasStop: IDL.Func([IDL.Nat], [IDL.Bool], []),
+    // 2.27.0: wait bounds on the library's read calls (controller-only).
+    setReadWaits: IDL.Func(
+      [IDL.Record({ evmSecs: IDL.Opt(IDL.Nat), ledgerSecs: IDL.Opt(IDL.Nat) })],
+      [IDL.Variant({ ok: IDL.Null, err: IDL.Text })],
+      [],
+    ),
     // 2.24.0: split payees (controller-only).
     setEvmSplitCeiling: IDL.Func(
       [IDL.Opt(IDL.Nat)],
@@ -173,6 +179,8 @@ const LogsMode = IDL.Variant({
   error: IDL.Null,
   inconsistent: IDL.Null,
 });
+// 2.27.0: the pending-nonce read once a tx has been sent (the re-read after a gas refusal).
+const NonceRereadMode = IDL.Variant({ ok: IDL.Null, error: IDL.Null, inconsistent: IDL.Null });
 const BlockTag = IDL.Variant({
   Earliest: IDL.Null,
   Safe: IDL.Null,
@@ -206,6 +214,8 @@ const mockIdl = () =>
     getLastLogsFilter: IDL.Func([], [IDL.Opt(GetLogsArgs)], ['query']),
     getLastReceiptHash: IDL.Func([], [IDL.Opt(IDL.Text)], ['query']),
     setHoldSimulations: IDL.Func([IDL.Bool], [], []),
+    setNonceRereadMode: IDL.Func([NonceRereadMode], [], []),
+    setHoldReceipts: IDL.Func([IDL.Bool], [], []),
     getSimulations: IDL.Func([], [IDL.Nat], ['query']),
     getLastSimulation: IDL.Func(
       [],
@@ -449,6 +459,51 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     expect(await example.liftEvmGasStop(CHAIN_ID)).toBe(true);
   });
 
+  // 2.27.0: only an agreed pending nonce at or below the tx's means "not sent". Fails on: the
+  // re-read's error or disagreement read as "not moved" (2.22.0-2.26.0), which answered #err.
+  it('2.27.0: InsufficientFunds and a nonce re-read that errors → maybe sent (#pending), the chain stopped', async () => {
+    if (skip) return;
+    await mock.reset();
+    await mock.setSendMode({ insufficientFunds: null });
+    await mock.setNonceRereadMode({ error: null });
+    await mock.setReceiptMode({ pendingThenConfirmed: 99n });
+    const res = await sweep();
+    expect(res).toHaveProperty('pending'); // never #err: a third provider may hold the tx
+    expect(await mock.sentTxCount()).toBe(1n);
+    expect(await example.liftEvmGasStop(CHAIN_ID)).toBe(true); // two providers did report no gas
+  });
+
+  it('2.27.0: InsufficientFunds and a nonce re-read the providers disagree on → maybe sent (#pending)', async () => {
+    if (skip) return;
+    await mock.reset();
+    await mock.setSendMode({ insufficientFunds: null });
+    await mock.setNonceRereadMode({ inconsistent: null });
+    await mock.setReceiptMode({ pendingThenConfirmed: 99n });
+    const res = await sweep();
+    expect(res).toHaveProperty('pending');
+    expect(await mock.sentTxCount()).toBe(1n);
+    expect(await example.liftEvmGasStop(CHAIN_ID)).toBe(true);
+  });
+
+  // 2.27.0 (setReadWaits): a read that times out is handled as a rejected read. Fails on: the
+  // receipt read left unbounded (it would wait out the mock's hold and answer #confirmed).
+  it('2.27.0: with an EVM read wait set, a receipt read that never answers ends the sweep as pending within seconds; sent once', async () => {
+    if (skip) return;
+    await mock.reset();
+    expect(await example.setReadWaits({ evmSecs: [2n], ledgerSecs: [] })).toHaveProperty('ok');
+    await mock.setHoldReceipts(true);
+    try {
+      const t0 = Date.now();
+      const res = await sweep();
+      expect(res).toHaveProperty('pending'); // status unknown: polled again later, never re-sent
+      expect(Date.now() - t0).toBeLessThan(40_000);
+      expect(await mock.sentTxCount()).toBe(1n);
+    } finally {
+      await mock.setHoldReceipts(false);
+      await example.setReadWaits({ evmSecs: [], ledgerSecs: [] });
+    }
+  });
+
   it('2.23.2: only a controller can lift a gas stop', async () => {
     if (skip) return;
     const stranger = Actor.createActor(exampleIdl, {
@@ -545,6 +600,39 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     const res = await postSettle(await settleBody(1000n));
     expect(res.success).toBe(false);
     expect(res.errorReason).toBe('invalid_transaction_state');
+  });
+
+  it('2.27.0: a payment whose broadcast is refused for gas while the nonce re-read fails is pending, never "nothing moved"', async () => {
+    if (skip) return;
+    await mock.reset();
+    await mock.setSendMode({ insufficientFunds: null });
+    await mock.setNonceRereadMode({ error: null });
+    await mock.setReceiptMode({ pendingThenConfirmed: 99n });
+    const res = await postSettle(await settleBody(1000n));
+    expect(res.success).toBe(false);
+    // Was invalid_transaction_state (#settlementFailed, the authorization released): the payer
+    // could pay again while a third provider still held the first transfer.
+    expect(res.errorReason).toBe('settlement_pending');
+    expect(await mock.sentTxCount()).toBe(1n);
+    expect(await example.liftEvmGasStop(CHAIN_ID)).toBe(true);
+  });
+
+  it('2.27.0: with an EVM read wait set, a simulation that never answers refuses the payment within seconds; nothing signed or sent', async () => {
+    if (skip) return;
+    await mock.reset();
+    expect(await example.setReadWaits({ evmSecs: [2n], ledgerSecs: [] })).toHaveProperty('ok');
+    await mock.setHoldSimulations(true);
+    try {
+      const t0 = Date.now();
+      const res = await postSettle(await settleBody(1000n));
+      expect(res.success).toBe(false); // unbounded, it would wait out the hold, then settle
+      expect(res.errorReason).toBe('settlement_retry'); // no answer: retry the same payment
+      expect(Date.now() - t0).toBeLessThan(40_000);
+      expect(await mock.sentTxCount()).toBe(0n);
+    } finally {
+      await mock.setHoldSimulations(false);
+      await example.setReadWaits({ evmSecs: [], ledgerSecs: [] });
+    }
   });
 
   // ── Simulate before signing; one inbound transfer in flight per payer (2.23.1) ──

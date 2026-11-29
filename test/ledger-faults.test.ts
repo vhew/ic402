@@ -140,6 +140,12 @@ const adminIdl = () =>
     recoverEscrow: IDL.Func([IDL.Text, IDL.Nat], [IDL.Variant({ ok: IDL.Nat, err: IDL.Text })], []),
     clearRefundOwed: IDL.Func([IDL.Text], [UnitResult], []),
     resolveJob: IDL.Func([IDL.Text, JobStatus], [UnitResult], []),
+    // 2.27.0: wait bounds on the library's read calls.
+    setReadWaits: IDL.Func(
+      [IDL.Record({ evmSecs: IDL.Opt(IDL.Nat), ledgerSecs: IDL.Opt(IDL.Nat) })],
+      [UnitResult],
+      [],
+    ),
   });
 
 const managementIdl = () => {
@@ -360,6 +366,55 @@ describe('ic402 ICP-ledger faults (mock ledger)', () => {
       await management.start_canister({ canister_id: Principal.fromText(mockId) });
     }
   }
+
+  // 2.27.0 (setReadWaits): with a ledger read wait, a fee query that does not answer in time is
+  // handled as a rejected one. The held query still answers later; wait for that, so the next
+  // test's held() count starts at 0.
+  async function withLedgerWait<T>(op: () => Promise<T>): Promise<{ result: T; ms: number }> {
+    expect(await admin.setReadWaits({ evmSecs: [], ledgerSecs: [2n] })).toHaveProperty('ok');
+    try {
+      await script('icrc1_fee', [{ holdThenOk: 10n }]);
+      const t0 = Date.now();
+      const result = await op();
+      return { result, ms: Date.now() - t0 };
+    } finally {
+      await admin.setReadWaits({ evmSecs: [], ledgerSecs: [] });
+      for (let i = 0; i < 300 && (await mock.held()) > 0n; i++) await sleep(100);
+    }
+  }
+
+  // Sessions' fee query (Sessions.openSession). Fails on: the Gateway not passing the ledger wait
+  // to Sessions (the open would wait out the hold, then go through).
+  it('2.27.0: with a ledger read wait set, a fee query that does not answer refuses the open within seconds; nothing moves', async () => {
+    if (skip) return;
+    const p = await newPayer();
+    await approve(p, DEPOSIT + FEE);
+    const { result, ms } = await withLedgerWait(() => openSession(p));
+    expect(String(result.err)).toContain('Ledger fee query failed before the deposit');
+    expect(ms).toBeLessThan(8_000);
+    expect(await committed('icrc2_transfer_from')).toHaveLength(0);
+    expect(await p.balance()).toBe(MINT - FEE); // the approve fee only
+    const ok = await openSession(p); // the slot is free and the allowance untouched
+    expect(ok).toHaveProperty('ok');
+    opened.push({ p, id: ok.ok.id });
+  });
+
+  // The Gateway's own fee query (settleCore's ICP branch, with ledger deduplication on). Fails on:
+  // that read left unbounded (the charge would wait out the hold, then settle).
+  it('2.27.0: with a ledger read wait set, a charge whose fee query does not answer fails within seconds; nothing charged, the payment settles later', async () => {
+    if (skip) return;
+    const p = await newPayer();
+    const sig = await searchPayment(p, 'wait');
+    const { result, ms } = await withLedgerWait(() => p.example.search('wait', [sig]));
+    // #settlementFailed ("Ledger fee query failed (nothing was charged; safe to retry)"), which
+    // search answers with a fresh challenge.
+    expect(result).toHaveProperty('paymentRequired');
+    expect(ms).toBeLessThan(8_000);
+    expect(await p.balance()).toBe(MINT - FEE);
+    expect(await log('icrc2_transfer_from')).toHaveLength(0);
+    expect(await p.example.search('wait', [sig])).toHaveProperty('ok');
+    expect((await committed('icrc2_transfer_from')).length).toBe(1);
+  });
 
   // ── session open ──
 

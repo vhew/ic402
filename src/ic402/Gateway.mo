@@ -7,6 +7,7 @@ import GrantsMod "Grants";
 import SessionsMod "Sessions";
 import Time "mo:base/Time";
 import Nat "mo:base/Nat";
+import Nat32 "mo:base/Nat32";
 import Nat64 "mo:base/Nat64";
 import Nat8 "mo:base/Nat8";
 import Int "mo:base/Int";
@@ -49,6 +50,31 @@ module {
       { tokens = refilled; lastRefill = newLastRefill; admit = false };
     };
   };
+
+  /// 2.27.0: tokenBucketStep at any rate: refills one token per whole `intervalNs` nanoseconds
+  /// elapsed since `lastRefill` (capped at `capacity`), advancing `lastRefill` only by the credited
+  /// intervals so a partial interval carries over, then admits one token if available. Unlike
+  /// tokenBucketStep it can refill slower than one token a second. `intervalNs` 0 is read as 1.
+  public func tokenBucketStepEvery(tokens : Nat, lastRefill : Int, now : Int, capacity : Nat, intervalNs : Nat) : {
+    tokens : Nat;
+    lastRefill : Int;
+    admit : Bool;
+  } {
+    let interval = Nat.max(intervalNs, 1);
+    let elapsedNs : Nat = if (now > lastRefill) { Int.abs(now - lastRefill) } else { 0 };
+    let credited : Nat = elapsedNs / interval;
+    let refilled : Nat = Nat.min(capacity, tokens + credited);
+    let newLastRefill : Int = lastRefill + credited * interval;
+    if (refilled >= 1) { { tokens = refilled - 1; lastRefill = newLastRefill; admit = true } } else {
+      { tokens = refilled; lastRefill = newLastRefill; admit = false };
+    };
+  };
+
+  /// 2.27.0: the global signature-check rate limit's defaults and bounds (setSignatureCheckRate).
+  public let DEFAULT_SIGNATURE_CHECK_BURST : Nat = 60;
+  public let DEFAULT_SIGNATURE_CHECKS_PER_MINUTE : Nat = 120;
+  public let MAX_SIGNATURE_CHECK_BURST : Nat = 10_000;
+  public let MAX_SIGNATURE_CHECKS_PER_MINUTE : Nat = 60_000;
 
   /// Pick the token being paid on `chain`: the payer-signed `asset` when present (multi-token), else
   /// the chain's FIRST configured token (legacy / single-token). Returns "" for an empty chain.
@@ -143,6 +169,21 @@ module {
   public let maintenanceCapPerMap : Nat = 10_000;
 
   /// 2.26.0: the answer when an EVM payment's server nonce is held by a different payment.
+  /// 2.27.0: the longest wait setReadWaits accepts. The IC caps a bounded-wait call at 300 seconds.
+  public let MAX_READ_WAIT_SECONDS : Nat = 300;
+
+  /// 2.27.0: validate one setReadWaits field: null, or 1 to MAX_READ_WAIT_SECONDS seconds.
+  public func readWaitSeconds(field : Text, secs : ?Nat) : { #ok : ?Nat32; #err : Text } {
+    switch (secs) {
+      case (null) { #ok(null) };
+      case (?n) {
+        if (n == 0 or n > MAX_READ_WAIT_SECONDS) {
+          #err(field # " must be null (wait for the answer) or 1 to " # Nat.toText(MAX_READ_WAIT_SECONDS) # " seconds; got " # Nat.toText(n));
+        } else { #ok(?Nat32.fromNat(n)) };
+      };
+    };
+  };
+
   public let NONCE_HELD_BY_ANOTHER_PAYMENT : Text = "This server nonce is held by another payment (a different signed authorization), so this request was refused and moved nothing. If you sent a payment with this nonce, wait for that payment's result and do not pay again until it is known; otherwise request a fresh 402 challenge.";
 
   /// 2.26.0: what a verified EVM payment hears when its server nonce is already locked, given the
@@ -209,6 +250,11 @@ module {
       case (null) { null };
     };
 
+    // 2.27.0 (setReadWaits): the wait bounds for the EVM-RPC and ledger reads, in seconds; null
+    // waits for the answer (the default). Transient, like setIcpOverHttp: re-apply at init.
+    var evmReadWait : ?Nat32 = null;
+    var ledgerReadWait : ?Nat32 = null;
+
     /// Move every EVM key in this gateway onto `derivationPath` — the outbound sender now,
     /// and the inbound recipient when `deriveEvmRecipient`/`…At` next derives it.
     ///
@@ -258,7 +304,7 @@ module {
       evmSenderInst := switch (config.ecdsaKeyName) {
         case (?keyName) {
           switch (EvmSender.EvmSenderAt(keyName, config.evmRpcCanister, derivationPath)) {
-            case (#ok(snd)) { ?snd };
+            case (#ok(snd)) { snd.setReadWait(evmReadWait); ?snd };
             case (#err(e)) { return #err(e) };
           };
         };
@@ -308,11 +354,14 @@ module {
     // NOTHING: one shared token bucket caps the TOTAL facilitator-update rate, plus a cycle floor
     // so the canister stops doing attacker-triggerable ecrecover/RPC/sign work well before it can
     // be drained toward the freezing threshold. Transient (resets full on upgrade).
-    let FACILITATOR_BUCKET_CAPACITY : Nat = 60; // burst allowance
-    let FACILITATOR_REFILL_PER_SEC : Nat = 2; // 120/min sustained, GLOBAL
     let FACILITATOR_MIN_CYCLES : Nat = 500_000_000_000; // refuse facilitator work below ~500B
-    var facilitatorTokens : Nat = 60;
+    var facilitatorTokens : Nat = DEFAULT_SIGNATURE_CHECK_BURST;
     var facilitatorLastRefill : Int = 0;
+    // 2.27.0 (setSignatureCheckRate): the burst, the sustained rate, and the interval between two
+    // tokens that rate gives. Transient, like setIcpOverHttp: re-apply at init.
+    var facilitatorBurst : Nat = DEFAULT_SIGNATURE_CHECK_BURST;
+    var facilitatorPerMinute : Nat = DEFAULT_SIGNATURE_CHECKS_PER_MINUTE;
+    var facilitatorIntervalNs : Nat = 60_000_000_000 / DEFAULT_SIGNATURE_CHECKS_PER_MINUTE;
 
     /// Pure rate-limit admission (token bucket only, NO cycle floor). SEC-0: settle, verifyPayment
     /// and openSession call this right before the signature check (~180M instructions of
@@ -320,10 +369,40 @@ module {
     /// 2.26.0: after every cheap check, so only a well-formed payment spends a token. Keyed on
     /// nothing: a flood of well-formed forgeries can still exhaust it (known residual).
     func admitRate() : { #ok; #throttled } {
-      let step = tokenBucketStep(facilitatorTokens, facilitatorLastRefill, Time.now(), FACILITATOR_BUCKET_CAPACITY, FACILITATOR_REFILL_PER_SEC);
+      let step = tokenBucketStepEvery(facilitatorTokens, facilitatorLastRefill, Time.now(), facilitatorBurst, facilitatorIntervalNs);
       facilitatorTokens := step.tokens;
       facilitatorLastRefill := step.lastRefill;
       if (step.admit) { #ok } else { #throttled };
+    };
+
+    /// 2.27.0: set the global rate limit on EVM signature checks: at most `burst` at once, then
+    /// `perMinute` a minute (one token every 60/perMinute seconds). The defaults are 60 and 120.
+    /// settle, settleToSplit, verifyPayment, EVM openSession and facilitatorAdmit share it.
+    /// - Each signature check a forged payment reaches costs about 0.4B cycles, so a flood of
+    ///   well-formed forgeries drains about perMinute x 1,440 x 0.4B cycles a day until the cycle
+    ///   floor stops payments: about 70T a day at 120 a minute, about 17T at 30.
+    /// - A lower rate also limits honest EVM payers to that rate, and it bounds the rate of the
+    ///   drain, not a daily total.
+    /// `burst` is 1 to 10,000 and `perMinute` 1 to 60,000. Lowering the burst drops any tokens
+    /// above it; raising it does not add any (they refill at the rate). Transient, like
+    /// setIcpOverHttp: call it at init and after every upgrade. On #err nothing changes.
+    public func setSignatureCheckRate(r : { burst : Nat; perMinute : Nat }) : { #ok; #err : Text } {
+      if (r.burst == 0 or r.burst > MAX_SIGNATURE_CHECK_BURST) {
+        return #err("burst must be 1 to " # Nat.toText(MAX_SIGNATURE_CHECK_BURST) # "; got " # Nat.toText(r.burst));
+      };
+      if (r.perMinute == 0 or r.perMinute > MAX_SIGNATURE_CHECKS_PER_MINUTE) {
+        return #err("perMinute must be 1 to " # Nat.toText(MAX_SIGNATURE_CHECKS_PER_MINUTE) # "; got " # Nat.toText(r.perMinute));
+      };
+      facilitatorTokens := Nat.min(facilitatorTokens, r.burst);
+      facilitatorBurst := r.burst;
+      facilitatorPerMinute := r.perMinute;
+      facilitatorIntervalNs := 60_000_000_000 / r.perMinute;
+      #ok;
+    };
+
+    /// 2.27.0: the rate limit setSignatureCheckRate set (defaults 60 and 120).
+    public func signatureCheckRate() : { burst : Nat; perMinute : Nat } {
+      { burst = facilitatorBurst; perMinute = facilitatorPerMinute };
     };
 
     /// SEC-1 gate: the cycle floor plus the global bucket. Returns #throttled when the global rate
@@ -1574,8 +1653,8 @@ module {
       // deduplication fields.
       let dedup = ledgerDedup;
       let fee : ?Nat = if (not dedup) { null } else {
-        try { ?(await ledger.icrc1_fee()) } catch (e) {
-          // A fee query moves nothing, whatever its reject code.
+        try { ?(await* Utils.ledgerFee(ledger, ledgerReadWait)) } catch (e) {
+          // A fee query moves nothing, whatever its reject code (a timed-out one included).
           nonceManager.unlock(signature.nonce);
           policy.releaseDaily(senderPrincipal, icpSpendDay, amount);
           return #settlementFailed("Ledger fee query failed (nothing was charged; safe to retry): " # Error.message(e));
@@ -2239,6 +2318,40 @@ module {
     /// so they do not advertise a rail settle refuses. OPERATOR op: restrict to controllers.
     /// Transient: re-apply at init.
     public func setIcpOverHttp(on : Bool) { icpOverHttp := on };
+
+    /// 2.27.0: bound how long each READ call this gateway makes may wait for its answer, in
+    /// seconds (1 to MAX_READ_WAIT_SECONDS); null waits for it, the default.
+    /// - `evmSecs`: the EVM-RPC reads (pending and mined nonce, fee history, receipts,
+    ///   authorizationState, the token's events, the pre-send simulation), made by the outbound
+    ///   sender for settle, session open and close, reconcile and payouts.
+    /// - `ledgerSecs`: the ledger reads (icrc1_fee, icrc1_balance_of) in settle, session open,
+    ///   close, reconcile and recovery.
+    /// A read that times out is handled exactly as a rejected read: nothing sent, outcome unknown,
+    /// or the state left as it was, depending on the path. Sends and transfers
+    /// (eth_sendRawTransaction, icrc1_transfer, icrc2_transfer_from), threshold signatures and
+    /// public-key fetches are never bounded, and neither is the fee read in a failed session
+    /// open's refund. Why bound them: one unanswered call keeps a canister from stopping, and so
+    /// from upgrading. The cost: the cycles attached to an EVM-RPC read that times out may be lost
+    /// instead of partly refunded, and a bounded-wait call can also fail when the subnet is busy.
+    /// Transient, like setIcpOverHttp: call it at init and after every upgrade. On #err nothing
+    /// changes.
+    public func setReadWaits(w : { evmSecs : ?Nat; ledgerSecs : ?Nat }) : { #ok; #err : Text } {
+      let evm = switch (readWaitSeconds("evmSecs", w.evmSecs)) { case (#ok(v)) { v }; case (#err(e)) { return #err(e) } };
+      let led = switch (readWaitSeconds("ledgerSecs", w.ledgerSecs)) { case (#ok(v)) { v }; case (#err(e)) { return #err(e) } };
+      evmReadWait := evm;
+      ledgerReadWait := led;
+      switch (evmSenderInst) { case (?snd) { snd.setReadWait(evm) }; case (null) {} };
+      sessionsMgr.setLedgerReadWait(led);
+      #ok;
+    };
+
+    /// 2.27.0: the wait bounds setReadWaits set (null: waits for the answer).
+    public func readWaits() : { evmSecs : ?Nat; ledgerSecs : ?Nat } {
+      {
+        evmSecs = switch (evmReadWait) { case (?t) { ?Nat32.toNat(t) }; case (null) { null } };
+        ledgerSecs = switch (ledgerReadWait) { case (?t) { ?Nat32.toNat(t) }; case (null) { null } };
+      };
+    };
 
     /// Whether setIcpOverHttp is on.
     public func icpOverHttpEnabled() : Bool { icpOverHttp };
