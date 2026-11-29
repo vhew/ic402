@@ -20,6 +20,7 @@ import Blob "mo:base/Blob";
 import Array "mo:base/Array";
 import SHA256 "mo:sha2/Sha256";
 import Utils "Utils";
+import LedgerReads "LedgerReads";
 import EvmAddress "EvmAddress";
 import SchnorrSigner "SchnorrSigner";
 import EvmEscrow "EvmEscrow";
@@ -1680,7 +1681,7 @@ module {
       // deduplication fields.
       let dedup = ledgerDedup;
       let fee : ?Nat = if (not dedup) { null } else {
-        try { ?(await* Utils.ledgerFee(ledger, ledgerReadWait)) } catch (e) {
+        try { ?(await* LedgerReads.fee(ledger, ledgerReadWait)) } catch (e) {
           // A fee query moves nothing, whatever its reject code (a timed-out one included).
           nonceManager.unlock(signature.nonce);
           policy.releaseDaily(senderPrincipal, icpSpendDay, amount);

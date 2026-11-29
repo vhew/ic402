@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+Patch. No behaviour change.
+
+### Fixed
+
+- **2.27.0 broke synchronous wasm tests that import `Utils`, `HttpHandler`, `Nonce`, `Grants`,
+  `EvmUtils`, `Eip712`, `EvmSplits` or `EvmEscrow`.** It put the two awaiting ledger read wrappers
+  of `setReadWaits` in `Utils.mo`. A test compiled to wasm with plain (synchronous) `mo:test`
+  (`// @testmode wasi`) cannot import a module with an await anywhere in its imports: moc refuses
+  it with M0086 "async expressions are not supported". An integrator's test of `HttpHandler` hit
+  it.
+  - The wrappers now live in `LedgerReads.mo` (`LedgerReads.fee`, `LedgerReads.balance`),
+    imported only by Gateway and Sessions. `Utils.mo` is back to its 2.26.0 content.
+  - `test/awaitfree.test.mo` is such a test: it compiles only while those modules, plus
+    `EvmRpc`, `EvmAddress`, `Ed25519`, `Policy` and `Types`, stay await-free.
+  - If you called `Utils.ledgerFee` / `Utils.ledgerBalance` (internal; `Utils` is not exported by
+    `lib.mo`), use `LedgerReads.fee` / `LedgerReads.balance`.
+
 ## v2.27.0 — 2026-11-29
 
 Minor. Three operator-facing changes on the EVM rail and the read calls, requested by EngramX
