@@ -5,6 +5,7 @@ import Escrow "Escrow";
 import EvmEscrow "EvmEscrow";
 import EvmSender "EvmSender";
 import Utils "Utils";
+import LedgerReads "LedgerReads";
 import EvmUtils "EvmUtils";
 import Eip712 "Eip712";
 import Time "mo:base/Time";
@@ -502,7 +503,7 @@ module {
       // it fails (most often a ledger stopped for an upgrade) the open is refused cleanly instead of
       // the deposit's reject parking a session. Parking is then left to the rare reject that follows
       // a fee query that succeeded.
-      try { ignore await* Utils.ledgerFee(ledger, ledgerReadWait) } catch (e) {
+      try { ignore await* LedgerReads.fee(ledger, ledgerReadWait) } catch (e) {
         sessionOpenLocks.delete(caller);
         return #err(#settlementFailed("Ledger fee query failed before the deposit (nothing moved; safe to retry): " # Error.message(e)));
       };
@@ -1199,7 +1200,7 @@ module {
       // 2.17.0: the escrow holds exactly `deposited` and icrc1_transfer takes the fee on top, so a
       // session consumed to within one fee of it can settle at most deposited − fee (settling
       // `consumed` failed on every expiry tick). The fee sizes the settle: queried first, never guessed.
-      let fee : Nat = try { await* Utils.ledgerFee(ledger, ledgerReadWait) } catch (e) {
+      let fee : Nat = try { await* LedgerReads.fee(ledger, ledgerReadWait) } catch (e) {
         session.status := #open;
         return #settlementFailed("Fee query failed (icrc1_fee): " # Error.message(e) # " — nothing moved; the session stays open and the close can be retried");
       };
@@ -1679,11 +1680,11 @@ module {
         icrc1_balance_of : (Types.Account) -> async Nat;
         icrc1_fee : () -> async Nat;
       } = actor (Principal.toText(tokenConfig.ledger));
-      let fee = try { await* Utils.ledgerFee(ledger, ledgerReadWait) } catch (e) {
+      let fee = try { await* LedgerReads.fee(ledger, ledgerReadWait) } catch (e) {
         return #err("Fee query failed (" # Error.message(e) # "); the session stays #closing — call again once the ledger is reachable");
       };
       let balance = try {
-        await* Utils.ledgerBalance(ledger, ledgerReadWait, { owner = canisterPrincipal; subaccount = ?session.subaccount });
+        await* LedgerReads.balance(ledger, ledgerReadWait, { owner = canisterPrincipal; subaccount = ?session.subaccount });
       } catch (e) {
         return #err("Escrow balance query failed (" # Error.message(e) # "); the session stays #closing — call again once the ledger is reachable");
       };
@@ -2148,7 +2149,7 @@ module {
       let ledger : Types.LedgerActor = actor (Principal.toText(ledgerP));
       // The fee this recovery pays, out of the payer's remainder. The entry's own `fee` is the close's
       // (0 for a forced session, which could not ask the ledger), so the current one is used.
-      let fee = try { await* Utils.ledgerFee(ledger, ledgerReadWait) } catch (e) {
+      let fee = try { await* LedgerReads.fee(ledger, ledgerReadWait) } catch (e) {
         return #err("Fee query failed (icrc1_fee): " # Error.message(e) # " — nothing moved; retry once the ledger is reachable");
       };
       let owed = switch (refundOwed.get(session.id)) {

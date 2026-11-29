@@ -4,7 +4,7 @@
  * setReadWaits reaches every read site, and no send. What a timed-out read does is pinned on the
  * replica (test/evm-outbound.test.ts, test/ledger-faults.test.ts) at a few sites. This source
  * check pins the rest: every EVM-RPC read in the sender goes through a read wrapper (EvmSender.mo,
- * module level) with the sender's wait, every ledger read in Gateway and Sessions through Utils
+ * module level) with the sender's wait, every ledger read in Gateway and Sessions through LedgerReads
  * with the ledger wait (one documented exception), a rebuilt sender gets the wait, and the
  * broadcast and transfers stay unbounded. A site added or edited without its wait turns this red.
  *
@@ -72,14 +72,14 @@ describe('2.27.0: read waits reach every read site', () => {
   it("Gateway's ledger fee read uses the ledger wait; no raw ledger read is left", () => {
     const g = src('Gateway.mo');
     expect(g).not.toMatch(/await ledger\.icrc1_(?:fee|balance_of)\(/);
-    const calls = [...g.matchAll(/Utils\.ledger(?:Fee|Balance)\(\s*ledger,\s*(\w+)/g)];
+    const calls = [...g.matchAll(/LedgerReads\.(?:fee|balance)\(\s*ledger,\s*(\w+)/g)];
     expect(calls.length).toBe(1);
     expect(calls[0][1]).toBe('ledgerReadWait');
   });
 
   it("Sessions' ledger reads use the ledger wait, except the failed open's refund fee (5 sites + 1)", () => {
     const s = src('Sessions.mo');
-    const calls = [...s.matchAll(/Utils\.ledger(?:Fee|Balance)\(\s*ledger,\s*(\w+)/g)];
+    const calls = [...s.matchAll(/LedgerReads\.(?:fee|balance)\(\s*ledger,\s*(\w+)/g)];
     expect(calls.length).toBe(5);
     for (const c of calls) expect(c[1]).toBe('ledgerReadWait');
     // The documented exception: its failure path guesses the fee, so it stays unbounded.
