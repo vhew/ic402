@@ -220,6 +220,7 @@ The replica-backed suites return early (green) when their fixture isn't reachabl
 | `requireForHttp(amount)` / `describeForHttp(amount)` | `requireAll` / `describeAll` for an HTTP 402 or discovery listing: the ICP entry only while `setIcpOverHttp` is on |
 | `settle(signature, expectedAmount?)` | Settle via ICRC-2 (ICP) or HTTPS outcall (EVM); `expectedAmount` binds the on-chain amount on the facilitator path. Candid endpoints: use `settleFrom(msg.caller, …)`, which refuses an ICP payment the caller does not make |
 | `verifyPayment(signature, expectedAmount, payTo, asset)` | Off-chain x402 verify verdict (`{isValid, invalidReason?, payer?}`) — no nonce, no broadcast, EVM only |
+| `precheckEvmPayment(signature, expectedAmount, split)` | 2.26.0: the cheap checks `settle` makes before the signature (no signature, no rate token), as a pure `#ok` / `#err(reason)` — fits `system func inspect`, to drop malformed EVM payments before they execute (`settle` checks everything again) |
 | `offerSession(intent)` | Create session offer |
 | `openSession(...)` | Deposit escrow, create session |
 | `consumeVoucherFromAtLeast(msg.caller, voucher, minDelta)` | `consumeVoucherFrom` with the per‑call price enforced: a voucher raising `cumulativeAmount` by less than `minDelta` is refused (`#policyDenied`) and consumes nothing |

@@ -204,18 +204,20 @@ module {
     // Recovered via reconcileEvmDeposit (refund-on-confirm). A deposit still pending across an
     // upgrade is dropped from the tracker, but its tx hash is in the #settlementPending error for a
     // manual sweepEvm.
-    // 2.22.0: authNonce (transient record only) lets reconcileEvmDeposit read the authorization's state.
-    type PendingEvmDeposit = { payer : Principal; payerEvmAddress : Text; chainId : Nat; token : Text; amount : Nat; createdAt : Int; authNonce : Blob };
+    // 2.22.0: authNonce (transient record only) lets reconcileEvmDeposit read the authorization's state;
+    // payee, the authorization's signed `to`, lets it read the token's events after a revert.
+    type PendingEvmDeposit = { payer : Principal; payerEvmAddress : Text; chainId : Nat; token : Text; amount : Nat; createdAt : Int; authNonce : Blob; payee : Text };
     let pendingEvmDeposits = HashMap.HashMap<Text, PendingEvmDeposit>(8, Text.equal, Text.hash);
     // M8: when true, openEvmSession rejects new inbound deposits so the tracker can drain to 0
     // before an upgrade. Transient — resets to false after upgrade (nothing is pending post-upgrade).
     var drainMode : Bool = false;
 
-    // SEC-0 (round 2): GLOBAL rate-limit hook for the expensive ecRecover in openEvmSession. The
+    // SEC-0 (round 2): GLOBAL rate-limit hook for the signature check in openEvmSession. The
     // Gateway injects its own admitRate (the caller-agnostic token bucket shared with settle/
     // verifyPayment); defaults to a no-op so unit tests constructing Sessions directly are unaffected.
+    // 2.26.0: taken right before the signature check, after every cheap check.
     var admitRateFn : () -> { #ok; #throttled } = func() : { #ok; #throttled } { #ok };
-    /// Wire the global rate-limit gate for openEvmSession's ecRecover (injected by the Gateway).
+    /// Wire the global rate-limit gate for openEvmSession's signature check (injected by the Gateway).
     public func setAdmitRate(f : () -> { #ok; #throttled }) { admitRateFn := f };
 
     // 2.22.0 (E3): where every EVM path here gets its sender — read at each use, never captured.
@@ -725,19 +727,6 @@ module {
         return #err(#invalidSignature("Unsupported asset " # tokenAddr # " on chain " # Nat.toText(chainId) # " — not in the chain's configured token list (it may have been removed via setEvmChains); request a fresh session intent"));
       };
 
-      // SEC-0 (round 2): rate-limit the expensive ecRecover in verifyAuthorization below behind the
-      // GLOBAL token bucket. openEvmSession is a public, unauthenticated entry callable with a forged
-      // EIP-3009; its per-caller policy limit is mintable (fresh principals), so without this the
-      // unmetered-ecRecover cycle-DoS is reachable on the session rail (the settle/verifyPayment gate
-      // alone did not cover it). admitRateFn is injected by the Gateway (no-op default for unit tests).
-      switch (admitRateFn()) {
-        case (#ok) {};
-        case (#throttled) {
-          sessionOpenLocks.delete(caller);
-          return #err(#policyDenied("Rate limited: global facilitator admission bucket exhausted (shared across settle/verify/session-open). Transient — retry with backoff; heavy /verify traffic can starve settlement."));
-        };
-      };
-
       // SEC-0 (round 2): validate the Ed25519 session public key HERE — before the on-chain deposit
       // and the escrow allocation below — so an invalid key fails cheaply WITHOUT pulling funds or
       // leaking an escrow allocation. The old placement validated AFTER allocate(), which (under a
@@ -754,6 +743,16 @@ module {
         return #err(#invalidSignature("Public key must be a 32-byte Ed25519 key, not a small-order point (anyone can sign as one)"));
       };
 
+      // SEC-0 (round 2): the Gateway's global bucket meters the signature check below (~180M
+      // instructions). 2.26.0: taken only here, after every cheap check, so a malformed open costs
+      // no token. admitRateFn is injected by the Gateway (no-op default for unit tests).
+      switch (admitRateFn()) {
+        case (#ok) {};
+        case (#throttled) {
+          sessionOpenLocks.delete(caller);
+          return #err(#policyDenied("Rate limited: global facilitator admission bucket exhausted (shared across settle/verify/session-open). Transient — retry with backoff; heavy /verify traffic can starve settlement."));
+        };
+      };
       let verified = Eip712.verifyAuthorization(
         chainId, EvmUtils.hexToBytes(tokenAddr),
         fromBytes, EvmUtils.hexToBytes(authz.to),
@@ -873,8 +872,9 @@ module {
             // H3: no session — release the reservation. 2.22.0 (E7): THIS tx reverting does not mean
             // the deposit did not arrive: anyone can submit the authorization, so another tx may have
             // executed it first. Ask the token before answering. 2.23.1: it passed the simulation and
-            // reverted on chain — hold the payer now, and cool it down for the hour below unless
-            // another transaction executed the authorization (#used) (PayerGuard.coolDown).
+            // reverted on chain — hold the payer now, and cool it down for the hour below unless the
+            // authorization reads used and its events do not show the payer cancelled it
+            // (PayerGuard.coolDown).
             sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.UNCONFIRMED_HOLD_SECONDS);
             ignore evmEscrowManager.deallocate(sessionId);
             sessionOpenLocks.delete(caller);
@@ -888,7 +888,26 @@ module {
               return #err(#settlementFailed("EVM deposit reverted on-chain (tx " # depositTxHash # ") with the authorization unused: no funds moved. Payments from this payer are refused for an hour."));
             };
               case (#used) {
-                return #err(#settlementPending("EVM deposit tx " # depositTxHash # " reverted, but the deposit authorization is already used on chain: another transaction executed it (anyone can submit it) or the payer cancelled it. The deposit may be in the canister's pool; no session was created. Payments from this payer are refused for 5 minutes. Do NOT re-sign — the operator checks the chain for payer " # authz.from # "'s authorization and returns the deposit (sweepEvm) if it arrived."));
+                // Executed by another transaction, or cancelled by the payer: the token's events
+                // tell which (EvmSender.authorizationOutcome). A rejected read is #unknown.
+                let outcome = try {
+                  await sender.authorizationOutcome(chainId, intent.token, fromBytes, EvmUtils.hexToBytes(authz.to), authz.value, authNonceBytes, depositTxHash);
+                } catch (e) { #unknown(Error.message(e)) };
+                switch (outcome) {
+                  case (#cancelled) {
+                    // Definite: a cancelled authorization can never execute — as the #unused arm.
+                    sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.REVERT_COOLDOWN_SECONDS);
+                    return #err(#settlementFailed("EVM deposit reverted on-chain (tx " # depositTxHash # ") and the payer cancelled the deposit authorization on chain (AuthorizationCanceled): no funds moved. Payments from this payer are refused for an hour."));
+                  };
+                  case (#executed) {
+                    return #err(#settlementPending("EVM deposit tx " # depositTxHash # " reverted because another transaction had already executed the deposit authorization (anyone can submit it): the deposit ARRIVED through that transaction — " # Nat.toText(authz.value) # " is in the canister's EVM address " # authz.to # " — but no session was created and the deposit is not tracked. The operator returns it to payer " # authz.from # " (sweepEvm); do not open a session on it as well. Payments from this payer are refused for 5 minutes. Do NOT re-sign."));
+                  };
+                  case (#unknown(e)) {
+                    // 2.26.0: an hour, as in Gateway.settleCore (a copier's execution now reads #executed).
+                    sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.REVERT_COOLDOWN_SECONDS);
+                    return #err(#settlementPending("EVM deposit tx " # depositTxHash # " reverted, but the deposit authorization is already used on chain: another transaction executed it (anyone can submit it) or the payer cancelled it, and the token's events could not tell which (" # e # "). The deposit may be in the canister's pool; no session was created. Payments from this payer are refused for an hour. Do NOT re-sign — the operator checks the chain for payer " # authz.from # "'s authorization and returns the deposit (sweepEvm) if it arrived."));
+                  };
+                };
               };
               case (#unknown(e)) {
                 sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.REVERT_COOLDOWN_SECONDS);
@@ -902,7 +921,7 @@ module {
             // instead of stranding unattributed in the shared pool.
             sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.UNCONFIRMED_HOLD_SECONDS); // 2.23.1
             ignore evmEscrowManager.deallocate(sessionId);
-            pendingEvmDeposits.put(depositTxHash, { payer = caller; payerEvmAddress = authz.from; chainId; token = intent.token; amount = deposit; createdAt = Time.now(); authNonce = authz.nonce });
+            pendingEvmDeposits.put(depositTxHash, { payer = caller; payerEvmAddress = authz.from; chainId; token = intent.token; amount = deposit; createdAt = Time.now(); authNonce = authz.nonce; payee = authz.to });
             sessionOpenLocks.delete(caller);
             return #err(#settlementPending("EVM deposit broadcast but not yet confirmed (tx " # depositTxHash # ") — no session was created. If the tx mines, the deposit lands in the shared pool: call reconcileEvmDeposit with this tx hash to refund it, then open a new session (payments from this payer are refused for 5 minutes meanwhile). Do not re-sign the same authorization."));
           };
@@ -910,7 +929,7 @@ module {
             // H3: release reservation. M8: track for reconcile (see #pending).
             sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.UNCONFIRMED_HOLD_SECONDS); // 2.23.1
             ignore evmEscrowManager.deallocate(sessionId);
-            pendingEvmDeposits.put(depositTxHash, { payer = caller; payerEvmAddress = authz.from; chainId; token = intent.token; amount = deposit; createdAt = Time.now(); authNonce = authz.nonce });
+            pendingEvmDeposits.put(depositTxHash, { payer = caller; payerEvmAddress = authz.from; chainId; token = intent.token; amount = deposit; createdAt = Time.now(); authNonce = authz.nonce; payee = authz.to });
             sessionOpenLocks.delete(caller);
             return #err(#settlementPending("EVM deposit broadcast; confirmation unavailable: " # e # " (tx " # depositTxHash # ") — no session was created; the deposit is tracked. Retry reconcileEvmDeposit with this tx hash once the RPC recovers (refund-on-confirm). Payments from this payer are refused for 5 minutes meanwhile."));
           };
@@ -1718,11 +1737,13 @@ module {
     /// M8: reconcile a tracked pending inbound deposit. Polls the deposit tx receipt; on a mined
     /// status==1 (the deposit landed in the shared pool) it REFUNDS the amount to the payer's EVM
     /// address; on a mined revert it drops the entry only while the deposit's authorization reads
-    /// unused (another tx may have executed it, and the deposit arrived); otherwise leaves it for a
-    /// later retry. The entry is claimed synchronously before the first await so two concurrent
-    /// reconciles of the same tx can't double-refund. A rejected receipt or authorization read puts
-    /// it back; a rejected refund send, or a refund signed but refused for gas, does not (the refund
-    /// may have gone out). Controller-gated by the consumer.
+    /// unused, or reads used and the token's events show the payer cancelled it (another tx may
+    /// have executed it, and the deposit arrived); otherwise leaves it for a later retry. A receipt
+    /// read that could not read the chain is #err (the entry is kept), not #stillPending. The entry
+    /// is claimed synchronously before the first await so two concurrent reconciles of the same tx
+    /// can't double-refund. A rejected receipt, authorization or event read puts it back; a rejected
+    /// refund send, or a refund signed but refused for gas, does not (the refund may have gone out).
+    /// Controller-gated by the consumer.
     public func reconcileEvmDeposit(txHash : Text) : async { #refunded : Text; #reverted; #stillPending; #notFound; #err : Text } {
       let dep = switch (pendingEvmDeposits.get(txHash)) { case (?d) { d }; case (null) { return #notFound } };
       let sender = switch (evmSenderSource()) { case (?s) { s }; case (null) { return #err("EVM sender not configured") } };
@@ -1779,8 +1800,22 @@ module {
           switch (await* authState()) {
             case (#unused) { #reverted }; // nothing landed; stays dropped
             case (#used) {
-              pendingEvmDeposits.put(txHash, dep);
-              #err("deposit tx reverted, but its authorization is used on chain: another transaction executed it (the deposit may have arrived) or the payer cancelled it — verify on chain and, if the deposit arrived, return it with sweepEvm");
+              // Executed by another transaction, or cancelled by the payer: the token's events
+              // tell which (EvmSender.authorizationOutcome). A rejected read is #unknown.
+              let outcome = try {
+                await sender.authorizationOutcome(dep.chainId, dep.token, EvmUtils.hexToBytes(dep.payerEvmAddress), EvmUtils.hexToBytes(dep.payee), dep.amount, Blob.toArray(dep.authNonce), txHash);
+              } catch (e) { #unknown(Error.message(e)) };
+              switch (outcome) {
+                case (#cancelled) { #reverted }; // a cancelled authorization never executes: nothing landed; stays dropped
+                case (#executed) {
+                  pendingEvmDeposits.put(txHash, dep);
+                  #err("deposit tx reverted because another transaction had already executed its authorization: the deposit ARRIVED through that transaction (" # Nat.toText(dep.amount) # " is in the canister's EVM address " # dep.payee # "). Return it to " # dep.payerEvmAddress # " with sweepEvm; the entry is kept, and keeps answering this way until an upgrade wipes the tracker");
+                };
+                case (#unknown(e)) {
+                  pendingEvmDeposits.put(txHash, dep);
+                  #err("deposit tx reverted, but its authorization is used on chain: another transaction executed it (the deposit may have arrived) or the payer cancelled it, and the token's events could not tell which (" # e # ") — verify on chain and, if the deposit arrived, return it with sweepEvm");
+                };
+              };
             };
             case (#unknown(e)) {
               pendingEvmDeposits.put(txHash, dep);

@@ -140,6 +140,13 @@ line-by-line state.
   AND the EVM session-open path now run the global token bucket (`admitRate`) before the ecrecover —
   the gate moved INSIDE `settle`/`verifyPayment`/`openEvmSession`, so it no longer depends on the
   consumer. (`canister_inspect_message` to bound ingress remains an optional future nicety.)
+  **2.26.0:** the token was taken before any check, so malformed payments, free to send, emptied
+  the bucket and refused every honest EVM payer while they lasted. It is now taken right before the
+  signature check (~180M instructions, measured), after every cheap check. A flood of well-formed
+  forgeries can still exhaust it (residual until the signature check is cheaper). The cycle floor
+  (`cyclesBelowFloor`) now sits before every paid route in the example (HTTP and Candid), and
+  `Gateway.precheckEvmPayment` (cheap checks, fits `inspect`) drops malformed payments before they
+  execute.
 - [x] **SEC-2 — DONE (v2.2.2).** `getFeeData`'s `#Inconsistent` fold took the **MAX** base fee, so
   one hostile/outlier provider could report an extreme fee, make the gas reservation unpayable, and
   grief-park every EVM close/settle. Now it folds to the ROBUST **lower-median** via the pure,

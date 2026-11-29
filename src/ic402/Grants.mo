@@ -49,6 +49,15 @@ module {
     /// loadStable). Once true it stays true.
     public func grantsReady() : Bool { hmacSeedInitialized };
 
+    /// 2.26.0: a secret derived from the HMAC seed for another purpose, named by `purpose`:
+    /// sha256(purpose ++ seed). Null until the seed is set. Domain-separated by the purpose, so it
+    /// reveals nothing about the grant key.
+    public func derivedSecret(purpose : Text) : ?Blob {
+      if (not hmacSeedInitialized) { return null };
+      let input = Array.append(Blob.toArray(Text.encodeUtf8(purpose)), Utils.natToBytesBE(hmacSeed));
+      ?SHA256.fromArray(#sha256, input);
+    };
+
     /// Initialize HMAC seed from randomness. Call once on first deployment.
     /// Returns true if the seed was initialized, false if already set (from stable state or prior call).
     public func initHmacSeed(randomBlob : Blob) : Bool {

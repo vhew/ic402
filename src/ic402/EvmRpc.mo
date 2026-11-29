@@ -276,6 +276,37 @@ module {
     #Inconsistent : [(RpcService, CallResult)];
   };
 
+  // ── eth_getLogs (reads a token's EIP-3009 events after a reverted transfer: was the authorization cancelled, or executed by another transaction?) ──
+
+  /// One topic position of an eth_getLogs filter: a log matches when its topic there is any of
+  /// these 32-byte hex values. Mirror of evm_rpc.did's `Topic = vec text`.
+  public type Topic = [Text];
+
+  /// Arguments for eth_getLogs — mirror of evm_rpc.did's GetLogsArgs.
+  public type GetLogsArgs = {
+    fromBlock : ?BlockTag;
+    toBlock : ?BlockTag;
+    addresses : [Text];
+    topics : ?[Topic];
+  };
+
+  /// eth_getLogs config — mirror of evm_rpc.did's GetLogsRpcConfig: RpcConfig plus
+  /// `maxBlockRange`, the widest range of blocks the canister lets one call ask for (default 500).
+  public type GetLogsRpcConfig = {
+    responseSizeEstimate : ?Nat64;
+    responseConsensus : ?ConsensusStrategy;
+    maxBlockRange : ?Nat32;
+  };
+
+  /// Result of a single-provider eth_getLogs.
+  public type GetLogsResult = { #Ok : [LogEntry]; #Err : RpcError };
+
+  /// Multi-provider consensus result for eth_getLogs.
+  public type MultiGetLogsResult = {
+    #Consistent : GetLogsResult;
+    #Inconsistent : [(RpcService, GetLogsResult)];
+  };
+
   // ═══════════════════════════════════════════════════════════════════════
   // Actor interface
   // ═══════════════════════════════════════════════════════════════════════
@@ -287,6 +318,7 @@ module {
     eth_sendRawTransaction : (RpcServices, ?RpcConfig, Text) -> async MultiSendRawTransactionResult;
     eth_feeHistory : (RpcServices, ?RpcConfig, FeeHistoryArgs) -> async MultiFeeHistoryResult;
     eth_call : (RpcServices, ?RpcConfig, CallArgs) -> async MultiCallResult;
+    eth_getLogs : (RpcServices, ?GetLogsRpcConfig, GetLogsArgs) -> async MultiGetLogsResult;
   };
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -431,6 +463,15 @@ module {
       case (_) { null };
     };
     ?{ responseSizeEstimate = null; responseConsensus = ?#Threshold({ total; min = 2 }) };
+  };
+
+  /// consensusConfig for eth_getLogs, whose config type also carries `maxBlockRange`. Left at the
+  /// canister's default (500 blocks), which callers stay within.
+  public func logsConsensusConfig(services : RpcServices) : ?GetLogsRpcConfig {
+    switch (consensusConfig(services)) {
+      case (?c) { ?{ responseSizeEstimate = c.responseSizeEstimate; responseConsensus = c.responseConsensus; maxBlockRange = null } };
+      case (null) { null };
+    };
   };
 
   /// Format an RpcError as human-readable text.

@@ -38,6 +38,7 @@ type TransactionReceipt =
    transactionHash: text;
    transactionIndex: nat;
  };
+type Topic = vec text;
 type SimulationMode = 
  variant {
    error;
@@ -147,6 +148,14 @@ type MultiGetTransactionCountResult =
                        GetTransactionCountResult;
                      };
  };
+type MultiGetLogsResult = 
+ variant {
+   Consistent: GetLogsResult;
+   Inconsistent: vec record {
+                       RpcService;
+                       GetLogsResult;
+                     };
+ };
 type MultiFeeHistoryResult = 
  variant {
    Consistent: FeeHistoryResult;
@@ -181,6 +190,14 @@ type MockCallResult =
                        CallResult;
                      };
    MockUndecodable;
+ };
+type LogsMode = 
+ variant {
+   cancelled;
+   error;
+   executed: nat;
+   inconsistent;
+   none;
  };
 type LogEntry = 
  record {
@@ -234,6 +251,24 @@ type GetTransactionCountArgs =
  record {
    address: text;
    block: BlockTag;
+ };
+type GetLogsRpcConfig = 
+ record {
+   maxBlockRange: opt nat32;
+   responseConsensus: opt ConsensusStrategy;
+   responseSizeEstimate: opt nat64;
+ };
+type GetLogsResult = 
+ variant {
+   Err: RpcError;
+   Ok: vec LogEntry;
+ };
+type GetLogsArgs = 
+ record {
+   addresses: vec text;
+   fromBlock: opt BlockTag;
+   toBlock: opt BlockTag;
+   topics: opt vec Topic;
  };
 type FeeMode = 
  variant {
@@ -365,6 +400,16 @@ type AccessListEntry =
 ///                                            does not answer, so its caller stays in flight
 ///                                            (holding its payer slot) until set false (or
 ///                                            a minute passes)
+///   setLogsMode(#none | #cancelled | #executed v | #error | #inconsistent)
+///                                            the eth_getLogs answer (the token's EIP-3009 events,
+///                                            read after a reverted transfer whose authorization
+///                                            reads used). #none (default): no log matches.
+///                                            #cancelled: one AuthorizationCanceled for the filter's
+///                                            (authorizer, nonce). #executed v: AuthorizationUsed,
+///                                            then a Transfer of v from the authorizer to the
+///                                            filter's payee at the next log index of the same tx.
+///                                            #error: every provider errors. #inconsistent: one
+///                                            provider finds nothing, one the cancellation
 ///   setReceiptMode(#undecodable), setSendMode(#undecodable), setAuthStateMode(#undecodable)
 ///                                            answer with a value outside the EVM-RPC interface
 ///                                            (#MockUndecodable). The canister cannot decode it,
@@ -385,6 +430,8 @@ service : {
    (MockCallResult);
   eth_feeHistory: (services: RpcServices, config: opt RpcConfig, _args:
    FeeHistoryArgs) -> (MultiFeeHistoryResult);
+  eth_getLogs: (services: RpcServices, config: opt GetLogsRpcConfig, args:
+   GetLogsArgs) -> (MultiGetLogsResult);
   eth_getTransactionCount: (services: RpcServices, config: opt RpcConfig,
    args: GetTransactionCountArgs) -> (MultiGetTransactionCountResult);
   eth_getTransactionReceipt: (services: RpcServices, config: opt RpcConfig,
@@ -392,6 +439,8 @@ service : {
   eth_sendRawTransaction: (services: RpcServices, config: opt RpcConfig,
    rawTx: text) -> (MockSendResult);
   getEthCalls: () -> (nat) query;
+  getLastLogsFilter: () -> (opt GetLogsArgs) query;
+  getLastReceiptHash: () -> (opt text) query;
   getLastSimulation: () ->
    (opt record {
           from: opt text;
@@ -399,6 +448,7 @@ service : {
           input: text;
           to: opt text;
         }) query;
+  getLogsCalls: () -> (nat) query;
   getReceiptPolls: () -> (nat) query;
   getSentTxs: () -> (vec text) query;
   getSimulations: () -> (nat) query;
@@ -409,6 +459,7 @@ service : {
   setFeeMode: (m: FeeMode) -> ();
   setHoldSimulations: (b: bool) -> ();
   setLatestNonce: (n: nat) -> ();
+  setLogsMode: (m: LogsMode) -> ();
   setPendingNonce: (n: opt nat) -> ();
   setReceiptMode: (m: ReceiptMode) -> ();
   setSendMode: (m: SendMode) -> ();

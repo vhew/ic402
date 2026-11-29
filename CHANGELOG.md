@@ -1,5 +1,144 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **A server nonce's lock now belongs to one payment.** When a settle found an EVM payment's
+  server nonce locked, it answered before reading the payment. Once the lock's outcome was
+  unknown, every request naming that nonce got `#settlementPending` ("do NOT pay again"),
+  whatever payment it carried. While the lock was in flight, so did any request that merely
+  *claimed* the holder's `from`. The lock then lasted until 10,000 nonces had been issued, and
+  nonces were sha256(principal, counter), so anyone could compute the ones around their own.
+  Integrators must treat `#settlementPending` as "maybe paid", so free requests could create
+  ghost pending sales. Advisory GHSA-wprr-h7f8-pcgc (high) covers this and the entries below;
+  reported by EngramX's adversarial review.
+  - An EVM payment's server nonce is now read first (`Nonce.peek`) and locked only after the
+    payment's signature verifies, in the same message. A payment that fails any check before
+    then leaves the nonce untouched.
+  - The lock records its payment: the authorization's `from` and its 32-byte nonce
+    (`chargePaymentKey`). A locked nonce answers `#settlementPending` only to that same payment.
+    Any other payment gets `#policyDenied(Gateway.NONCE_HELD_BY_ANOTHER_PAYMENT)` and moves
+    nothing (`Gateway.serverNonceLockedAnswer`).
+  - A lock that ended unknown and records its payment is kept for 24 hours past the nonce's
+    expiry, so the same payment's re-send keeps hearing `#settlementPending`. A lock restored by
+    an upgrade has no recorded holder (holders are transient): it answers `#settlementPending` as
+    before, until its nonce expires (default 5 minutes), and reads as expired after that, even
+    before the clean-up runs. (Nonces issued before 2.26.0 were predictable.)
+  - On the ICP path, a request naming a nonce an EVM payment is bound to is refused as expired
+    before the lock is read, rather than told pending.
+  - A payment whose nonce is already locked skips only the checks that depend on the time or on
+    state the operator can change (the validity window, policy, the split ceiling), and must still
+    verify. So the same payment re-sent minutes later still hears `#settlementPending`, not "sign
+    a new one". `precheckEvmPayment` does the same.
+  - ICP is unchanged: its nonce is still locked before the ledger call, and `settleFrom`'s payer
+    is the authenticated caller. ICP over HTTP stays opt-in (`setIcpOverHttp`, 2.25.0).
+- **The global rate bucket is taken right before the EVM signature check, not first.** `settle`,
+  `verifyPayment` and EVM `openSession` took a token from one global bucket (60, +2 per second,
+  keyed on nothing) before any check. Malformed payments, free to send, emptied it, and every
+  honest EVM payer was refused "Rate limited" while they lasted. The token is now taken only after
+  every cheap check (fields, validity window, recipient, price, chain and token, the session key),
+  immediately before the signature check. A malformed payment spends none.
+  - The bucket stays: the signature check (pure-Motoko `ecRecover`) costs about **180M
+    instructions** (measured 2026-11-29; the costs table said under 10M), so unmetered it would
+    let anyone drain the canister's cycles.
+  - **Known residual:** a flood of well-formed forged payments still empties the bucket while it
+    lasts, and honest EVM payers then wait. The fix is a much cheaper signature check (tracked).
+  - Apply the cycle floor (`cyclesBelowFloor`) before every payment you check, HTTP route or
+    Candid method. The example now does this on all of its paid routes (503, or `#error` / `#err`
+    "low on cycles"; nothing charged); before, only `/verify` and `/settle` had it.
+- **`Gateway.precheckEvmPayment(signature, expectedAmount, split)`**: the cheap checks `settle`
+  makes before the signature (network, fields, validity window, recipient or split, price, chain
+  and token), as a pure function returning `#ok` or `#err(reason)`. It takes no rate token.
+  - Call it from your canister's `system func inspect` on the update carrying an EVM payment, so
+    a malformed payment is dropped before it executes.
+  - It does not check the signature. That check (~180M instructions) plus parsing an x402 header
+    (~22M) exceeds `inspect`'s 200M-instruction limit, and outside `inspect` it would bypass the
+    bucket. A forged signature on a well-formed payment still reaches `settle`, which meters it.
+  - It is a filter, not a guarantee: `inspect` runs on one replica, and never for calls from
+    other canisters, so `settle` checks everything again.
+- **The server-nonce store is collected as it goes, and nonces cannot be computed.**
+  - Issuing a nonce now collects a few expired or used entries from the front of the store.
+    `runMaintenance` and the hourly `startTimers` clean-up collect more (bounded by
+    `maintenanceCapPerMap`). `runMaintenance().more` also covers nonces, and is false when only
+    locks the rule keeps remain.
+  - Before, nothing was collected until 10,000 nonces existed. From then on every quote ran a
+    full scan plus an O(n) eviction, about 40 times the normal cost of a quote. Eviction is now
+    O(1) amortized.
+  - Nonces mix in a secret derived from the grant HMAC seed (`Nonce.setSecret`), set as soon
+    as the seed exists (seconds after install) and on every upgrade.
+  - **Upgrade notes:**
+    - An unknown-outcome lock now ends 24 hours after its nonce's expiry (one restored by an
+      upgrade: at the expiry). Before, it in practice lasted until the cap. A client re-sending
+      such a payment after that hears `#expired`. A client told `#settlementPending` must check
+      the chain or ledger before paying anew, as the answer always said.
+    - Nonces from before the upgrade keep working; nonces are looked up, never recomputed.
+- **Upgrade notes (all of the above):**
+  - New refusal: an EVM payment presenting a server nonce that another payment holds gets
+    `#policyDenied(Gateway.NONCE_HELD_BY_ANOTHER_PAYMENT)`. Before, it got `#settlementPending`,
+    or "A settlement with this payment is already in progress".
+  - "Rate limited: global facilitator admission bucket exhausted …" (and `verifyPayment`'s
+    `invalidReason = "rate_limited"`) now comes only after the cheap checks pass. A malformed
+    payment gets its own refusal instead.
+  - Do not call `facilitatorAdmit()` before settle, verifyPayment or openSession: it would charge
+    the bucket twice. Use `cyclesBelowFloor()` there, as the example does.
+- **A payer that cancels its EIP-3009 authorization no longer gets a "may have arrived" answer.**
+  When the canister's own `transferWithAuthorization` reverts, ic402 reads the token's
+  `authorizationState`. USDC reads "used" both when another transaction executed the
+  authorization (the funds arrived) and when the payer cancelled it (`cancelAuthorization`; nothing
+  moved), and ic402 answered both with `#settlementPending` ("Funds may have arrived") and a
+  5‑minute hold. A payer that cancelled after the check before signing therefore turned a payment
+  into one of unknown outcome for the cost of one transaction. Now, when it reads used, ic402 reads
+  the reverted transaction's block again and the token's events for that payer and nonce over the
+  500 blocks up to it (`eth_getLogs`, with the same 2‑of‑N agreement as every other read):
+  - **Cancelled** (one `AuthorizationCanceled`): `settle` answers `#settlementFailed` ("… the payer
+    cancelled the authorization on chain (AuthorizationCanceled), so nothing moved …"), cools the
+    payer down for an hour and unlocks the server nonce, as for an authorization that reads unused.
+    A session open answers `#settlementFailed` as well; `reconcileEvmDeposit` answers `#reverted`
+    and drops the entry.
+  - **Executed by another transaction** (one `AuthorizationUsed`, followed in its transaction by the
+    `Transfer` of the signed value from the payer to the signed `to`): still `#settlementPending`,
+    with no receipt and no session, but the text now says the payment ARRIVED through that
+    transaction, and that the integrator or operator delivers what was paid for or refunds, not
+    both. The 5‑minute hold and the nonce handling are unchanged. `reconcileEvmDeposit` keeps the
+    entry and says the deposit arrived.
+  - **Anything else** (the read fails or the providers disagree, no event or more than one, a
+    malformed log, or `AuthorizationUsed` without that transfer): the answer of 2.25.0, with "the
+    token's events could not tell which (…)" added. An EIP‑3009 nonce belongs to the payer, not to
+    one authorization, so `AuthorizationUsed` alone is no proof of payment: the payer can use the
+    nonce with another authorization it signs. Such a payer still gets "may have arrived" (known
+    residual), as does an event outside the window, but is now refused for an hour, not 5 minutes:
+    a copier's execution of the authorization reads as executed, so what is left is an unreadable
+    chain or the payer's own doing.
+  - The two reads (a receipt and a log read) cost outcalls only after a transfer the canister
+    broadcast has reverted, which already cost it a signature and the gas, so they have no budget
+    of their own. A deposit that "appears not to have landed" is not checked this way (no reverted
+    transaction to anchor the window).
+  - **Upgrade notes.** New: `EvmSender.Sender.authorizationOutcome`, the pure
+    `classifyAuthorizationLogs` / `authorizationLogsFilter` / `revertedBlock`, and `EvmRpc`'s
+    `eth_getLogs` mirror (`GetLogsArgs`, `GetLogsRpcConfig`, `MultiGetLogsResult`;
+    `EvmRpcCanister` gains `eth_getLogs`, so a hand-written EVM‑RPC stand-in must implement it).
+    Changed strings: the reverted-and-used answers of `settle`, the session open and
+    `reconcileEvmDeposit` (a client matching on "already used on chain" still matches the
+    "could not tell which" answer, but not the new cancelled and arrived ones). A provider that caps
+    `eth_getLogs` below 500 blocks answers an error, which reads as "could not tell which".
+- **`confirmTransaction` answers `#err` when the chain could not be read.** It polls the receipt
+  and, when no poll shows a mined transaction, returned `#pending` whatever the last poll said,
+  although its documentation promised `#err` on an RPC failure. A last poll that ended in an agreed
+  provider error, or in providers that disagree, now returns `#err` naming it ("Receipt read failed
+  (…)"); `#pending` means the providers agree it is not mined yet (or the receipt has no status).
+  Both mean "status unknown, it may still mine", and every caller in the library treats `#err` that
+  way: it keeps the hash, re-polls and never re-broadcasts.
+  - **Upgrade notes.** `Gateway.confirmEvmTransaction` can now return `#err` where it returned
+    `#pending`; treat both as "poll again". Visible changes: `settle` and the session open answer
+    "… confirmation unavailable: Receipt read failed (…)" instead of "… broadcast but not yet
+    confirmed" (both `#settlementPending`, the deposit tracked as before); `reconcileEvmDeposit`
+    answers `#err("receipt poll failed: …")` instead of `#stillPending` (the entry is kept);
+    `reconcileSession` and `reconcileJob` answer "Confirm RPC failed — stay parked" instead of
+    "still pending". `reconcileTransaction` returns that `#err` and skips its dropped check.
+
+No stored-state change (`STABLE_SCHEMA_VERSION` stays 1); `example.did` is unchanged.
+
 ## v2.25.0 — 2026-11-28
 
 Minor — **security release, with a breaking default.** `settle`, the path HTTP requests use, now

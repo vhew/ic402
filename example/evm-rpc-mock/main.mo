@@ -48,6 +48,16 @@
 ///                                            does not answer, so its caller stays in flight
 ///                                            (holding its payer slot) until set false (or
 ///                                            a minute passes)
+///   setLogsMode(#none | #cancelled | #executed v | #error | #inconsistent)
+///                                            the eth_getLogs answer (the token's EIP-3009 events,
+///                                            read after a reverted transfer whose authorization
+///                                            reads used). #none (default): no log matches.
+///                                            #cancelled: one AuthorizationCanceled for the filter's
+///                                            (authorizer, nonce). #executed v: AuthorizationUsed,
+///                                            then a Transfer of v from the authorizer to the
+///                                            filter's payee at the next log index of the same tx.
+///                                            #error: every provider errors. #inconsistent: one
+///                                            provider finds nothing, one the cancellation
 ///   setReceiptMode(#undecodable), setSendMode(#undecodable), setAuthStateMode(#undecodable)
 ///                                            answer with a value outside the EVM-RPC interface
 ///                                            (#MockUndecodable). The canister cannot decode it,
@@ -119,6 +129,15 @@ persistent actor EvmRpcMock {
     #undecodable; // a reply the canister cannot decode (see the header)
   };
 
+  // What eth_getLogs answers (see the header).
+  public type LogsMode = {
+    #none;
+    #cancelled;
+    #executed : Nat;
+    #error;
+    #inconsistent;
+  };
+
   // 2.23.1: what the simulation (eth_call of transferWithAuthorization) answers. #reverted: every
   // provider reports the same revert. #revertedInconsistent: every provider reverts, in different
   // words. #inconsistent: one says it succeeds, one that it reverts. #error: no provider answers.
@@ -164,6 +183,10 @@ persistent actor EvmRpcMock {
   var lastSimulation : ?{ to : ?Text; from : ?Text; gas : ?Nat; input : Text } = null; // 2.23.1
   var holdSimulations : Bool = false; // 2.23.1
   var sentTxs : [Text] = []; // every raw tx we were asked to broadcast, in order
+  var logsMode : LogsMode = #none;
+  var logsCalls : Nat = 0; // eth_getLogs calls since reset
+  var lastLogsFilter : ?EvmRpc.GetLogsArgs = null;
+  var lastReceiptHash : ?Text = null; // the tx hash of the last receipt read
 
   // ── test hooks (open by design — see header warning) ──
 
@@ -186,6 +209,8 @@ persistent actor EvmRpcMock {
 
   public func setHoldSimulations(b : Bool) : async () { holdSimulations := b };
 
+  public func setLogsMode(m : LogsMode) : async () { logsMode := m };
+
   // A held simulation waits one consensus round per check (raw_rand answers in the next round). A
   // self-call loop would also wait, but a replica can run many self-calls in one round, starving
   // the other canisters of execution.
@@ -207,6 +232,10 @@ persistent actor EvmRpcMock {
     lastSimulation := null;
     holdSimulations := false;
     sentTxs := [];
+    logsMode := #none;
+    logsCalls := 0;
+    lastLogsFilter := null;
+    lastReceiptHash := null;
   };
 
   public query func getSentTxs() : async [Text] { sentTxs };
@@ -215,6 +244,9 @@ persistent actor EvmRpcMock {
   public query func getEthCalls() : async Nat { ethCalls };
   public query func getSimulations() : async Nat { simulations };
   public query func getLastSimulation() : async ?{ to : ?Text; from : ?Text; gas : ?Nat; input : Text } { lastSimulation };
+  public query func getLogsCalls() : async Nat { logsCalls };
+  public query func getLastLogsFilter() : async ?EvmRpc.GetLogsArgs { lastLogsFilter };
+  public query func getLastReceiptHash() : async ?Text { lastReceiptHash };
 
   // 2.23.1: what the real EVM-RPC canister answers to a Threshold without `total` on its default
   // providers (it needs to know how many to query).
@@ -235,7 +267,7 @@ persistent actor EvmRpcMock {
     };
   };
 
-  // ── EvmRpc.EvmRpcCanister interface (the 5 methods the library calls) ──
+  // ── EvmRpc.EvmRpcCanister interface (the 6 methods the library calls) ──
 
   public func eth_sendRawTransaction(
     services : EvmRpc.RpcServices,
@@ -283,6 +315,7 @@ persistent actor EvmRpcMock {
   ) : async MockReceiptResult {
     switch (configError(services, config)) { case (?e) { return #Consistent(#Err(e)) }; case (null) {} };
     receiptPolls += 1;
+    lastReceiptHash := ?txHash;
     switch (receiptMode) {
       case (#undecodable) { #MockUndecodable };
       case (#confirmed) { #Consistent(#Ok(?receipt(txHash, 1))) };
@@ -374,7 +407,60 @@ persistent actor EvmRpcMock {
     };
   };
 
+  // The token's EIP-3009 events, per logsMode, shaped by the filter the library sent: topic
+  // position 1 holds the authorizer, position 2 the nonce and then the payee. The topics are
+  // written out here rather than taken from the library, so the mock checks its constants.
+  public func eth_getLogs(
+    services : EvmRpc.RpcServices,
+    config : ?EvmRpc.GetLogsRpcConfig,
+    args : EvmRpc.GetLogsArgs,
+  ) : async EvmRpc.MultiGetLogsResult {
+    let asRpcConfig : ?EvmRpc.RpcConfig = switch (config) {
+      case (?c) { ?{ responseSizeEstimate = c.responseSizeEstimate; responseConsensus = c.responseConsensus } };
+      case (null) { null };
+    };
+    switch (configError(services, asRpcConfig)) { case (?e) { return #Consistent(#Err(e)) }; case (null) {} };
+    logsCalls += 1;
+    lastLogsFilter := ?args;
+    let topics = switch (args.topics) { case (?t) { t }; case (null) { [] } };
+    if (topics.size() < 3 or topics[1].size() < 1 or topics[2].size() < 2 or args.addresses.size() < 1) {
+      return #Consistent(#Ok([]));
+    };
+    let (authorizer, nonceTopic, payee) = (topics[1][0], topics[2][0], topics[2][1]);
+    let USED = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5";
+    let CANCELED = "0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81";
+    let TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+    func log(t : [Text], index : Nat, data : Text) : EvmRpc.LogEntry {
+      {
+        transactionHash = ?LOG_TX; blockNumber = ?Nat.sub(RECEIPT_BLOCK, 3); data; blockHash = ?"0x0000000000000000000000000000000000000000000000000000000000000def";
+        transactionIndex = ?2; topics = t; address = args.addresses[0]; logIndex = ?index; removed = false;
+      };
+    };
+    let cancel = log([CANCELED, authorizer, nonceTopic], 7, "0x");
+    switch (logsMode) {
+      case (#none) { #Consistent(#Ok([])) };
+      case (#cancelled) { #Consistent(#Ok([cancel])) };
+      case (#executed(v)) { #Consistent(#Ok([log([USED, authorizer, nonceTopic], 7, "0x"), log([TRANSFER, authorizer, payee], 8, word(v))])) };
+      case (#error) { #Consistent(#Err(#ProviderError(#NoPermission))) };
+      case (#inconsistent) { #Inconsistent([(#EthSepolia(#Sepolia), #Ok([])), (#EthSepolia(#Ankr), #Ok([cancel]))]) };
+    };
+  };
+
   // ── helpers ──
+
+  // The block every mined receipt reports, and the tx of the events eth_getLogs returns.
+  let RECEIPT_BLOCK : Nat = 24_000_000;
+  let LOG_TX : Text = "0x00000000000000000000000000000000000000000000000000000000000c0ffe";
+
+  // A uint256 as one 32-byte ABI word (0x + 64 hex digits).
+  func word(n : Nat) : Text {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+    var s = "";
+    var x = n;
+    while (x > 0) { s := digits[x % 16] # s; x /= 16 };
+    while (s.size() < 64) { s := "0" # s };
+    "0x" # s;
+  };
 
   func feeHistory(baseFee : Nat) : EvmRpc.FeeHistory {
     {
@@ -391,7 +477,7 @@ persistent actor EvmRpcMock {
       status = ?status;
       root = null;
       transactionHash = txHash;
-      blockNumber = 100;
+      blockNumber = RECEIPT_BLOCK;
       from = "0x0000000000000000000000000000000000000002";
       logs = [];
       blockHash = "0x0000000000000000000000000000000000000000000000000000000000000abc";

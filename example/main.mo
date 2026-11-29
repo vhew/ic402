@@ -265,6 +265,7 @@ persistent actor KnowledgeBase {
     switch (paymentSig) {
       case (null) { #paymentRequired(gate.requireAll(amount)) };
       case (?sig) {
+        if (gate.cyclesBelowFloor()) { return #error(LOW_CYCLES) }; // 2.26.0
         // 2.17.0: settleFrom — on the ICP rail the caller must BE sig.sender, so a stranger cannot
         // spend another principal's allowance on THIS route. The HTTP routes below refuse ICP
         // payments unless setIcpOverHttp is on (see http_request_update). No Candid change.
@@ -402,6 +403,10 @@ persistent actor KnowledgeBase {
     Http.httpError(404, "Not found");
   };
 
+  // 2.26.0: the paid routes' answer below the cycle floor (Gateway.cyclesBelowFloor). Nothing is
+  // checked or charged, so a flood of payments cannot run the canister toward its freezing threshold.
+  let LOW_CYCLES = "The canister is low on cycles, so it is not taking payments right now. Nothing was charged; try again later.";
+
   func retrySamePayment(reason : Text) : Bool { Text.contains(reason, #text "retry this same payment") };
 
   // Map a settle PaymentResult to a v2 SettlementResponse JSON, mapping ic402's result variants
@@ -460,9 +465,9 @@ persistent actor KnowledgeBase {
     // /verify validates the exact/EVM authorization off-chain; /settle broadcasts on-chain.
     if (path == "/verify" or path == "/settle") {
       // SEC-1/SEC-0: keep the low-cycles floor here (these unauthenticated update endpoints must
-      // refuse work when the canister is low on cycles), but the per-request RATE limit now lives
-      // INSIDE verifyPayment/settle (admitRate), so we do NOT charge the global token bucket twice
-      // (the round-1 double-charge regression). A throttle now surfaces in the verify/settle result.
+      // refuse work when the canister is low on cycles), but the per-request RATE limit lives
+      // INSIDE verifyPayment/settle (admitRate, right before the signature check), so we do NOT
+      // charge the global token bucket twice. A throttle surfaces in the verify/settle result.
       if (gate.cyclesBelowFloor()) {
         return Http.httpError(503, "Facilitator temporarily unavailable (canister low on cycles)");
       };
@@ -539,6 +544,9 @@ persistent actor KnowledgeBase {
         };
       };
     };
+    // 2.26.0: the cycle floor before any payment is checked, on every paid route (it was only on
+    // /verify and /settle), so a flood of payments cannot run the canister down toward freezing.
+    if (gate.cyclesBelowFloor()) { return Http.httpError(503, LOW_CYCLES) };
 
     // Settle payment and serve content
     if (Text.startsWith(path, #text "/content/")) {
@@ -692,6 +700,7 @@ persistent actor KnowledgeBase {
     config : Ic402.SessionConfig,
     sig : Ic402.PaymentSignature,
   ) : async { #ok : Ic402.SessionState; #err : Text } {
+    if (gate.cyclesBelowFloor()) { return #err(LOW_CYCLES) }; // 2.26.0: see LOW_CYCLES
     // Honour the rail the client signed for: an EVM (eip155:*) signature opens an EVM session
     // (deposit via EIP-3009, settle/refund on that chain via tECDSA); anything else is the default
     // ICP ckUSDC session. Previously this always built the ICP intent, so an "EVM session" silently
@@ -810,6 +819,7 @@ persistent actor KnowledgeBase {
     switch (paymentSig) {
       case (null) { #paymentRequired(gate.requireAll(amount)) };
       case (?sig) {
+        if (gate.cyclesBelowFloor()) { return #error(LOW_CYCLES) }; // 2.26.0
         // M14: verify the content exists BEFORE settling. Otherwise a payment for a nonexistent
         // /typo'd id settles funds on-chain and then returns "Not found", keeping the buyer's
         // money with nothing delivered and no refund path.
@@ -1022,6 +1032,7 @@ persistent actor KnowledgeBase {
       // A1: quote price + ledger fee (matches quoteServiceRequest.total).
       case (null) { #paymentRequired(gate.requireAll(charge)) };
       case (?sig) {
+        if (gate.cyclesBelowFloor()) { return #error(LOW_CYCLES) }; // 2.26.0
         // Option A: validate BEFORE settling so a #ok settle always yields a job (money-moved ⇒
         // job-exists), closing the settled-then-no-job strand. expectedAmount is what settle will
         // produce — the 402 nonce was minted via requireAll(charge) above.
@@ -1100,7 +1111,8 @@ persistent actor KnowledgeBase {
   // EIP-191 "\x19Ethereum Signed Message" prefix) with the key of its 0x address; `signature` is
   // r ‖ s ‖ v (65 bytes). The message binds the action, the job and this canister. Anyone may
   // relay the signature. Recovering the signer is costly, so these share the facilitator's global
-  // admission gate (the settle path's rate limit and cycle floor).
+  // admission gate (the settle path's rate limit and cycle floor). 2.26.0: taken only after the
+  // cheap checks (a 65-byte signature, a #Submitted job), so a malformed request spends no token.
   public query func buyerActionMessage(action : Text, jobId : Text) : async Text {
     registry.buyerActionMessage(action, jobId);
   };
@@ -1113,12 +1125,23 @@ persistent actor KnowledgeBase {
     };
   };
 
+  // 2.26.0: the cheap checks the registry makes again, before any rate token is spent.
+  func evmBuyerActionPrecheck(jobId : Text, signature : Blob) : ?Text {
+    if (signature.size() != 65) { return ?"The signature must be r ‖ s ‖ v, 65 bytes" };
+    switch (registry.getJob(jobId)) {
+      case (null) { ?"Job not found" };
+      case (?job) { if (job.status != #Submitted) { ?"Job not in submitted status" } else { null } };
+    };
+  };
+
   public func confirmJobEvm(jobId : Text, signature : Blob) : async { #ok; #err : Text } {
+    switch (evmBuyerActionPrecheck(jobId, signature)) { case (?refusal) { return #err(refusal) }; case (null) {} };
     switch (evmBuyerAdmit()) { case (?refusal) { return #err(refusal) }; case (null) {} };
     await registry.confirmJobEvm(jobId, Blob.toArray(signature));
   };
 
   public func disputeJobEvm(jobId : Text, signature : Blob, reason : Text) : async { #ok; #err : Text } {
+    switch (evmBuyerActionPrecheck(jobId, signature)) { case (?refusal) { return #err(refusal) }; case (null) {} };
     switch (evmBuyerAdmit()) { case (?refusal) { return #err(refusal) }; case (null) {} };
     registry.disputeJobEvm(jobId, Blob.toArray(signature), reason);
   };

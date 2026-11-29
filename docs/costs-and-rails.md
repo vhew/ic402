@@ -18,7 +18,8 @@ Measured on a local replica (`dfx_test_key`, network‑launcher), **net of EVM�
 
 | Operation | Net cycles | ≈ USD | What dominates |
 |-----------|-----------:|------:|----------------|
-| x402 `/verify`, 402 challenge, **content delivery** (query) | <1M – ~10M | ~$0 | keccak / `ecRecover` / HMAC+ChaCha; no outcall, no sign |
+| 402 challenge, **content delivery** (query) | <1M – ~10M | ~$0 | keccak / HMAC+ChaCha; no outcall, no sign |
+| **EVM signature check** — per request that reaches it (`/verify`, EVM settle, EVM session open) | **~180M instructions** | ~$0.0002–0.0005 | the pure‑Motoko `ecRecover` (179M instructions, measured 2026‑11‑29 with the performance counter, real and forged signatures alike); parsing an x402 payment header adds ~22M. Metered by the global facilitator bucket (2 a second); `precheckEvmPayment`'s cheap checks run before it. Earlier versions of this table put `/verify` under 10M |
 | **ICP settle** (ICRC‑2 `transfer_from`) | ~10–500M | <$0.001 | 1–2 inter‑canister ledger calls |
 | **Session voucher** — called as the session key (`consumeVoucherFrom`, SDK/MCP ≥ 2.17.0) | **~8M** | ~$0.00001 | the IC authenticates the caller; no in‑canister signature check, **zero outcalls**, no gas |
 | **Session voucher** — legacy signed path (per voucher reaching the signature check, accepted or not) | **~420M** | ~$0.0006 | the Ed25519 signature check (~200M instructions, ~96% of it); in‑canister, **zero outcalls**, no gas |

@@ -128,8 +128,34 @@ module {
     };
   };
 
+  /// 2.26.0: which payment holds a server nonce. EVM: the authorization's `from` (decoded bytes)
+  /// and its 32-byte nonce, so two payments are the same only if they carry the same signed
+  /// authorization. ICP: chargePayerKey (the sender; the nonce binds the amount).
+  public func chargePaymentKey(signature : Types.PaymentSignature) : Text {
+    if (not Utils.isEvmNetwork(signature.network)) { return chargePayerKey(signature) };
+    switch (signature.authorization) {
+      case (?a) { "evm:" # EvmUtils.bytesToHex(EvmUtils.hexToBytes(a.from)) # ":" # EvmUtils.bytesToHex(Blob.toArray(a.nonce)) };
+      case (null) { "evm:" };
+    };
+  };
+
   /// Entries runMaintenance removes from each map per call, at most.
   public let maintenanceCapPerMap : Nat = 10_000;
+
+  /// 2.26.0: the answer when an EVM payment's server nonce is held by a different payment.
+  public let NONCE_HELD_BY_ANOTHER_PAYMENT : Text = "This server nonce is held by another payment (a different signed authorization), so this request was refused and moved nothing. If you sent a payment with this nonce, wait for that payment's result and do not pay again until it is known; otherwise request a fresh 402 challenge.";
+
+  /// 2.26.0: what a verified EVM payment hears when its server nonce is already locked, given the
+  /// lock's recorded holder and this payment's key (chargePaymentKey). Another payment's lock is
+  /// refused: nothing of this request moved. The same payment, or a lock restored by an upgrade
+  /// (no holder recorded), is #settlementPending: it may be moving these funds.
+  public func serverNonceLockedAnswer(holder : ?Text, paymentKey : Text) : Types.PaymentResult {
+    switch (holder) {
+      case (?h) { if (h != paymentKey) { return #policyDenied(NONCE_HELD_BY_ANOTHER_PAYMENT) } };
+      case (null) {};
+    };
+    #settlementPending("A settlement with this payment is in flight, or its outcome is unknown — do NOT pay again. Wait for the first attempt's result; if it was #settlementPending, check the chain before paying anew.");
+  };
 
   /// Main payment gateway. Orchestrates charges, sessions, grants, escrow, and policy.
   ///
@@ -288,12 +314,11 @@ module {
     var facilitatorTokens : Nat = 60;
     var facilitatorLastRefill : Int = 0;
 
-    /// Pure rate-limit admission (token bucket only, NO cycle floor). SEC-0: settle/verifyPayment
-    /// call this to meter the expensive ecRecover without depending on Cycles.balance() (which is
-    /// unavailable in the unit-test interpreter) and without the 500B floor blocking legitimate
-    /// settlement at merely-moderate cycles. The GLOBAL (caller-agnostic) bucket bounds the
-    /// aggregate rate of attacker-triggerable ecRecover; the cycle floor stays in facilitatorAdmit
-    /// (the pure-facilitator /verify+/settle endpoints) and in EvmSender's 120B broadcast floor.
+    /// Pure rate-limit admission (token bucket only, NO cycle floor). SEC-0: settle, verifyPayment
+    /// and openSession call this right before the signature check (~180M instructions of
+    /// attacker-triggerable work, measured 2026-11-29), so a flood cannot run it unmetered.
+    /// 2.26.0: after every cheap check, so only a well-formed payment spends a token. Keyed on
+    /// nothing: a flood of well-formed forgeries can still exhaust it (known residual).
     func admitRate() : { #ok; #throttled } {
       let step = tokenBucketStep(facilitatorTokens, facilitatorLastRefill, Time.now(), FACILITATOR_BUCKET_CAPACITY, FACILITATOR_REFILL_PER_SEC);
       facilitatorTokens := step.tokens;
@@ -301,18 +326,18 @@ module {
       if (step.admit) { #ok } else { #throttled };
     };
 
-    /// SEC-1 gate — call BEFORE parsing the facilitator body or running verifyPayment/settle.
-    /// Returns #throttled when the global rate is exceeded, #lowCycles when the balance is below
-    /// the floor (so an attacker can't drain the canister via the unmetered facilitator path).
+    /// SEC-1 gate: the cycle floor plus the global bucket. Returns #throttled when the global rate
+    /// is exceeded, #lowCycles when the balance is below the floor. Do not call it before settle,
+    /// verifyPayment or openSession: they take their own token right before the signature check,
+    /// so it would charge the bucket twice. Use cyclesBelowFloor there.
     public func facilitatorAdmit() : { #ok; #throttled; #lowCycles } {
       if (Cycles.balance() < FACILITATOR_MIN_CYCLES) { return #lowCycles };
       admitRate();
     };
 
-    /// SEC-0 (round 2): just the cycle floor (no bucket). A consumer applies this at its HTTP
-    /// facilitator ingress for the low-cycles 503 backstop, while the per-request RATE limit now
-    /// lives INSIDE settle/verifyPayment/openSession (admitRate). Using this instead of
-    /// facilitatorAdmit on those routes avoids charging the global bucket twice per request.
+    /// Just the cycle floor (no bucket). Apply it before every payment you check, on HTTP routes and
+    /// Candid methods alike (the example does): settle, verifyPayment and openSession take their
+    /// rate token themselves, right before the signature check.
     public func cyclesBelowFloor() : Bool { Cycles.balance() < FACILITATOR_MIN_CYCLES };
 
     /// 2.23.1: lift every EVM payer cooldown. A payer whose sent inbound transfer reverted is refused
@@ -367,9 +392,8 @@ module {
       { get = func() : ?Text { evmRecipient } },
     );
     sessionsMgr.setEvmSenderSource(func() : ?EvmSender.EvmSender { evmSenderInst });
-    // SEC-0 (round 2): share the global facilitator token bucket with the session-open path, so the
-    // expensive ecRecover in openEvmSession is rate-limited by the SAME caller-agnostic gate as
-    // settle/verifyPayment — not just the mintable per-caller policy limit.
+    // SEC-0 (round 2): share the global bucket with the session-open path, so the signature check in
+    // openEvmSession is metered by the same caller-agnostic gate as settle/verifyPayment.
     sessionsMgr.setAdmitRate(admitRate);
 
     // Management canister for tECDSA
@@ -771,10 +795,10 @@ module {
 
     /// x402 v2 facilitator `POST /verify`: validate an exact/EVM PaymentPayload against the chosen
     /// PaymentRequirements OFF-CHAIN: no nonce is minted or consumed, nothing is broadcast, and no
-    /// payment state changes. It DOES consume one token from the GLOBAL facilitator rate
-    /// bucket shared with settle/openSession (the ecRecover here is the same cycle-DoS
-    /// surface) — heavy verify traffic can throttle settlement, and a
-    /// `invalidReason = "rate_limited"` result is transient, not a signature failure. Returns
+    /// payment state changes. It DOES take one token from the GLOBAL facilitator rate bucket shared
+    /// with settle/openSession, right before the signature check (2.26.0: after every cheap check,
+    /// so a malformed request takes none); `invalidReason = "rate_limited"` is transient, not a
+    /// signature failure. Returns
     /// the v2 verify verdict {isValid, invalidReason?, payer?}. EVM-only — the ICP rail is
     /// non-standard and not exposed as a facilitator scheme. `asset` is the requirement's
     /// token (EIP-712 verifyingContract); name/version come from the per-chain config.
@@ -783,70 +807,128 @@ module {
       invalidReason : ?Text;
       payer : ?Text;
     } {
-      if (not isEvmNetwork(signature.network)) {
-        return { isValid = false; invalidReason = ?"unsupported_scheme"; payer = null };
+      let c = switch (evmPaymentChecks(signature, expectedAmount, payTo, asset, false)) {
+        case (#ok(c)) { c };
+        case (#err(e)) { return { isValid = false; invalidReason = ?e.reason; payer = e.payer } };
       };
-      // SEC-0: rate-limit the expensive ecRecover below behind the global token bucket —
-      // verifyPayment runs pure-Motoko ecRecover on attacker input, the same cycle-DoS surface as
-      // settle. Self-protecting so a consumer that calls verifyPayment need not gate it externally.
+      // SEC-0: the global bucket meters the signature check below (~180M instructions, measured
+      // 2026-11-29), shared with settle and openSession. 2.26.0: taken only after every cheap check
+      // (evmPaymentChecks), so a malformed request costs no token.
       switch (admitRate()) {
         case (#ok) {};
-        case (#throttled) { return { isValid = false; invalidReason = ?"rate_limited"; payer = null } };
+        case (#throttled) { return { isValid = false; invalidReason = ?"rate_limited"; payer = ?c.authz.from } };
       };
+      let authz = c.authz;
+      let verified = Eip712.verifyAuthorization(
+        c.chainId, EvmUtils.hexToBytes(asset),
+        EvmUtils.hexToBytes(authz.from), EvmUtils.hexToBytes(authz.to),
+        authz.value, authz.validAfter, authz.validBefore,
+        Blob.toArray(authz.nonce), authz.v, Blob.toArray(authz.r), Blob.toArray(authz.s),
+        c.tokenName, c.tokenVersion,
+      );
+      if (not verified) {
+        return { isValid = false; invalidReason = ?"invalid_exact_evm_payload_authorization_signature"; payer = ?authz.from };
+      };
+      { isValid = true; invalidReason = null; payer = ?authz.from };
+    };
+
+    // The checks verifyPayment makes before the signature, as reasons in its vocabulary: network,
+    // fields that fit uint256, validity window (validAfter, and EvmSender.MIN_VALIDITY_SECONDS left),
+    // recipient == payTo, value == expectedAmount, a configured chain and asset. Pure.
+    // `held`: the payment's server nonce is already locked, so (as in settleCore) the validity
+    // window, which depends on the time, is skipped: it may be the same payment re-sent.
+    func evmPaymentChecks(signature : Types.PaymentSignature, expectedAmount : Nat, payTo : Text, asset : Text, held : Bool) : {
+      #ok : { authz : Types.Eip3009Authorization; chainId : Nat; tokenName : ?Text; tokenVersion : ?Text };
+      #err : { reason : Text; payer : ?Text };
+    } {
+      if (not isEvmNetwork(signature.network)) { return #err({ reason = "unsupported_scheme"; payer = null }) };
       let authz = switch (signature.authorization) {
         case (?a) { a };
-        case (null) { return { isValid = false; invalidReason = ?"invalid_payload"; payer = null } };
+        case (null) { return #err({ reason = "invalid_payload"; payer = null }) };
       };
       // 2.22.0: fields the chain could not hold are refused, not truncated (EvmUtils.eip3009FieldsFit).
       if (not EvmUtils.eip3009FieldsFit(authz.value, authz.validAfter, authz.validBefore, Blob.toArray(authz.nonce))) {
-        return { isValid = false; invalidReason = ?"invalid_payload"; payer = ?authz.from };
+        return #err({ reason = "invalid_payload"; payer = ?authz.from });
       };
       let nowSeconds = Int.abs(Time.now() / 1_000_000_000);
-      if (nowSeconds < authz.validAfter) {
-        return { isValid = false; invalidReason = ?"invalid_exact_evm_payload_authorization_valid_after"; payer = ?authz.from };
+      if (not held and nowSeconds < authz.validAfter) {
+        return #err({ reason = "invalid_exact_evm_payload_authorization_valid_after"; payer = ?authz.from });
       };
       // 2.22.0: strict, as the token checks it (block.timestamp < validBefore) — at nowSeconds ==
       // validBefore the transfer can only revert. (validAfter stays non-strict: the tx mines
       // seconds after this check, by when the chain's strict validAfter < block.timestamp holds.)
       // 2.23.1: and it must stay valid long enough to land, as settle requires
       // (EvmSender.MIN_VALIDITY_SECONDS), so /verify does not pass what /settle refuses.
-      if (EvmSender.expiresTooSoon(authz.validBefore, nowSeconds)) {
-        return { isValid = false; invalidReason = ?"invalid_exact_evm_payload_authorization_valid_before"; payer = ?authz.from };
+      if (not held and EvmSender.expiresTooSoon(authz.validBefore, nowSeconds)) {
+        return #err({ reason = "invalid_exact_evm_payload_authorization_valid_before"; payer = ?authz.from });
       };
       if (not EvmUtils.addressesEqual(authz.to, payTo)) {
-        return { isValid = false; invalidReason = ?"invalid_exact_evm_payload_recipient_mismatch"; payer = ?authz.from };
+        return #err({ reason = "invalid_exact_evm_payload_recipient_mismatch"; payer = ?authz.from });
       };
       if (authz.value != expectedAmount) {
-        return { isValid = false; invalidReason = ?"invalid_exact_evm_payload_authorization_value_mismatch"; payer = ?authz.from };
+        return #err({ reason = "invalid_exact_evm_payload_authorization_value_mismatch"; payer = ?authz.from });
       };
       let chainId = switch (extractChainId(signature.network)) {
         case (?id) { id };
-        case (null) { return { isValid = false; invalidReason = ?"invalid_network"; payer = ?authz.from } };
+        case (null) { return #err({ reason = "invalid_network"; payer = ?authz.from }) };
       };
       // Resolve the EIP-712 domain (name/version) from the token actually being paid
-      // (`asset` is the verifyingContract passed to verifyAuthorization below), NOT
-      // tokens[0]: on a multi-token chain they differ and a wrong domain makes a
-      // valid signature fail to verify. Reject an asset this canister doesn't accept.
-      let (tokenName, tokenVersion) = switch (findEvmChain(chainId)) {
-        case (null) { return { isValid = false; invalidReason = ?"invalid_network"; payer = ?authz.from } };
+      // (`asset` is the verifyingContract passed to verifyAuthorization), NOT tokens[0]: on a
+      // multi-token chain they differ and a wrong domain makes a valid signature fail to verify.
+      // Reject an asset this canister doesn't accept.
+      switch (findEvmChain(chainId)) {
+        case (null) { #err({ reason = "invalid_network"; payer = ?authz.from }) };
         case (?chain) {
           switch (resolveEvmDomain(chain, asset)) {
-            case (?d) { (d.name, d.version) };
-            case (null) { return { isValid = false; invalidReason = ?"unsupported_asset"; payer = ?authz.from } };
+            case (?d) { #ok({ authz; chainId; tokenName = d.name; tokenVersion = d.version }) };
+            case (null) { #err({ reason = "unsupported_asset"; payer = ?authz.from }) };
           };
         };
       };
-      let verified = Eip712.verifyAuthorization(
-        chainId, EvmUtils.hexToBytes(asset),
-        EvmUtils.hexToBytes(authz.from), EvmUtils.hexToBytes(authz.to),
-        authz.value, authz.validAfter, authz.validBefore,
-        Blob.toArray(authz.nonce), authz.v, Blob.toArray(authz.r), Blob.toArray(authz.s),
-        tokenName, tokenVersion,
-      );
-      if (not verified) {
-        return { isValid = false; invalidReason = ?"invalid_exact_evm_payload_authorization_signature"; payer = ?authz.from };
+    };
+
+    /// 2.26.0: the cheap checks `settle` (`split = null`) or `settleToSplit` (`split = ?payee`)
+    /// makes on an EVM payment before its signature: network, fields, validity window, recipient
+    /// (this canister's EVM address, or the split under the operator's ceiling), amount
+    /// (`expectedAmount`, the price you advertised), configured chain and token. Pure: reads state,
+    /// changes nothing, makes no call, takes no rate token. It does NOT check the signature: that
+    /// costs ~180M instructions (measured 2026-11-29) and is metered by the bucket inside `settle`.
+    /// Parsing an x402 header costs ~22M more, so this fits `system func inspect` (limit 200M
+    /// instructions) and the signature check does not. Use it there, on the update carrying an
+    /// EVM payment, and refuse the message on #err: a malformed payment (wrong price, wrong
+    /// recipient, bad fields, outside its window, unknown token) is dropped before it executes and
+    /// spends no rate token. A forged signature on a well-formed payment still reaches `settle`.
+    /// Call it for EVM payments only (`eip155:` networks) and let the rest through: it answers
+    /// #err("unsupported_scheme") to anything else. A filter only: `inspect` runs on one replica
+    /// and never for calls from other canisters, so `settle` checks everything again. As settle, it
+    /// skips the validity window and the split ceiling for a payment whose server nonce is already
+    /// locked (the same payment re-sent). #err carries verifyPayment's invalidReason vocabulary.
+    public func precheckEvmPayment(signature : Types.PaymentSignature, expectedAmount : Nat, split : ?EvmSplits.SplitPayee) : { #ok; #err : Text } {
+      if (not isEvmNetwork(signature.network)) { return #err("unsupported_scheme") };
+      let recipient = switch (evmRecipient) {
+        case (?a) { a };
+        case (null) { return #err("evm_address_not_derived") };
       };
-      { isValid = true; invalidReason = null; payer = ?authz.from };
+      let chainId = switch (extractChainId(signature.network)) { case (?id) { id }; case (null) { return #err("invalid_network") } };
+      let chain = switch (findEvmChain(chainId)) { case (?c) { c }; case (null) { return #err("invalid_network") } };
+      let asset = resolveEvmAsset(chain, signature.asset);
+      // As settleCore: a payment whose server nonce is already locked skips the checks that
+      // depend on time or on state the operator can change (validity window, split ceiling).
+      let held = signature.nonce.size() > 0 and (switch (nonceManager.peek(signature.nonce, signature.network, resolveTokenForNonce(signature.network))) { case (#locked(_)) { true }; case (_) { false } });
+      let payTo = switch (split) {
+        case (null) { recipient };
+        case (?sp) {
+          let ceiling = if (held) { ?sp.finderShareBps } else { evmSplitCeilingBps };
+          switch (EvmSplits.splitPayTo(chainId, sp.finder, recipient, sp.finderShareBps, asset, ceiling)) {
+            case (#err(e)) { return #err(e) };
+            case (#ok(a)) { a };
+          };
+        };
+      };
+      switch (evmPaymentChecks(signature, expectedAmount, payTo, asset, held)) {
+        case (#ok(_)) { #ok };
+        case (#err(e)) { #err(e.reason) };
+      };
     };
 
     func extractChainId(network : Text) : ?Nat {
@@ -884,10 +966,11 @@ module {
     ///
     /// Nonce lifecycle: lock → (awaits) → consume on #ok / unlock on failure, EXCEPT
     /// #settlementPending, where the nonce stays LOCKED so the same challenge cannot be
-    /// re-broadcast. The nonce clean-up removes it some time after it expires: the clean-up runs
-    /// once the table holds 10,000 live nonces or 20,000 have been issued, and anyone can request
-    /// challenges. 2.21.0: a nonce holding a stored pending transfer is kept for 24 hours past its
-    /// expiry (setLedgerDedup). #settlementPending is NOT final: no receipt is issued and the
+    /// re-broadcast. 2.26.0: the lock records its payment and is kept for 24 hours past the nonce's
+    /// expiry (as one holding a stored pending transfer, 2.21.0, or one in flight), collected as
+    /// nonces are issued and by the hourly clean-up; a lock restored by an upgrade records no
+    /// payment and goes at the expiry. An EVM payment's nonce answers #settlementPending only to
+    /// that payment; another gets #policyDenied(NONCE_HELD_BY_ANOTHER_PAYMENT). #settlementPending is NOT final: no receipt is issued and the
     /// caller MUST NOT deliver value — the broadcast tx may still mine later (handle out-of-band).
     /// 2.20.0: the ICP rail returns #settlementPending too, when the ledger call is rejected after
     /// it may have run (Utils.rejectedBeforeExecution is false): the payer may have been charged.
@@ -930,8 +1013,9 @@ module {
     /// Interleaving: this method awaits (EVM broadcast + confirmation poll / ICP ledger call).
     /// The nonce lock and the daily-spend reservation commit synchronously BEFORE the first
     /// await and are rolled back on failure; the per-caller rate hit is checked read-only before
-    /// it and recorded only with a receipt (I6). EVM settles are metered by the GLOBAL facilitator
-    /// token bucket and can return #policyDenied("Rate limited…") under load; ICP settles are not.
+    /// it and recorded only with a receipt (I6). EVM settles take a token from the GLOBAL
+    /// facilitator bucket right before the signature check (2.26.0: after every cheap check) and
+    /// can return #policyDenied("Rate limited…") under load; ICP settles are not metered.
     ///
     /// ICP: refused with #networkNotSupported unless setIcpOverHttp is on. `settle` has no caller,
     /// so on the ICP rail `signature.sender` is only a claim, and while it is on anyone can spend
@@ -993,23 +1077,33 @@ module {
     // `payerIsCaller`: true only from settleFrom, which has checked that the caller is the named
     // sender. 2.21.0: only then is a pending charge's transfer stored or re-sent (setLedgerDedup).
     // `split`: 2.24.0, settleToSplit's split payee; null = the payment must be to this canister.
+    let RATE_LIMITED = "Rate limited: global facilitator admission bucket exhausted (shared across settle/verify/session-open). Transient — retry with backoff; heavy /verify traffic can starve settlement.";
+
+    let SERVER_NONCE_EXPIRED = "Server nonce expired, already used, or bound to a different network/token — nonces are single-use and expire (default 5 min). Re-request the resource to get a fresh 402 challenge and pay with its nonce.";
+
+    // 2.26.0: lock a verified EVM payment's server nonce for that payment (no-op without one). In
+    // the same message as the peek in settleCore, so nothing changed in between. A nonce already
+    // locked answers #settlementPending only to the payment holding it (same `from` and
+    // authorization nonce: chargePaymentKey); a different payment is refused and moves nothing.
+    // A lock restored by loadStable has no recorded holder (holders are transient) and answers
+    // #settlementPending, as before, until the clean-up removes it at the nonce's expiry.
+    func lockEvmServerNonce(signature : Types.PaymentSignature) : ?Types.PaymentResult {
+      if (signature.nonce.size() == 0) { return null };
+      let key = chargePaymentKey(signature);
+      switch (nonceManager.lock(signature.nonce, signature.network, resolveTokenForNonce(signature.network))) {
+        case (?_) { nonceManager.setHolder(signature.nonce, key); null };
+        case (null) {
+          if (not nonceManager.isLocked(signature.nonce)) { return ?#expired(SERVER_NONCE_EXPIRED) };
+          ?serverNonceLockedAnswer(nonceManager.holderOf(signature.nonce), key);
+        };
+      };
+    };
+
     func settleCore(signature : Types.PaymentSignature, expectedAmount : ?Nat, payerIsCaller : Bool, split : ?EvmSplits.SplitPayee) : async* Types.PaymentResult {
       // ICP through a caller-less settle only when the operator has opted in (setIcpOverHttp).
       // Checked first, so a refused call locks no nonce and reserves nothing.
       if (not payerIsCaller and not isEvmNetwork(signature.network) and not icpOverHttp) {
         return #networkNotSupported("ICP payments are not accepted through settle (the path HTTP requests use, which has no authenticated caller). Pay through the canister's Candid method, which settles with your authenticated principal.");
-      };
-      // SEC-0: rate-limit the EXPENSIVE EVM verify path (pure-Motoko ecRecover over attacker-
-      // controlled EIP-3009 input) behind the GLOBAL token bucket, so an unauthenticated flood of
-      // bogus payloads on ANY paid path (/content, /search, /settle) cannot run unmetered ecRecover
-      // toward the freezing threshold. settle is now self-protecting regardless of which resource
-      // path the consumer routes from — the SEC-1 metering no longer depends on the consumer
-      // remembering to call facilitatorAdmit. ICP settles (cheap inter-canister calls) are NOT gated.
-      if (isEvmNetwork(signature.network)) {
-        switch (admitRate()) {
-          case (#ok) {};
-          case (#throttled) { return #policyDenied("Rate limited: global facilitator admission bucket exhausted (shared across settle/verify/session-open). Transient — retry with backoff; heavy /verify traffic can starve settlement.") };
-        };
       };
       // H-2: Resolve token to verify nonce is bound to the correct network+token
       let resolvedToken = resolveTokenForNonce(signature.network);
@@ -1022,7 +1116,35 @@ module {
       //    EIP-3009 authorization.nonce + the on-chain single-use transferWithAuthorization. ICP
       //    has no on-chain nonce, so it always requires the server nonce.
       let usesServerNonce = signature.nonce.size() > 0;
-      let amount = if (usesServerNonce) {
+      // 2.26.0: the EVM server nonce is already locked. This may be the same payment re-sent while
+      // its first attempt is in flight or ended unknown, so the checks that depend on the time or
+      // on state that can change (the validity window, policy) are skipped: the payment must still
+      // verify, and lockEvmServerNonce then answers pending only to the payment holding the lock.
+      var evmNonceHeld = false;
+      let amount = if (usesServerNonce and isEvmNetwork(signature.network)) {
+        // 2.26.0: an EVM payment's server nonce is only READ here. It is locked after the
+        // signature verifies, for that one payment (lockEvmServerNonce below). Until then nothing
+        // may lock or unlock it: the nonce may belong to another payment in flight.
+        let (bound, held) = switch (nonceManager.peek(signature.nonce, signature.network, resolvedToken)) {
+          case (#invalid) { return #expired(SERVER_NONCE_EXPIRED) };
+          case (#free(a)) { (a, false) };
+          case (#locked(a)) { (a, true) };
+        };
+        evmNonceHeld := held;
+        switch (expectedAmount) {
+          case (?e) { if (bound != e) { return #policyDenied("Nonce-bound amount " # Nat.toText(bound) # " does not match the resource price " # Nat.toText(e)) } };
+          case (null) {};
+        };
+        bound;
+      } else if (usesServerNonce) {
+        // 2.26.0: a nonce an EVM payment is bound to is refused before its lock state is read:
+        // that lock is never this ICP payment's (it answers pending only to its own EVM payment).
+        // An ICP-bound nonce keeps the 2.20.0 answers below (a locked one is pending even on
+        // another ICP network: the payer's first charge may still land).
+        switch (nonceManager.boundNetwork(signature.nonce)) {
+          case (?n) { if (isEvmNetwork(n)) { return #expired(SERVER_NONCE_EXPIRED) } };
+          case (null) {};
+        };
         switch (nonceManager.lock(signature.nonce, signature.network, resolvedToken)) {
           case (null) {
             // 2.20.0: a locked nonce means a settlement with it is in flight, or ended with an
@@ -1036,7 +1158,7 @@ module {
                   case (null) {};
                 };
               };
-              // 2.22.0: in flight is not "funds may have moved". Nonces are predictable and not bound
+              // 2.22.0: in flight is not "funds may have moved". Nonces were predictable and are not bound
               // to a payer, so the attempt holding the lock may be anyone's (an HTTP settle naming
               // any sender, or another principal's settleFrom); until it returns, answer "busy" —
               // unless that attempt names this same payer: it may be moving this payer's funds right
@@ -1046,7 +1168,7 @@ module {
               };
               return #settlementPending("A settlement with this payment is in flight, or its outcome is unknown — do NOT pay again. Wait for the first attempt's result; if it was #settlementPending, check the ledger before paying anew.");
             };
-            return #expired("Server nonce expired, already used, or bound to a different network/token — nonces are single-use and expire (default 5 min). Re-request the resource to get a fresh 402 challenge and pay with its nonce.");
+            return #expired(SERVER_NONCE_EXPIRED);
           };
           case (?a) {
             nonceManager.setHolder(signature.nonce, chargePayerKey(signature)); // 2.22.0
@@ -1075,7 +1197,6 @@ module {
         let authz = switch (signature.authorization) {
           case (?a) { a };
           case (null) {
-            nonceManager.unlock(signature.nonce);
             return #invalidSignature("EIP-3009 authorization required for EVM payments");
           };
         };
@@ -1084,15 +1205,14 @@ module {
         let fromBytes = EvmUtils.hexToBytes(authz.from);
         let authNonceBytes = Blob.toArray(authz.nonce);
         if (not EvmUtils.eip3009FieldsFit(authz.value, authz.validAfter, authz.validBefore, authNonceBytes)) {
-          nonceManager.unlock(signature.nonce);
           return #invalidSignature("EIP-3009 authorization fields out of range: value, validAfter and validBefore must fit uint256 and the nonce must be 32 bytes");
         };
         // M-4: Validate EIP-3009 time window before any further processing. 2.22.0: validBefore is
         // strict, as on chain (see verifyPayment).
         let nowSeconds = Int.abs(Time.now() / 1_000_000_000);
-        if (nowSeconds < authz.validAfter) { nonceManager.unlock(signature.nonce); return #expired("Authorization not yet valid") };
+        if (not evmNonceHeld and nowSeconds < authz.validAfter) { return #expired("Authorization not yet valid") };
         // 2.23.1: and it must stay valid long enough to land (EvmSender.MIN_VALIDITY_SECONDS).
-        if (EvmSender.expiresTooSoon(authz.validBefore, nowSeconds)) { nonceManager.unlock(signature.nonce); return #expired(EvmSender.EXPIRES_TOO_SOON) };
+        if (not evmNonceHeld and EvmSender.expiresTooSoon(authz.validBefore, nowSeconds)) { return #expired(EvmSender.EXPIRES_TOO_SOON) };
 
         // M-1: Derive deterministic Principal from EVM sender for policy tracking.
         // M-2: Uses 29 bytes of SHA-256 (232 bits) — collision probability ~2^-116.
@@ -1104,14 +1224,14 @@ module {
         // below, but the rate hit is recorded only on #confirmed (`from` is only claimed until
         // the signature verifies, so recording here let anyone spend a payer's budget).
         switch (policy.precheckCharge(evmSender, amount)) {
-          case (#denied(r)) { nonceManager.unlock(signature.nonce); return #policyDenied(r) };
+          case (#denied(r)) { if (not evmNonceHeld) { return #policyDenied(r) } };
           case (#ok) {};
         };
 
         // Validate authorization parameters
         let canisterEvmAddr = switch (evmRecipient) {
           case (?addr) { addr };
-          case (null) { nonceManager.unlock(signature.nonce); return #settlementFailed("Canister EVM address not derived yet — tECDSA derivation is async. Ensure startTimers() was called (or call deriveEvmRecipient), poll isEvmReady() until true, and check logs for 'EVM address derivation failed'. Transient at startup; retry after derivation.") };
+          case (null) { return #settlementFailed("Canister EVM address not derived yet — tECDSA derivation is async. Ensure startTimers() was called (or call deriveEvmRecipient), poll isEvmReady() until true, and check logs for 'EVM address derivation failed'. Transient at startup; retry after derivation.") };
         };
         // C-1 (v2): The EIP-3009 recipient MUST be the canister's own EVM address.
         // Without this check a payer can sign a self-transfer (to = an address they
@@ -1120,21 +1240,19 @@ module {
         // merchant receives nothing. This is the core EVM payment-bypass fix.
         // 2.24.0: settleToSplit checks its split instead, below, once the chain and token are known.
         if (split == null and not EvmUtils.addressesEqual(authz.to, canisterEvmAddr)) {
-          nonceManager.unlock(signature.nonce);
           return #invalidSignature("EIP-3009 recipient (to) must be the canister's EVM address (" # canisterEvmAddr # ")");
         };
         // v2 §6.1.2: the exact-EVM scheme requires the authorization value to EQUAL the amount
         // (not merely cover it). A v1 `>=` would accept an overpayment a strict v2 facilitator
-        // rejects. unlock() is a no-op when there is no server nonce (stock EVM client).
+        // rejects.
         if (authz.value != amount) {
-          nonceManager.unlock(signature.nonce);
           return #invalidSignature("invalid_exact_evm_payload_authorization_value_mismatch: value " # Nat.toText(authz.value) # " != required " # Nat.toText(amount));
         };
 
         // Verify EIP-712 signature locally
         let chainId = switch (extractChainId(signature.network)) {
           case (?id) { id };
-          case (null) { nonceManager.unlock(signature.nonce); return #networkNotSupported("Invalid network: " # signature.network) };
+          case (null) { return #networkNotSupported("Invalid network: " # signature.network) };
         };
         // Multi-token: verify + settle against the token the payer actually signed for
         // (signature.asset), resolved via resolveEvmDomain so the verifyingContract, EIP-712 domain,
@@ -1145,7 +1263,6 @@ module {
         let chain = switch (findEvmChain(chainId)) {
           case (?c) { c };
           case (null) {
-            nonceManager.unlock(signature.nonce);
             return #networkNotSupported("No EVM chain config for chainId " # Nat.toText(chainId));
           };
         };
@@ -1153,7 +1270,6 @@ module {
         let (tokenName, tokenVersion) = switch (resolveEvmDomain(chain, tokenAddr)) {
           case (?d) { (d.name, d.version) };
           case (null) {
-            nonceManager.unlock(signature.nonce);
             return #invalidSignature("Unsupported asset " # tokenAddr # " on chain " # Nat.toText(chainId));
           };
         };
@@ -1164,17 +1280,28 @@ module {
         switch (split) {
           case (null) {};
           case (?sp) {
-            switch (EvmSplits.splitPayTo(chainId, sp.finder, canisterEvmAddr, sp.finderShareBps, tokenAddr, evmSplitCeilingBps)) {
-              case (#err(e)) { nonceManager.unlock(signature.nonce); return #policyDenied(e) };
+            // 2.26.0: a payment whose nonce is already locked skips the operator's ceiling (state
+            // that can change since its first attempt); its recipient must still be the split.
+            let ceiling = if (evmNonceHeld) { ?sp.finderShareBps } else { evmSplitCeilingBps };
+            switch (EvmSplits.splitPayTo(chainId, sp.finder, canisterEvmAddr, sp.finderShareBps, tokenAddr, ceiling)) {
+              case (#err(e)) { return #policyDenied(e) };
               case (#ok(splitAddr)) {
                 if (not EvmUtils.addressesEqual(authz.to, splitAddr)) {
-                  nonceManager.unlock(signature.nonce);
-                  return #invalidSignature("EIP-3009 recipient (to) must be the split " # splitAddr # " paying finder " # sp.finder # " " # Nat.toText(sp.finderShareBps) # " basis points and this canister (" # canisterEvmAddr # ") the rest");
+                        return #invalidSignature("EIP-3009 recipient (to) must be the split " # splitAddr # " paying finder " # sp.finder # " " # Nat.toText(sp.finderShareBps) # " basis points and this canister (" # canisterEvmAddr # ") the rest");
                 };
                 splitRecipient := ?splitAddr;
               };
             };
           };
+        };
+        // SEC-0: the global bucket meters the signature check below (~180M instructions, measured
+        // 2026-11-29), shared with verifyPayment and openSession. 2.26.0: taken only here, after
+        // every cheap check above, so a malformed payment costs no token; before, it was taken
+        // first. Keyed on nothing, so a flood of well-formed forgeries can still exhaust it (known
+        // residual until the signature check is cheaper). Nothing is locked yet: nothing to unlock.
+        switch (admitRate()) {
+          case (#ok) {};
+          case (#throttled) { return #policyDenied(RATE_LIMITED) };
         };
         let verified = Eip712.verifyAuthorization(
           chainId,
@@ -1192,8 +1319,13 @@ module {
           tokenVersion,
         );
         if (not verified) {
-          nonceManager.unlock(signature.nonce);
           return #invalidSignature("EIP-3009 authorization signature verification failed — the signature is not in the form USDC accepts on chain (low s, v of 27/28), or the recovered signer does not match authorization.from. Check the EIP-712 domain matches this canister's config (token name/version, chainId, verifyingContract = the paid asset) and that the signer key controls the from address. Not retryable without re-signing.");
+        };
+
+        // 2.26.0: the payment is verified; only now lock its server nonce, for this payment.
+        switch (lockEvmServerNonce(signature)) {
+          case (?refusal) { return refusal };
+          case (null) {};
         };
 
         // Execute transferWithAuthorization on-chain (canister acts as facilitator)
@@ -1307,8 +1439,8 @@ module {
             };
             case (#reverted) {
               // 2.23.1: it passed the simulation and reverted on chain — hold the payer now, and
-              // cool it down for the hour below unless another transaction executed the
-              // authorization (#used) (PayerGuard.coolDown).
+              // cool it down for the hour below unless the authorization reads used and its events
+              // do not show the payer cancelled it (PayerGuard.coolDown).
               sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.UNCONFIRMED_HOLD_SECONDS);
               policy.releaseDaily(evmSender, evmSpendDay, amount);
               // 2.22.0 (E7): THIS tx reverting does not mean no funds moved. transferWithAuthorization
@@ -1325,8 +1457,34 @@ module {
                   return #settlementFailed("EIP-3009 transfer reverted on-chain (tx " # txHash # ") and the authorization is still unused on chain — no funds moved and no receipt issued. Usual causes: payer USDC balance below value, or token paused. Payments from this payer are refused for an hour. Fix the cause and re-sign a fresh authorization.");
                 };
                 case (#used) {
-                  nonceManager.markOutcomeUnknown(signature.nonce); // no longer in flight
-                  return #settlementPending("EIP-3009 transfer tx " # txHash # " reverted, but the authorization is already used on chain: another transaction executed it (an earlier attempt, or anyone who copied it — transferWithAuthorization can be submitted by anyone), or the payer cancelled it. Funds may have arrived. No receipt is issued. Payments from this payer are refused for 5 minutes. Do NOT re-sign or pay again — check the chain for payer " # authz.from # "'s authorization before taking a new payment.");
+                  // Executed by another transaction, or cancelled by the payer: the token's events
+                  // tell which (EvmSender.authorizationOutcome). A rejected read is #unknown.
+                  let outcome = try {
+                    await sender.authorizationOutcome(chainId, tokenAddr, fromBytes, EvmUtils.hexToBytes(authz.to), authz.value, authNonceBytes, txHash);
+                  } catch (e) { #unknown(Error.message(e)) };
+                  switch (outcome) {
+                    case (#cancelled) {
+                      // Definite: a cancelled authorization can never execute, so nothing moved.
+                      sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.REVERT_COOLDOWN_SECONDS);
+                      nonceManager.unlock(signature.nonce);
+                      return #settlementFailed("EIP-3009 transfer tx " # txHash # " reverted: the payer cancelled the authorization on chain (AuthorizationCanceled), so nothing moved and no receipt is issued. Payments from this payer are refused for an hour.");
+                    };
+                    case (#executed) {
+                      // The signed value reached the signed `to`: funds arrived, with no receipt.
+                      nonceManager.markOutcomeUnknown(signature.nonce); // no longer in flight
+                      let payee = switch (splitRecipient) { case (null) { "the canister's EVM address " # canisterEvmAddr }; case (?a) { "the split " # a } };
+                      return #settlementPending("EIP-3009 transfer tx " # txHash # " reverted because another transaction had already executed the same authorization (transferWithAuthorization can be submitted by anyone): the payment ARRIVED through that transaction — " # Nat.toText(authz.value) # " reached " # payee # " — but no receipt is issued. The integrator or operator either delivers what was paid for or refunds payer " # authz.from # ", not both. Payments from this payer are refused for 5 minutes. Do NOT re-sign or pay again.");
+                    };
+                    case (#unknown(e)) {
+                      // 2.26.0: an hour, as for a revert with the authorization unused. A copier's
+                      // execution of this authorization now reads #executed; what is left is an
+                      // unreadable chain, or a payer that spent its EIP-3009 nonce on another
+                      // authorization of its own, which reverted this one at the canister's gas.
+                      sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.REVERT_COOLDOWN_SECONDS);
+                      nonceManager.markOutcomeUnknown(signature.nonce); // no longer in flight
+                      return #settlementPending("EIP-3009 transfer tx " # txHash # " reverted, but the authorization is already used on chain: another transaction executed it (an earlier attempt, or anyone who copied it — transferWithAuthorization can be submitted by anyone), or the payer cancelled it, and the token's events could not tell which (" # e # "). Funds may have arrived. No receipt is issued. Payments from this payer are refused for an hour. Do NOT re-sign or pay again — check the chain for payer " # authz.from # "'s authorization before taking a new payment.");
+                    };
+                  };
                 };
                 case (#unknown(e)) {
                   sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.REVERT_COOLDOWN_SECONDS);
@@ -1880,6 +2038,7 @@ module {
           // unbounded without this GC. gcRateLimit was written for exactly this attack.
           policy.gcRateLimit();
           grants.gcRevokedGrants();
+          ignore nonceManager.gcStepAt(Time.now(), maintenanceCapPerMap); // 2.26.0
         });
       };
 
@@ -1907,7 +2066,7 @@ module {
       ignore Timer.setTimer<system>(#seconds delay, func() : async () {
         if (grants.grantsReady()) return;
         let ic : actor { raw_rand : () -> async Blob } = actor "aaaaa-aa";
-        try { ignore grants.initHmacSeed(await ic.raw_rand()) } catch (_) {
+        try { ignore grants.initHmacSeed(await ic.raw_rand()); syncNonceSecret() } catch (_) {
           if (attempt < 5) { seedGrants<system>(attempt + 1) };
         };
       });
@@ -1933,11 +2092,14 @@ module {
       let d = policy.gcDailySpendUpTo(maintenanceCapPerMap);
       let r = policy.gcRateLimitUpTo(maintenanceCapPerMap);
       let g = grants.gcRevokedGrantsUpTo(maintenanceCapPerMap);
+      // 2.26.0: expired server nonces too, from the front of the store (Nonce.gcStepAt), so a lock
+      // that ended with an unknown outcome is removed at its expiry even when no new quote comes.
+      let n = nonceManager.gcStepAt(Time.now(), maintenanceCapPerMap);
       {
         dailySpendRemoved = d.removed;
         rateLimitRemoved = r.removed;
         revokedGrantsRemoved = g.removed;
-        more = d.more or r.more or g.more;
+        more = d.more or r.more or g.more or n;
       };
     };
 
@@ -2142,7 +2304,20 @@ module {
     /// Initialize HMAC seed from randomness. Call once on first deployment.
     /// Returns true if initialized, false if already set (idempotent).
     public func initHmacSeed(randomBlob : Blob) : Bool {
-      grants.initHmacSeed(randomBlob);
+      let set = grants.initHmacSeed(randomBlob);
+      syncNonceSecret();
+      set;
+    };
+
+    // 2.26.0: server nonces mix in a secret derived from the grant HMAC seed (Nonce.setSecret),
+    // so they cannot be computed from one another. Set once the seed exists: after the startTimers
+    // seeding, initHmacSeed, or loadStable. Before that (the first seconds after install) nonces
+    // are sha256(principal ++ counter), as in 2.25.0.
+    func syncNonceSecret() {
+      switch (grants.derivedSecret("ic402-server-nonce-v1")) {
+        case (?sec) { nonceManager.setSecret(sec) };
+        case (null) {};
+      };
     };
 
     /// 2.22.0: whether issueGrant can issue (the HMAC seed is set). startTimers seeds it from
@@ -2223,6 +2398,7 @@ module {
         };
         case (null) {};
       };
+      syncNonceSecret(); // 2.26.0
 
       // Restore self-derived EVM address
       switch (data.evmRecipient) {

@@ -140,6 +140,31 @@ module {
   /// exists for this tx's hash, it was another one, and this tx can never be included.
   public func txNonceConsumed(txNonce : Nat, latestNonce : Nat) : Bool { latestNonce > txNonce };
 
+  /// What one receipt poll of confirmTransaction says: #confirmed on a mined status 1, #reverted
+  /// on a mined status 0, #pending when the providers agree it is not mined yet or the receipt has
+  /// no status, and #err when the chain could not be read (an agreed provider error, or providers
+  /// that disagree). confirmTransaction stops at the first #confirmed or #reverted and otherwise
+  /// answers with its LAST poll's verdict. Before, an error or a disagreement on the last poll was
+  /// #pending, which reads as "not mined yet" although nothing was learnt.
+  public func receiptPollVerdict(r : EvmRpc.MultiGetTransactionReceiptResult) : { #confirmed; #reverted; #pending; #err : Text } {
+    switch (r) {
+      case (#Consistent(#Ok(?receipt))) {
+        switch (receipt.status) {
+          case (?1) { #confirmed };
+          case (?0) { #reverted };
+          // A receipt with NO status field is NOT proof of success — do not mint a "paid"
+          // receipt / open a funded session on it. All EIP-1559 chains we support set status.
+          case (_) { #pending };
+        };
+      };
+      case (#Consistent(#Ok(null))) { #pending }; // not mined yet
+      case (#Consistent(#Err(e))) { #err(RECEIPT_UNREADABLE # " (" # EvmRpc.rpcErrorToText(e) # ")" # RECEIPT_UNREADABLE_TAIL) };
+      case (#Inconsistent(_)) { #err(RECEIPT_UNREADABLE # " (providers disagree)" # RECEIPT_UNREADABLE_TAIL) };
+    };
+  };
+  let RECEIPT_UNREADABLE : Text = "Receipt read failed";
+  let RECEIPT_UNREADABLE_TAIL : Text = " — transaction status unknown (it may still mine). Re-poll with the same tx hash; never re-broadcast on this outcome.";
+
   /// 2.22.0 (F1, round 2): the verdict of reconcileTransaction's LAST receipt read, taken after
   /// the account's count passed the tx's nonce. Only an explicit, agreed "no receipt"
   /// (#Consistent(#Ok(null))) is #dropped. Providers that disagree, an RPC error, or a receipt
@@ -162,8 +187,9 @@ module {
   // ── EIP-3009 authorizationState (2.22.0, E7) ──
 
   /// What `authorizationState(authorizer, nonce)` says about an EIP-3009 authorization: #used
-  /// (executed by some transaction, or cancelled by the payer — the token does not say which),
-  /// #unused, or #unknown when the read failed or was ambiguous.
+  /// (executed by some transaction, or cancelled by the payer — the token does not say which;
+  /// authorizationOutcome reads its events to tell), #unused, or #unknown when the read failed or
+  /// was ambiguous.
   public type AuthorizationState = { #used; #unused; #unknown : Text };
 
   /// Calldata for the EIP-3009 view `authorizationState(address authorizer, bytes32 nonce)`.
@@ -198,6 +224,146 @@ module {
       };
       case (#Consistent(#Err(e))) { #unknown("authorizationState call failed: " # EvmRpc.rpcErrorToText(e)) };
       case (#Inconsistent(_)) { #unknown("authorizationState: providers disagree") };
+    };
+  };
+
+  // ── Cancelled, or executed by another transaction? ──
+  //
+  // authorizationState reads true both when a transaction executed the authorization and when the
+  // payer cancelled it (cancelAuthorization). Before, a revert followed by "used" was always
+  // answered "funds may have arrived" (#settlementPending), so a payer who cancelled after the
+  // simulation got a payment of unknown outcome for one cheap transaction. The token's events tell
+  // the two apart: Sender.authorizationOutcome reads them after such a revert.
+
+  /// What the token's events say about an authorization that reads used after this canister's
+  /// transfer of it reverted: #cancelled (the payer cancelled it; nothing moved), #executed (another
+  /// transaction executed it, and the signed value arrived at the signed `to`), or #unknown.
+  public type AuthorizationOutcome = { #executed; #cancelled; #unknown : Text };
+
+  /// keccak256("AuthorizationUsed(address,bytes32)"): EIP-3009, authorizer and nonce indexed.
+  public let AUTHORIZATION_USED_TOPIC : Text = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5";
+  /// keccak256("AuthorizationCanceled(address,bytes32)"): EIP-3009 (one "l"), both indexed.
+  public let AUTHORIZATION_CANCELED_TOPIC : Text = "0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81";
+  /// keccak256("Transfer(address,address,uint256)"): ERC-20, from and to indexed.
+  public let TRANSFER_TOPIC : Text = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+  /// How many blocks the log read covers, ending at (and including) the reverted tx's block. The
+  /// authorization read unused in the simulation just before the canister signed, so whatever used
+  /// it lies between that simulation's block and the reverted tx's: the canister's own nonce and
+  /// fee reads, signature and send, usually well under a minute. 500 blocks is about 100 minutes on
+  /// Ethereum, 16 on Base, Optimism and Avalanche, and 2 on Arbitrum (0.25 s blocks), the tightest.
+  /// It is also the EVM-RPC canister's default maxBlockRange: providers cap the range one
+  /// eth_getLogs may ask for, and the canister refuses a wider one. An event outside the window (a
+  /// transfer that waited longer to be mined, an execution after the revert) is "no matching log",
+  /// #unknown: the answer before this check existed.
+  public let AUTHORIZATION_LOG_WINDOW_BLOCKS : Nat = 500;
+
+  /// The 32-byte topic of a 20-byte address (left-padded with zeros), as 0x hex.
+  public func addressTopic(address : [Nat8]) : Text {
+    EvmUtils.bytesToHex(EvmUtils.natToBytes(EvmUtils.bytesToNat(address), 32));
+  };
+
+  /// The eth_getLogs filter for the authorization of `authorizer` with nonce `authNonce` (32
+  /// bytes) on `token`, paying `to`: the token's AuthorizationUsed and AuthorizationCanceled events
+  /// for (authorizer, nonce), and its Transfer events from `authorizer` to `to` (an execution's
+  /// transfer), over the AUTHORIZATION_LOG_WINDOW_BLOCKS blocks up to `toBlock`. One read, so the
+  /// executed answer costs no second call.
+  public func authorizationLogsFilter(token : Text, authorizer : [Nat8], to : [Nat8], authNonce : [Nat8], toBlock : Nat) : EvmRpc.GetLogsArgs {
+    let fromBlock = if (toBlock + 1 > AUTHORIZATION_LOG_WINDOW_BLOCKS) { Nat.sub(toBlock + 1, AUTHORIZATION_LOG_WINDOW_BLOCKS) } else { 0 };
+    {
+      fromBlock = ?#Number(fromBlock);
+      toBlock = ?#Number(toBlock);
+      addresses = [EvmUtils.bytesToHex(EvmUtils.hexToBytes(token))];
+      topics = ?[
+        [AUTHORIZATION_USED_TOPIC, AUTHORIZATION_CANCELED_TOPIC, TRANSFER_TOPIC],
+        [addressTopic(authorizer)],
+        [EvmUtils.bytesToHex(authNonce), addressTopic(to)],
+      ];
+    };
+  };
+
+  /// Classify the eth_getLogs answer to authorizationLogsFilter. Only a consistent, well-formed
+  /// answer counts; #unknown for:
+  /// - an RPC error, or providers that disagree;
+  /// - any malformed log: not from the token, removed by a reorg, not three 32-byte topics, or
+  ///   without its block, transaction hash or log index;
+  /// - no AuthorizationUsed or AuthorizationCanceled event for (authorizer, nonce), or more than
+  ///   one (the token allows one: either ends the authorization);
+  /// - an AuthorizationUsed event that is not followed, at the next log index of the same
+  ///   transaction, by a Transfer of exactly `value` from `authorizer` to `to`. EIP-3009 keys a
+  ///   nonce by authorizer alone, so the payer can use it up with another authorization it signs
+  ///   (paying itself, say): that emits AuthorizationUsed too, and nothing reached `to`. USDC
+  ///   (FiatToken) and the EIP's reference implementation emit the transfer right after
+  ///   AuthorizationUsed.
+  /// #cancelled: exactly one AuthorizationCanceled. #executed: exactly one AuthorizationUsed, with
+  /// its transfer.
+  public func classifyAuthorizationLogs(r : EvmRpc.MultiGetLogsResult, token : Text, authorizer : [Nat8], to : [Nat8], value : Nat, authNonce : [Nat8]) : AuthorizationOutcome {
+    let logs = switch (r) {
+      case (#Consistent(#Ok(l))) { l };
+      case (#Consistent(#Err(e))) { return #unknown("the token's events could not be read: " # EvmRpc.rpcErrorToText(e)) };
+      case (#Inconsistent(_)) { return #unknown("providers disagree on the token's events") };
+    };
+    let tokenBytes = EvmUtils.hexToBytes(token);
+    let usedTopic = EvmUtils.hexToBytes(AUTHORIZATION_USED_TOPIC);
+    let canceledTopic = EvmUtils.hexToBytes(AUTHORIZATION_CANCELED_TOPIC);
+    let transferTopic = EvmUtils.hexToBytes(TRANSFER_TOPIC);
+    let authorizerTopic = EvmUtils.natToBytes(EvmUtils.bytesToNat(authorizer), 32);
+    let toTopic = EvmUtils.natToBytes(EvmUtils.bytesToNat(to), 32);
+    let malformed = "a malformed log in the token's events";
+    type Log = { topics : [[Nat8]]; tx : [Nat8]; index : Nat; data : Text };
+    let decoded = Buffer.Buffer<Log>(logs.size());
+    for (log in logs.values()) {
+      if (EvmUtils.hexToBytes(log.address) != tokenBytes) { return #unknown("a log from another contract than the token") };
+      if (log.removed) { return #unknown("a log in the token's events was removed by a reorg") };
+      let topics = Array.map<Text, [Nat8]>(log.topics, EvmUtils.hexToBytes);
+      if (topics.size() != 3 or Array.find<[Nat8]>(topics, func(t) { t.size() != 32 }) != null) { return #unknown(malformed) };
+      switch (log.transactionHash, log.logIndex, log.blockNumber) {
+        case (?h, ?index, ?_) {
+          let tx = EvmUtils.hexToBytes(h);
+          if (tx.size() != 32) { return #unknown(malformed) };
+          decoded.add({ topics; tx; index; data = log.data });
+        };
+        case (_) { return #unknown(malformed) };
+      };
+    };
+    var marker : ?(Bool, Log) = null; // (cancelled, its log)
+    var markers = 0;
+    for (l in decoded.vals()) {
+      if (l.topics[1] == authorizerTopic and l.topics[2] == authNonce and (l.topics[0] == usedTopic or l.topics[0] == canceledTopic)) {
+        markers += 1;
+        marker := ?(l.topics[0] == canceledTopic, l);
+      };
+    };
+    let (cancelled, m) = switch (marker) {
+      case (?x) {
+        if (markers > 1) { return #unknown("more than one AuthorizationUsed or AuthorizationCanceled event for this authorization") };
+        x;
+      };
+      case (null) {
+        return #unknown("no AuthorizationUsed or AuthorizationCanceled event for this authorization in the " # Nat.toText(AUTHORIZATION_LOG_WINDOW_BLOCKS) # " blocks up to the reverted transaction");
+      };
+    };
+    if (cancelled) { return #cancelled };
+    for (l in decoded.vals()) {
+      if (l.topics[0] == transferTopic and l.topics[1] == authorizerTopic and l.topics[2] == toTopic and l.tx == m.tx and l.index == m.index + 1) {
+        let amount = EvmUtils.hexToBytes(l.data);
+        if (amount.size() == 32 and EvmUtils.bytesToNat(amount) == value) { return #executed };
+      };
+    };
+    #unknown("the authorization was used, but its transaction did not then transfer the signed value to the payee (the payer may have used the nonce with another authorization)");
+  };
+
+  /// The block of a reverted tx, from a second read of its receipt (confirmTransaction does not
+  /// return it, and its signature stays as it is). Only an agreed, mined receipt with status 0
+  /// counts.
+  public func revertedBlock(r : EvmRpc.MultiGetTransactionReceiptResult) : { #ok : Nat; #err : Text } {
+    switch (r) {
+      case (#Consistent(#Ok(?receipt))) {
+        if (receipt.status == ?0) { #ok(receipt.blockNumber) } else { #err("the reverted tx's receipt now reads differently") };
+      };
+      case (#Consistent(#Ok(null))) { #err("the reverted tx's receipt is no longer found") };
+      case (#Consistent(#Err(e))) { #err("the reverted tx's receipt could not be read again: " # EvmRpc.rpcErrorToText(e)) };
+      case (#Inconsistent(_)) { #err("providers disagree on the reverted tx's receipt") };
     };
   };
 
@@ -525,11 +691,12 @@ module {
   /// it); a token paused, or the canister blocked, between the check and the send would also do it,
   /// and an operator can lift the cooldown. So the callers cool the payer down for
   /// REVERT_COOLDOWN_SECONDS (an hour) after a revert of a sent transfer whose authorization then
-  /// reads unused, or cannot be read. When it reads USED, someone else's transaction may have
-  /// executed it first (a mempool copier, on a chain with a public mempool), with the funds arrived:
-  /// that payer is only held for UNCONFIRMED_HOLD_SECONDS, as is one whose transfer had not
-  /// confirmed within the polls. A payer that cancels after the check is therefore bounded at one
-  /// reverting broadcast per 5 minutes.
+  /// reads unused, or cannot be read, or reads USED and the token's events show the payer
+  /// cancelled it or cannot tell (Sender.authorizationOutcome: no answer, a payer that used the
+  /// nonce with another authorization, an event outside the window; 2.26.0, an hour). When it
+  /// reads used and the events show another transaction executed it first (a mempool copier, on a
+  /// chain with a public mempool), the funds arrived: that payer is only held for
+  /// UNCONFIRMED_HOLD_SECONDS, as is one whose transfer had not confirmed within the polls.
   /// One reverting broadcast per payer per hour where the polls see it; per 5 minutes where they do
   /// not. A cooldown is never shortened by a later, shorter one. At most `maxCooling` entries (the
   /// sender uses 10_000); when full, expired ones are dropped first, then the one ending soonest.
@@ -1245,10 +1412,14 @@ module {
     // H-1: Poll the transaction receipt up to `maxPolls` times to confirm the tx
     // mined successfully. On IC each inter-canister round-trip takes real
     // wall-clock time, so a few polls span ~10-20s — enough for an L2 block.
-    // Returns #confirmed on status==1, #reverted on status==0, #pending if not
-    // yet mined within the budget, #err on RPC failure.
-    /// Poll the tx receipt up to `maxPolls` times: #confirmed on a mined status==1, #reverted on
-    /// status==0, #pending if not yet mined within the budget, #err on an RPC failure.
+    /// Poll the tx receipt up to `maxPolls` times. #confirmed on a mined status 1 and #reverted on
+    /// a mined status 0, at the first poll that shows either. Otherwise the LAST poll decides
+    /// (receiptPollVerdict): #pending when it found the tx not mined yet, or a receipt without a
+    /// status; #err when the chain could not be read (an agreed provider error, or providers that
+    /// disagree). Also #err, at once: a rejected receipt call, or cycles below the poll floor.
+    /// #pending and #err both mean "status unknown, it may still mine": every caller keeps the
+    /// hash, re-polls it and never re-broadcasts. Before, a last poll that could not read the chain
+    /// was #pending.
     public func confirmTransaction(
       chainId : Nat,
       txHash : Text,
@@ -1259,6 +1430,7 @@ module {
         case (null) { return #err("Unsupported chain ID: " # Nat.toText(chainId)) };
       };
       var attempts = 0;
+      var last : { #confirmed; #reverted; #pending; #err : Text } = #pending;
       label poll while (attempts < maxPolls) {
         attempts += 1;
         if (Cycles.balance() < MIN_CONFIRM_CYCLES) {
@@ -1267,23 +1439,14 @@ module {
         let result = try {
           await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getTransactionReceipt(services, rpcConfig(services), txHash);
         } catch (_) { return #err("Receipt query failed — transaction status unknown (it may still mine). Transient RPC failure: re-poll confirmTransaction with the same tx hash; never re-broadcast on this outcome.") };
-        switch (result) {
-          case (#Consistent(#Ok(?receipt))) {
-            switch (receipt.status) {
-              case (?1) { return #confirmed };
-              case (?0) { return #reverted };
-              // A receipt with NO status field is NOT proof of success — do not
-              // mint a "paid" receipt / open a funded session on it. All EIP-1559
-              // chains we support set status; keep polling and ultimately return
-              // #pending (caller must not deliver value on #pending).
-              case (_) { /* missing status — keep polling, do not confirm */ };
-            };
-          };
-          case (#Consistent(#Ok(null))) { /* not yet mined — keep polling */ };
-          case (_) { /* transient inconsistency — keep polling */ };
+        // Not mined, no status, or no answer: keep polling; the last poll's verdict is returned.
+        switch (receiptPollVerdict(result)) {
+          case (#confirmed) { return #confirmed };
+          case (#reverted) { return #reverted };
+          case (v) { last := v };
         };
       };
-      #pending;
+      last;
     };
 
     /// 2.22.0 (F1): confirm-only reconcile of a tx this sender broadcast. As confirmTransaction,
@@ -1294,7 +1457,9 @@ module {
     /// agreed "no receipt" (finalReceiptVerdict) — no answer stays #pending. A lagging provider
     /// pair can still agree on "no receipt" for a mined tx, so callers REPORT #dropped and leave
     /// the decision to an operator, who verifies on chain first. Without a remembered nonce (another instance's tx, or after an upgrade) the
-    /// answer stays #pending. Never broadcasts.
+    /// answer stays #pending. When confirmTransaction answers #err (the chain could not be read)
+    /// that #err is returned as it is and the dropped check is skipped: it would only read the
+    /// same chain again. Never broadcasts.
     public func reconcileTransaction(
       chainId : Nat,
       txHash : Text,
@@ -1370,6 +1535,47 @@ module {
       try {
         classifyAuthorizationState(await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_call(services, rpcConfig(services), call));
       } catch (e) { #unknown("authorizationState call failed: " # Error.message(e)) };
+    };
+
+    /// After this sender's transfer of an EIP-3009 authorization reverted (tx `revertedTxHash`) and
+    /// authorizationState then read #used: did the payer cancel it (#cancelled, nothing moved), or
+    /// did another transaction execute it (#executed, the signed `value` arrived at the signed
+    /// `to`)? Reads the reverted tx's receipt again for its block (revertedBlock), then the token's
+    /// events over the AUTHORIZATION_LOG_WINDOW_BLOCKS blocks up to it (authorizationLogsFilter,
+    /// classifyAuthorizationLogs), each read with the same 2-of-N agreement as every other read.
+    /// Anything else, a rejected call included, is #unknown. Never broadcasts.
+    ///
+    /// Cost: two outcalls. They run only after a transfer this canister signed and broadcast has
+    /// reverted, which already cost it a signature and the gas, and which cools the payer down
+    /// (PayerGuard), so no one can trigger them more often than such reverts. Unlike the
+    /// simulation, they need no budget of their own (SimulationBudget).
+    public func authorizationOutcome(
+      chainId : Nat,
+      tokenAddress : Text,
+      authorizer : [Nat8],
+      to : [Nat8],
+      value : Nat,
+      authNonce : [Nat8],
+      revertedTxHash : Text,
+    ) : async AuthorizationOutcome {
+      if (authorizer.size() != 20 or to.size() != 20 or authNonce.size() != 32 or EvmUtils.hexToBytes(tokenAddress).size() != 20) {
+        return #unknown("malformed authorizer, payee, nonce or token address");
+      };
+      let (evmRpc, services) = switch (EvmRpc.resolveRpc(evmRpcCanister, chainId)) {
+        case (?r) { r };
+        case (null) { return #unknown("Unsupported chain ID: " # Nat.toText(chainId)) };
+      };
+      try {
+        let block = switch (revertedBlock(await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getTransactionReceipt(services, rpcConfig(services), revertedTxHash))) {
+          case (#ok(b)) { b };
+          case (#err(e)) { return #unknown(e) };
+        };
+        let filter = authorizationLogsFilter(tokenAddress, authorizer, to, authNonce, block);
+        classifyAuthorizationLogs(
+          await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getLogs(services, EvmRpc.logsConsensusConfig(services), filter),
+          tokenAddress, authorizer, to, value, authNonce,
+        );
+      } catch (e) { #unknown("the token's events could not be read: " # Error.message(e)) };
     };
 
     /// 2.23.1: simulate `calldata` against `tokenAddress` as an eth_call at the latest block,

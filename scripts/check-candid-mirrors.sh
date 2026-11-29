@@ -170,9 +170,9 @@ for m in icrc1_transfer icrc1_fee icrc2_transfer_from; do
     exit 1
   }
 done
-for m in eth_getTransactionReceipt eth_getTransactionCount eth_sendRawTransaction eth_feeHistory; do
+for m in eth_getTransactionReceipt eth_getTransactionCount eth_sendRawTransaction eth_feeHistory eth_getLogs; do
   grep -q "$m" "$TMPD/evmrpc-mirror.did" || {
-    echo "✗ EVM-RPC mirror .did no longer declares $m — keep all four EvmRpcCanister methods in $PROBE_DIR/evmrpc-probe.mo" >&2
+    echo "✗ EVM-RPC mirror .did no longer declares $m — keep every EvmRpcCanister method in $PROBE_DIR/evmrpc-probe.mo" >&2
     exit 1
   }
 done
