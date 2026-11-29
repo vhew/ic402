@@ -57,7 +57,8 @@ after 2.26.0. No stored-state change (`STABLE_SCHEMA_VERSION` stays 1).
     bounds the rate of the drain, not a daily total.
   - The time before a change is credited at the old rate and burst. Lowering the burst drops any
     tokens above it at once; raising it adds none, so after an upgrade the bucket starts with at
-    most the default 60 whatever burst is re-applied (`Gateway.tokenBucketRefill`).
+    most the default 60 whatever burst is re-applied (`Gateway.tokenBucketRateChange`, over
+    `tokenBucketRefill`).
   - The bucket now refills one token every 60 / perMinute seconds
     (`Gateway.tokenBucketStepEvery`), so it can run below one a second. `tokenBucketStep` stays.
   - Transient: call it at init and after every upgrade. `signatureCheckRate()` returns it.
