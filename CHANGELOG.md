@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased
+## v2.26.0 — 2026-11-29
+
+Minor — **security release** (high; advisory GHSA-wprr-h7f8-pcgc). Free or nearly free requests
+could make EVM payments read "maybe paid" (`#settlementPending`), which integrators must not
+resolve without checking the chain, or could get honest payers refused. No funds could be taken.
+Reported by EngramX's adversarial review. Read the upgrade notes: several answers change.
+- An EVM server nonce's lock belongs to one payment: any other payment is refused and moves
+  nothing, and the same payment re-sent still hears pending.
+- The global rate bucket is taken right before the signature check (measured at ~180M
+  instructions), after every cheap check, so malformed payments no longer spend it. A flood of
+  well-formed forged payments can still exhaust it while it lasts, draining cycles at its rate
+  (about 70T a day) until the cycle floor stops payments (known residual, as in 2.25.0).
+- `precheckEvmPayment`: the cheap checks, for an integrator's `inspect`.
+- A cancelled EIP-3009 authorization is told apart from one executed by another transaction (the
+  token's events): cancelled is a definite failure, and executed says the payment arrived.
+- `confirmTransaction` answers `#err` when the chain could not be read.
+- The nonce store is collected as it goes (no ~40x cost per quote at its cap), and nonces are
+  unpredictable.
+- The example applies the cycle floor on every paid route.
+
+No stored-state change (`STABLE_SCHEMA_VERSION` stays 1). `example.did` is unchanged.
 
 ### Security
 
@@ -42,8 +62,14 @@
   - The bucket stays: the signature check (pure-Motoko `ecRecover`) costs about **180M
     instructions** (measured 2026-11-29; the costs table said under 10M), so unmetered it would
     let anyone drain the canister's cycles.
-  - **Known residual:** a flood of well-formed forged payments still empties the bucket while it
-    lasts, and honest EVM payers then wait. The fix is a much cheaper signature check (tracked).
+  - **Known residual, as in 2.25.0:** a flood of well-formed forged payments, free to send,
+    still empties the bucket while it lasts, and honest EVM payers then wait. It also costs the
+    canister cycles at the bucket's rate: up to 2 signature checks a second, about 0.4B cycles
+    each with parsing and the update's base cost on a 13-node subnet (an integrator's estimate
+    from the measured instructions). That is roughly 0.8B a second, or 70T a day. A canister
+    holding a few trillion above its cycle floor reaches the floor within the hour, and the floor
+    then stops all its payments. The rate is a library constant today. The fix is a much cheaper
+    signature check (not yet scheduled).
   - Apply the cycle floor (`cyclesBelowFloor`) before every payment you check, HTTP route or
     Candid method. The example now does this on all of its paid routes (503, or `#error` / `#err`
     "low on cycles"; nothing charged); before, only `/verify` and `/settle` had it.
