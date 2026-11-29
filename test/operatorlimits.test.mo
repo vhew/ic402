@@ -98,12 +98,35 @@ await suite("2.27.0: tokenBucketStepEvery, a bucket that can refill slower than 
   });
 
   await test("tokenBucketRefill credits time at the capacity it is given, and takes no token", func() : async () {
-    // setSignatureCheckRate's first step: an hour idle at burst 60 is 60 tokens, not 7,260, so a
-    // burst raised afterwards starts from 60. Mutation: credit idle time against the new burst.
     let idle = Gateway.tokenBucketRefill(60, 0, 3_600 * SEC, 60, 500_000_000);
     assert idle.tokens == 60 and idle.lastRefill == 3_600 * SEC;
-    let next = Gateway.tokenBucketStepEvery(idle.tokens, idle.lastRefill, 3_600 * SEC, 10_000, 500_000_000);
+    let part = Gateway.tokenBucketRefill(0, 0, 1_250_000_000, 60, 500_000_000);
+    assert part.tokens == 2 and part.lastRefill == 1_000_000_000;
+  });
+});
+
+// setSignatureCheckRate's arithmetic. The test interpreter's clock reads 42 ns and does not move,
+// so a gateway never has idle time to credit; the change is checked here with an explicit clock.
+await suite("2.27.0: tokenBucketRateChange, the bucket when the rate changes", func() : async () {
+  await test("an hour idle, then a raised burst: 60 tokens, not the hour credited against the new burst", func() : async () {
+    // Mutation: clamp only, without crediting the idle time at the old burst first (the next step
+    // would credit the hour at 10,000: 7,260 tokens at once).
+    let c = Gateway.tokenBucketRateChange(0, 0, 3_600 * SEC, 60, 500_000_000, 10_000);
+    assert c.tokens == 60 and c.lastRefill == 3_600 * SEC;
+    let next = Gateway.tokenBucketStepEvery(c.tokens, c.lastRefill, 3_600 * SEC, 10_000, 60_000_000_000);
     assert next.admit and next.tokens == 59;
+  });
+
+  await test("a lowered burst clamps the tokens", func() : async () {
+    // Mutation: no clamp.
+    let c = Gateway.tokenBucketRateChange(50, 0, 0, 60, 500_000_000, 5);
+    assert c.tokens == 5 and c.lastRefill == 0;
+  });
+
+  await test("time before the change is credited at the old interval, and a partial interval carries over", func() : async () {
+    // Mutation: credit at the new interval, or drop the partial interval.
+    let c = Gateway.tokenBucketRateChange(0, 0, 1_250_000_000, 60, 500_000_000, 60);
+    assert c.tokens == 2 and c.lastRefill == 1_000_000_000;
   });
 });
 
@@ -161,9 +184,8 @@ await suite("2.27.0: setSignatureCheckRate", func() : async () {
   });
 
   await test("a burst raised before any check, as at init after an upgrade, starts from the default 60", func() : async () {
-    // A new gateway's bucket has never refilled, so its first refill would credit the whole clock.
-    // Mutation: the setter not bringing the bucket up to date at the old burst first (the raised
-    // burst of 100 would then be available at once).
+    // Behaviour only: with the interpreter's clock at 42 ns there is no idle time to credit, so
+    // tokenBucketRateChange's tests above are what pin the arithmetic.
     let g = gateway();
     assert g.setSignatureCheckRate({ burst = 100; perMinute = 120 }) == #ok;
     var i = 0;

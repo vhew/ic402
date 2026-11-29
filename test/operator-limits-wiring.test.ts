@@ -1,12 +1,16 @@
 /**
- * 2.27.0 — Gateway.setReadWaits reaches every read site, and no send.
+ * 2.27.0 — wiring of the operator limits, checked in the source.
  *
- * What a timed-out read does is pinned on the replica (test/evm-outbound.test.ts,
- * test/ledger-faults.test.ts) at a few sites. This source check pins the rest: every EVM-RPC read
- * in the sender goes through a read wrapper (EvmSender.mo, module level) with the sender's wait, every ledger read in
- * Gateway and Sessions through Utils with the ledger wait (one documented exception), a rebuilt
- * sender gets the wait, and the broadcast and transfers stay unbounded. A site added or edited
- * without its wait turns this red.
+ * setReadWaits reaches every read site, and no send. What a timed-out read does is pinned on the
+ * replica (test/evm-outbound.test.ts, test/ledger-faults.test.ts) at a few sites. This source
+ * check pins the rest: every EVM-RPC read in the sender goes through a read wrapper (EvmSender.mo,
+ * module level) with the sender's wait, every ledger read in Gateway and Sessions through Utils
+ * with the ledger wait (one documented exception), a rebuilt sender gets the wait, and the
+ * broadcast and transfers stay unbounded. A site added or edited without its wait turns this red.
+ *
+ * setSignatureCheckRate goes through tokenBucketRateChange, whose arithmetic
+ * test/operatorlimits.test.mo checks with an explicit clock: the test interpreter's clock reads
+ * 42 ns and never moves, so no gateway-level test can see idle time credited.
  */
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
@@ -87,5 +91,23 @@ describe('2.27.0: read waits reach every read site', () => {
     for (const f of ['Gateway.mo', 'Sessions.mo', 'Escrow.mo', 'ServiceRegistry.mo']) {
       expect(src(f)).not.toMatch(BOUNDED_CALL);
     }
+  });
+});
+
+describe('2.27.0: setSignatureCheckRate wiring', () => {
+  it('the setter changes the bucket through tokenBucketRateChange, at the old burst and interval', () => {
+    expect(src('Gateway.mo')).toMatch(
+      /let changed = tokenBucketRateChange\(facilitatorTokens, facilitatorLastRefill, Time\.now\(\), facilitatorBurst, facilitatorIntervalNs\(\), r\.burst\);\s*facilitatorTokens := changed\.tokens;\s*facilitatorLastRefill := changed\.lastRefill;\s*facilitatorBurst := r\.burst;\s*facilitatorPerMinute := r\.perMinute;/,
+    );
+  });
+
+  it('admission refills at the current burst and the interval derived from perMinute', () => {
+    const g = src('Gateway.mo');
+    expect(g).toMatch(
+      /tokenBucketStepEvery\(facilitatorTokens, facilitatorLastRefill, Time\.now\(\), facilitatorBurst, facilitatorIntervalNs\(\)\)/,
+    );
+    expect(g).toMatch(
+      /func facilitatorIntervalNs\(\) : Nat \{ 60_000_000_000 \/ facilitatorPerMinute \}/,
+    );
   });
 });

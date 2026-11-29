@@ -68,8 +68,7 @@ module {
 
   /// 2.27.0: the refill half of tokenBucketStepEvery, taking no token: one token per whole
   /// `intervalNs` elapsed since `lastRefill`, capped at `capacity`; `lastRefill` advances only by
-  /// the credited intervals. setSignatureCheckRate brings the bucket up to date with it at the old
-  /// rate and burst before changing them, so idle time is never credited against a raised burst.
+  /// the credited intervals (see tokenBucketRateChange).
   public func tokenBucketRefill(tokens : Nat, lastRefill : Int, now : Int, capacity : Nat, intervalNs : Nat) : {
     tokens : Nat;
     lastRefill : Int;
@@ -78,6 +77,18 @@ module {
     let elapsedNs : Nat = if (now > lastRefill) { Int.abs(now - lastRefill) } else { 0 };
     let credited : Nat = elapsedNs / interval;
     { tokens = Nat.min(capacity, tokens + credited); lastRefill = lastRefill + credited * interval };
+  };
+
+  /// 2.27.0: the bucket's state when setSignatureCheckRate changes it at `now`: the time so far is
+  /// credited at the old burst and interval (tokenBucketRefill), then the tokens are clamped to the
+  /// new burst. So idle time is never credited against a raised burst, and a raised burst adds no
+  /// tokens at once.
+  public func tokenBucketRateChange(tokens : Nat, lastRefill : Int, now : Int, oldCapacity : Nat, oldIntervalNs : Nat, newCapacity : Nat) : {
+    tokens : Nat;
+    lastRefill : Int;
+  } {
+    let upToDate = tokenBucketRefill(tokens, lastRefill, now, oldCapacity, oldIntervalNs);
+    { tokens = Nat.min(upToDate.tokens, newCapacity); lastRefill = upToDate.lastRefill };
   };
 
   /// 2.27.0: the global signature-check rate limit's defaults and bounds (setSignatureCheckRate).
@@ -408,10 +419,9 @@ module {
       if (r.perMinute == 0 or r.perMinute > MAX_SIGNATURE_CHECKS_PER_MINUTE) {
         return #err("perMinute must be 1 to " # Nat.toText(MAX_SIGNATURE_CHECKS_PER_MINUTE) # "; got " # Nat.toText(r.perMinute));
       };
-      // Credit the time so far at the old rate and burst, then apply the new ones from now on.
-      let upToDate = tokenBucketRefill(facilitatorTokens, facilitatorLastRefill, Time.now(), facilitatorBurst, facilitatorIntervalNs());
-      facilitatorTokens := Nat.min(upToDate.tokens, r.burst);
-      facilitatorLastRefill := upToDate.lastRefill;
+      let changed = tokenBucketRateChange(facilitatorTokens, facilitatorLastRefill, Time.now(), facilitatorBurst, facilitatorIntervalNs(), r.burst);
+      facilitatorTokens := changed.tokens;
+      facilitatorLastRefill := changed.lastRefill;
       facilitatorBurst := r.burst;
       facilitatorPerMinute := r.perMinute;
       #ok;
