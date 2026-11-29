@@ -5,7 +5,7 @@ chains via tECDSA) on behalf of canisters and AI agents. Security is the product
 file states the current remediation posture, what is and is not yet production-ready, the
 threat models we design against, and how to report a vulnerability.
 
-> **Current release: v2.27.0.** Operators can now bound the read calls the library makes
+> **Current release: v2.27.1** (2.27.0 plus a test-compatibility patch). Operators can now bound the read calls the library makes
 > (`setReadWaits`) and set the global rate limit on EVM signature checks
 > (`setSignatureCheckRate`), which caps how fast a flood of forged payments drains cycles. It also
 > fixes a gas-refused EVM broadcast being reported "not sent" when the nonce re-read failed,
@@ -66,7 +66,7 @@ threat models we design against, and how to report a vulnerability.
 
 | Version | Supported | Notes |
 |---|:--:|---|
-| 2.27.x | ✅ | Current. |
+| 2.27.x | ✅ | Current (2.27.1). |
 | 2.26.x | ⚠️ | Superseded; upgrade to 2.27.0. A gas-refused EVM broadcast whose nonce re-read fails is reported "not sent" (`#settlementFailed`), although a third provider may still land it. |
 | 2.25.x | ⚠️ | Superseded; upgrade to 2.27.0. Free requests can make EVM payments read "maybe paid" or be refused (high, GHSA-wprr-h7f8-pcgc). |
 | 2.24.x | ⚠️ | Superseded; upgrade to 2.27.0. An HTTP ICP payment can spend another principal's approval to the canister (high, GHSA-wp5r-hc95-q6mf), and EVM recovery and close paths can lose the record of a transfer that may have gone out, so that it is sent again. |

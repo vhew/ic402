@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.27.1 — 2026-11-29
 
 Patch. No behaviour change.
 
