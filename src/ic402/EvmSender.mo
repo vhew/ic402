@@ -68,8 +68,8 @@ module {
   /// unfunded gas account must not park every send), although under the threshold a third
   /// provider that already saw a gas top-up could have accepted the tx. 2.22.0: sendTransaction
   /// re-reads the pending nonce after an InsufficientFunds answer and reports #maybeSent when it
-  /// moved past the tx's nonce; a tx held by a provider whose view the agreeing providers do not
-  /// share yet is still missed. The full fix, re-sending the same signed bytes, is planned.
+  /// moved past the tx's nonce (2.27.0: or when that read fails); a tx held by a provider whose
+  /// view the agreeing providers do not share yet is still missed. The full fix, re-sending the same signed bytes, is planned.
   /// `broadcastTxHash` is the locally derived hash of the signed raw tx, always pollable.
   public func classifySend(r : EvmRpc.MultiSendRawTransactionResult, broadcastTxHash : Text) : SendOutcome {
     switch (r) {
@@ -608,6 +608,12 @@ module {
   /// nothing reads it as a send that failed before broadcast.
   public let GAS_REFUSAL_NONCE_MOVED : Text = "The providers reported too little ETH for gas, but the account's pending nonce has since moved past this tx's nonce — a provider may have accepted it; confirming instead of re-sending";
 
+  /// 2.27.0: the reason of a send whose broadcast was refused for lack of gas when the account's
+  /// pending nonce could not then be read (an RPC error, the providers disagreeing, a rejected or
+  /// timed-out read): it may have been accepted (#maybeSent). Worded without INSUFFICIENT_GAS, as
+  /// GAS_REFUSAL_NONCE_MOVED is.
+  public let GAS_REFUSAL_NONCE_UNREAD : Text = "The providers reported too little ETH for gas, and the account's pending nonce could not be read afterwards — a provider may have accepted this tx; confirming instead of re-sending";
+
   /// 2.23.2: a send's raw #err (as sendTransaction returned it, unprefixed) that was refused before
   /// anything was signed and clears without its caller: the busy send lock (seconds), a gas stop
   /// (until the operator funds the address, or 10 minutes), or a stopped sender (SENDS_STOPPED_PREFIX,
@@ -901,6 +907,52 @@ module {
   /// `EvmSender(keyName, rpc)` (empty path, the pre-2.16.0 behaviour) or `EvmSenderAt(...)`
   /// (validated). It must match the path of the signer and gateway recipient it settles for —
   /// see `Gateway.deriveEvmRecipientAt`.
+  // ═══════════════════════════════════════════════════════════════════════
+  // EVM-RPC reads with an optional wait bound (2.27.0, Gateway.setReadWaits)
+  // ═══════════════════════════════════════════════════════════════════════
+  //
+  // `wait = null` waits for the answer (an unbounded-wait call, the default). `?secs` makes a
+  // bounded-wait call: when no answer arrives within `secs`, the await throws (#system_unknown),
+  // and every caller in the library handles that exactly as a rejected read. Reads only: a send
+  // (eth_sendRawTransaction) is never bounded. The cycles attached to a read that times out may be
+  // lost instead of partly refunded. (Here, not in EvmRpc.mo: that module must stay free of
+  // awaits, since synchronous tests import it.)
+
+  public func readTransactionCount(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.RpcConfig, args : EvmRpc.GetTransactionCountArgs) : async* EvmRpc.MultiGetTransactionCountResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_getTransactionCount(services, config, args) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_getTransactionCount(services, config, args) };
+    };
+  };
+
+  public func readTransactionReceipt(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.RpcConfig, txHash : Text) : async* EvmRpc.MultiGetTransactionReceiptResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_getTransactionReceipt(services, config, txHash) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_getTransactionReceipt(services, config, txHash) };
+    };
+  };
+
+  public func readFeeHistory(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.RpcConfig, args : EvmRpc.FeeHistoryArgs) : async* EvmRpc.MultiFeeHistoryResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_feeHistory(services, config, args) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_feeHistory(services, config, args) };
+    };
+  };
+
+  public func readCall(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.RpcConfig, args : EvmRpc.CallArgs) : async* EvmRpc.MultiCallResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_call(services, config, args) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_call(services, config, args) };
+    };
+  };
+
+  public func readLogs(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.GetLogsRpcConfig, args : EvmRpc.GetLogsArgs) : async* EvmRpc.MultiGetLogsResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_getLogs(services, config, args) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_getLogs(services, config, args) };
+    };
+  };
+
   public class Sender(ecdsaKeyName : Text, evmRpcCanister : ?Text, derivationPath : [Blob]) {
 
     var cachedPubKey : ?[Nat8] = null;
@@ -928,6 +980,16 @@ module {
 
     // Set by stopSends; every send is refused before signing while it is. Transient.
     var sendsStopped : ?Text = null;
+
+    // 2.27.0 (Gateway.setReadWaits): how long each EVM-RPC READ this sender makes may wait for its
+    // answer, in seconds; null waits for it (the default). A broadcast is never bounded. Transient:
+    // the Gateway applies it to every sender it builds.
+    var readWait : ?Nat32 = null;
+
+    /// 2.27.0: set the wait bound for this sender's EVM-RPC reads (see EvmRpc.readTransactionCount).
+    /// A read that times out is handled exactly as a rejected read. Prefer Gateway.setReadWaits,
+    /// which also bounds the ledger reads and survives a sender rebuild.
+    public func setReadWait(w : ?Nat32) { readWait := w };
 
     /// Refuse every send from now on, before signing, with SENDS_STOPPED_PREFIX # `reason`.
     /// Gateway calls it when its recipient is not the address this sender signs from. There is no
@@ -1073,9 +1135,7 @@ module {
         // the moment the other path landed a tx, producing stuck/replaced txs.
         // Reading #Pending each time self-heals and accounts for in-flight txs.
         let nonce = switch (
-          await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getTransactionCount(
-            services, rpcConfig(services), { address = senderAddr; block = #Pending },
-          )
+          await* readTransactionCount(evmRpc, readWait, services, rpcConfig(services), { address = senderAddr; block = #Pending })
         ) {
           case (#Consistent(#Ok(n))) { n };
           case (_) {
@@ -1152,21 +1212,27 @@ module {
             // accepted this tx while the agreeing two refused it. Re-read the pending nonce: if it
             // moved past this tx's nonce, something holds that nonce — treat the tx as maybe sent
             // (confirm, never re-send) rather than letting the caller roll back and send again.
-            let moved = try {
-              switch (
-                await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getTransactionCount(
-                  services, rpcConfig(services), { address = senderAddr; block = #Pending },
-                )
-              ) {
-                case (#Consistent(#Ok(p))) { p > nonce };
-                case (_) { false };
+            // 2.27.0: only an agreed answer at or below this tx's nonce means "not sent". A read
+            // that errors, disagrees, is rejected or times out cannot rule out the provider that
+            // accepted it, so that is maybe sent too (it was "not sent" before).
+            let reread : { #notMoved; #moved; #unread : Text } = try {
+              switch (await* readTransactionCount(evmRpc, readWait, services, rpcConfig(services), { address = senderAddr; block = #Pending })) {
+                case (#Consistent(#Ok(p))) { if (p > nonce) { #moved } else { #notMoved } };
+                case (#Consistent(#Err(e))) { #unread(EvmRpc.rpcErrorToText(e)) };
+                case (#Inconsistent(_)) { #unread("the providers disagree") };
               };
-            } catch (_) { false };
-            if (moved) {
-              #maybeSent({ txHash = broadcastTxHash; reason = GAS_REFUSAL_NONCE_MOVED });
-            } else {
-              gasStops.stop(chainId, Int.abs(Time.now() / 1_000_000_000)); // 2.23.2 (GasStops)
-              outcome;
+            } catch (e) { #unread(Error.message(e)) };
+            switch (reread) {
+              case (#moved) { #maybeSent({ txHash = broadcastTxHash; reason = GAS_REFUSAL_NONCE_MOVED }) };
+              case (#notMoved) {
+                gasStops.stop(chainId, Int.abs(Time.now() / 1_000_000_000)); // 2.23.2 (GasStops)
+                outcome;
+              };
+              case (#unread(why)) {
+                // The agreeing providers did report too little gas, so the chain stops as well.
+                gasStops.stop(chainId, Int.abs(Time.now() / 1_000_000_000));
+                #maybeSent({ txHash = broadcastTxHash; reason = GAS_REFUSAL_NONCE_UNREAD # " (" # why # ")" });
+              };
             };
           };
           case (_) {
@@ -1368,8 +1434,8 @@ module {
     // null only when NO provider produced a base fee — preserving the genuine-unavailable retry path.
     func getFeeData(evmRpc : EvmRpc.EvmRpcCanister, services : EvmRpc.RpcServices) : async ?(Nat, Nat) {
       try {
-        let result = await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_feeHistory(
-          services, rpcConfig(services),
+        let result = await* readFeeHistory(
+          evmRpc, readWait, services, rpcConfig(services),
           { blockCount = 1; newestBlock = #Latest; rewardPercentiles = null },
         );
         switch (result) {
@@ -1437,7 +1503,7 @@ module {
           return #err("Insufficient cycles to poll the receipt — transaction status unknown (it may still mine). Top up the canister, then re-poll with the same tx hash; never re-broadcast on this outcome.");
         };
         let result = try {
-          await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getTransactionReceipt(services, rpcConfig(services), txHash);
+          await* readTransactionReceipt(evmRpc, readWait, services, rpcConfig(services), txHash);
         } catch (_) { return #err("Receipt query failed — transaction status unknown (it may still mine). Transient RPC failure: re-poll confirmTransaction with the same tx hash; never re-broadcast on this outcome.") };
         // Not mined, no status, or no answer: keep polling; the last poll's verdict is returned.
         switch (receiptPollVerdict(result)) {
@@ -1477,9 +1543,7 @@ module {
           };
           let latest = try {
             switch (
-              await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getTransactionCount(
-                services, rpcConfig(services), { address = await getEvmAddress(); block = #Latest },
-              )
+              await* readTransactionCount(evmRpc, readWait, services, rpcConfig(services), { address = await getEvmAddress(); block = #Latest })
             ) {
               case (#Consistent(#Ok(c))) { c };
               case (_) { return #pending };
@@ -1490,7 +1554,7 @@ module {
           // disagreeing, an RPC error, a status-less receipt) into #pending, which was then
           // reported as dropped.
           let last = try {
-            await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getTransactionReceipt(services, rpcConfig(services), txHash);
+            await* readTransactionReceipt(evmRpc, readWait, services, rpcConfig(services), txHash);
           } catch (_) { return #pending };
           switch (finalReceiptVerdict(last)) {
             case (#confirmed) { #confirmed };
@@ -1533,7 +1597,7 @@ module {
         block = ?#Latest;
       };
       try {
-        classifyAuthorizationState(await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_call(services, rpcConfig(services), call));
+        classifyAuthorizationState(await* readCall(evmRpc, readWait, services, rpcConfig(services), call));
       } catch (e) { #unknown("authorizationState call failed: " # Error.message(e)) };
     };
 
@@ -1566,13 +1630,13 @@ module {
         case (null) { return #unknown("Unsupported chain ID: " # Nat.toText(chainId)) };
       };
       try {
-        let block = switch (revertedBlock(await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getTransactionReceipt(services, rpcConfig(services), revertedTxHash))) {
+        let block = switch (revertedBlock(await* readTransactionReceipt(evmRpc, readWait, services, rpcConfig(services), revertedTxHash))) {
           case (#ok(b)) { b };
           case (#err(e)) { return #unknown(e) };
         };
         let filter = authorizationLogsFilter(tokenAddress, authorizer, to, authNonce, block);
         classifyAuthorizationLogs(
-          await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_getLogs(services, EvmRpc.logsConsensusConfig(services), filter),
+          await* readLogs(evmRpc, readWait, services, EvmRpc.logsConsensusConfig(services), filter),
           tokenAddress, authorizer, to, value, authNonce,
         );
       } catch (e) { #unknown("the token's events could not be read: " # Error.message(e)) };
@@ -1602,7 +1666,7 @@ module {
           };
           block = ?#Latest;
         };
-        classifySimulation(await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_call(services, rpcConfig(services), call));
+        classifySimulation(await* readCall(evmRpc, readWait, services, rpcConfig(services), call));
       } catch (e) { #unknown("simulation call failed: " # Error.message(e)) };
     };
   };

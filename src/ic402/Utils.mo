@@ -538,4 +538,20 @@ module {
       case (_) { false };
     };
   };
+  /// 2.27.0 (Gateway.setReadWaits): a ledger's `icrc1_fee`, as a bounded-wait call of `wait`
+  /// seconds when set (null waits for the answer). A timeout throws, exactly like a rejected call.
+  public func ledgerFee(ledger : actor { icrc1_fee : () -> async Nat }, wait : ?Nat32) : async* Nat {
+    switch (wait) {
+      case (null) { await ledger.icrc1_fee() };
+      case (?t) { await (with timeout = t) ledger.icrc1_fee() };
+    };
+  };
+
+  /// 2.27.0: a ledger's `icrc1_balance_of`, bounded as `ledgerFee` is.
+  public func ledgerBalance(ledger : actor { icrc1_balance_of : (Types.Account) -> async Nat }, wait : ?Nat32, account : Types.Account) : async* Nat {
+    switch (wait) {
+      case (null) { await ledger.icrc1_balance_of(account) };
+      case (?t) { await (with timeout = t) ledger.icrc1_balance_of(account) };
+    };
+  };
 };

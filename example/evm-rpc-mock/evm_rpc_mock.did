@@ -140,6 +140,13 @@ type ProviderError =
                    received: nat;
                  };
  };
+type NonceRereadMode = 
+ variant {
+   error;
+   hold;
+   inconsistent;
+   ok;
+ };
 type MultiGetTransactionCountResult = 
  variant {
    Consistent: GetTransactionCountResult;
@@ -388,6 +395,17 @@ type AccessListEntry =
 ///                                            how eth_sendRawTransaction answers
 ///   setPendingNonce(?n)                      pin eth_getTransactionCount(#Pending) at n;
 ///                                            null (default) = advance by one per call
+///   setNonceRereadMode(#ok | #error | #inconsistent | #hold)
+///                                            2.27.0: how eth_getTransactionCount(#Pending)
+///                                            answers once a raw tx has been sent since reset (the
+///                                            library's re-read after a gas refusal): #ok (default)
+///                                            as setPendingNonce says; #error: every provider
+///                                            errors; #inconsistent: the providers disagree;
+///                                            #hold: no answer (a minute at most) until the mode
+///                                            changes, then as setPendingNonce says
+///   setHoldReceipts(true | false)            2.27.0: while true, a receipt read is counted but
+///                                            does not answer (a minute at most), so a caller with
+///                                            a read wait set (Gateway.setReadWaits) times out
 ///   setLatestNonce(n)                        eth_getTransactionCount(#Latest) — the mined
 ///                                            count (default 0: nothing ever mined)
 ///   setAuthStateMode(#unused | #used | #error)
@@ -457,9 +475,11 @@ service : {
   sentTxCount: () -> (nat) query;
   setAuthStateMode: (m: AuthStateMode) -> ();
   setFeeMode: (m: FeeMode) -> ();
+  setHoldReceipts: (b: bool) -> ();
   setHoldSimulations: (b: bool) -> ();
   setLatestNonce: (n: nat) -> ();
   setLogsMode: (m: LogsMode) -> ();
+  setNonceRereadMode: (m: NonceRereadMode) -> ();
   setPendingNonce: (n: opt nat) -> ();
   setReceiptMode: (m: ReceiptMode) -> ();
   setSendMode: (m: SendMode) -> ();

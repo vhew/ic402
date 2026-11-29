@@ -36,6 +36,17 @@
 ///                                            how eth_sendRawTransaction answers
 ///   setPendingNonce(?n)                      pin eth_getTransactionCount(#Pending) at n;
 ///                                            null (default) = advance by one per call
+///   setNonceRereadMode(#ok | #error | #inconsistent | #hold)
+///                                            2.27.0: how eth_getTransactionCount(#Pending)
+///                                            answers once a raw tx has been sent since reset (the
+///                                            library's re-read after a gas refusal): #ok (default)
+///                                            as setPendingNonce says; #error: every provider
+///                                            errors; #inconsistent: the providers disagree;
+///                                            #hold: no answer (a minute at most) until the mode
+///                                            changes, then as setPendingNonce says
+///   setHoldReceipts(true | false)            2.27.0: while true, a receipt read is counted but
+///                                            does not answer (a minute at most), so a caller with
+///                                            a read wait set (Gateway.setReadWaits) times out
 ///   setLatestNonce(n)                        eth_getTransactionCount(#Latest) — the mined
 ///                                            count (default 0: nothing ever mined)
 ///   setAuthStateMode(#unused | #used | #error)
@@ -152,6 +163,8 @@ persistent actor EvmRpcMock {
   // G5/G6: how eth_sendRawTransaction resolves. #ok = clean broadcast; #nonceTooHigh makes the
   // send AMBIGUOUS (#Consistent(#Ok(#NonceTooHigh))), which the library maps to #maybeSent — the
   // tx may have reached a mempool, so its hash must be preserved/tracked, not discarded as #err.
+  public type NonceRereadMode = { #ok; #error; #inconsistent; #hold }; // 2.27.0
+
   public type SendMode = {
     #ok;
     #nonceTooHigh;
@@ -187,6 +200,8 @@ persistent actor EvmRpcMock {
   var logsCalls : Nat = 0; // eth_getLogs calls since reset
   var lastLogsFilter : ?EvmRpc.GetLogsArgs = null;
   var lastReceiptHash : ?Text = null; // the tx hash of the last receipt read
+  var nonceRereadMode : NonceRereadMode = #ok; // 2.27.0
+  var holdReceipts : Bool = false; // 2.27.0
 
   // ── test hooks (open by design — see header warning) ──
 
@@ -210,6 +225,10 @@ persistent actor EvmRpcMock {
   public func setHoldSimulations(b : Bool) : async () { holdSimulations := b };
 
   public func setLogsMode(m : LogsMode) : async () { logsMode := m };
+
+  public func setNonceRereadMode(m : NonceRereadMode) : async () { nonceRereadMode := m };
+
+  public func setHoldReceipts(b : Bool) : async () { holdReceipts := b };
 
   // A held simulation waits one consensus round per check (raw_rand answers in the next round). A
   // self-call loop would also wait, but a replica can run many self-calls in one round, starving
@@ -236,6 +255,8 @@ persistent actor EvmRpcMock {
     logsCalls := 0;
     lastLogsFilter := null;
     lastReceiptHash := null;
+    nonceRereadMode := #ok;
+    holdReceipts := false;
   };
 
   public query func getSentTxs() : async [Text] { sentTxs };
@@ -297,6 +318,23 @@ persistent actor EvmRpcMock {
     args : EvmRpc.GetTransactionCountArgs,
   ) : async EvmRpc.MultiGetTransactionCountResult {
     switch (configError(services, config)) { case (?e) { return #Consistent(#Err(e)) }; case (null) {} };
+    // 2.27.0: once a tx has been sent, the pending nonce can be scripted unreadable.
+    if (args.block != #Latest and sentTxs.size() > 0) {
+      switch (nonceRereadMode) {
+        case (#ok) {};
+        case (#hold) {
+          let deadline = Time.now() + 60_000_000_000; // never hold past a minute
+          while (nonceRereadMode == #hold and Time.now() < deadline) { ignore await management.raw_rand() };
+        };
+        case (#error) { return #Consistent(#Err(#JsonRpcError({ code = -32000 : Int64; message = "upstream request timed out" }))) };
+        case (#inconsistent) {
+          return #Inconsistent([
+            (#EthSepolia(#Sepolia), #Ok(7)),
+            (#EthSepolia(#Ankr), #Err(#JsonRpcError({ code = -32000 : Int64; message = "upstream request timed out" }))),
+          ]);
+        };
+      };
+    };
     switch (args.block, pendingNoncePin) {
       case (#Latest, _) { #Consistent(#Ok(latestNonce)) };
       case (_, ?p) { #Consistent(#Ok(p)) };
@@ -316,6 +354,8 @@ persistent actor EvmRpcMock {
     switch (configError(services, config)) { case (?e) { return #Consistent(#Err(e)) }; case (null) {} };
     receiptPolls += 1;
     lastReceiptHash := ?txHash;
+    let deadline = Time.now() + 60_000_000_000; // 2.27.0: never hold past a minute
+    while (holdReceipts and Time.now() < deadline) { ignore await management.raw_rand() };
     switch (receiptMode) {
       case (#undecodable) { #MockUndecodable };
       case (#confirmed) { #Consistent(#Ok(?receipt(txHash, 1))) };

@@ -1401,6 +1401,22 @@ persistent actor KnowledgeBase {
     gate.setIcpOverHttp(on);
   };
 
+  /// 2.27.0: bound how long the library's EVM-RPC and ledger READ calls may wait for an answer
+  /// (see Gateway.setReadWaits; null waits for it, the default here). Transient: a real integrator
+  /// applies it in its init block, after loadStable. Controller-only; the replica suites use it.
+  public shared (msg) func setReadWaits(w : { evmSecs : ?Nat; ledgerSecs : ?Nat }) : async { #ok; #err : Text } {
+    requireController(msg.caller);
+    gate.setReadWaits(w);
+  };
+
+  /// 2.27.0: the global rate limit on EVM signature checks (see Gateway.setSignatureCheckRate;
+  /// defaults 60 at once, 120 a minute). Transient: a real integrator applies it in its init block.
+  /// Controller-only.
+  public shared (msg) func setSignatureCheckRate(r : { burst : Nat; perMinute : Nat }) : async { #ok; #err : Text } {
+    requireController(msg.caller);
+    gate.setSignatureCheckRate(r);
+  };
+
   /// 2.24.0: settle an EVM charge paid to a split payee (see Gateway.settleToSplit). Controller-
   /// only, because the finder and share must come from the operator's own records, never from the
   /// payer: a real integrator calls it from its own paid route with the codes it honours.
