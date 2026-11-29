@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.27.0 — 2026-11-29
 
 Minor. Three operator-facing changes on the EVM rail and the read calls, requested by EngramX
 after 2.26.0. No stored-state change (`STABLE_SCHEMA_VERSION` stays 1).

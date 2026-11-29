@@ -137,7 +137,7 @@ async function main(): Promise<void> {
     },
   });
 
-  const client = new Client({ name: 'ic402-demo', version: '2.26.0' });
+  const client = new Client({ name: 'ic402-demo', version: '2.27.0' });
   await client.connect(transport);
 
   try {
