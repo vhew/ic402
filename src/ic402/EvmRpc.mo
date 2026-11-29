@@ -332,51 +332,6 @@ module {
   public let RPC_CYCLES : Nat = 10_000_000_000;
 
   // ═══════════════════════════════════════════════════════════════════════
-  // Reads with an optional wait bound (2.27.0, Gateway.setReadWaits)
-  // ═══════════════════════════════════════════════════════════════════════
-  //
-  // `wait = null` waits for the answer (an unbounded-wait call, the default). `?secs` makes a
-  // bounded-wait call: when no answer arrives within `secs`, the await throws (#system_unknown),
-  // and every caller in the library handles that exactly as a rejected read. Reads only: a send
-  // (eth_sendRawTransaction) is never bounded. The cycles attached to a read that times out may be
-  // lost instead of partly refunded.
-
-  public func readTransactionCount(rpc : EvmRpcCanister, wait : ?Nat32, services : RpcServices, config : ?RpcConfig, args : GetTransactionCountArgs) : async* MultiGetTransactionCountResult {
-    switch (wait) {
-      case (null) { await (with cycles = RPC_CYCLES) rpc.eth_getTransactionCount(services, config, args) };
-      case (?t) { await (with cycles = RPC_CYCLES; timeout = t) rpc.eth_getTransactionCount(services, config, args) };
-    };
-  };
-
-  public func readTransactionReceipt(rpc : EvmRpcCanister, wait : ?Nat32, services : RpcServices, config : ?RpcConfig, txHash : Text) : async* MultiGetTransactionReceiptResult {
-    switch (wait) {
-      case (null) { await (with cycles = RPC_CYCLES) rpc.eth_getTransactionReceipt(services, config, txHash) };
-      case (?t) { await (with cycles = RPC_CYCLES; timeout = t) rpc.eth_getTransactionReceipt(services, config, txHash) };
-    };
-  };
-
-  public func readFeeHistory(rpc : EvmRpcCanister, wait : ?Nat32, services : RpcServices, config : ?RpcConfig, args : FeeHistoryArgs) : async* MultiFeeHistoryResult {
-    switch (wait) {
-      case (null) { await (with cycles = RPC_CYCLES) rpc.eth_feeHistory(services, config, args) };
-      case (?t) { await (with cycles = RPC_CYCLES; timeout = t) rpc.eth_feeHistory(services, config, args) };
-    };
-  };
-
-  public func readCall(rpc : EvmRpcCanister, wait : ?Nat32, services : RpcServices, config : ?RpcConfig, args : CallArgs) : async* MultiCallResult {
-    switch (wait) {
-      case (null) { await (with cycles = RPC_CYCLES) rpc.eth_call(services, config, args) };
-      case (?t) { await (with cycles = RPC_CYCLES; timeout = t) rpc.eth_call(services, config, args) };
-    };
-  };
-
-  public func readLogs(rpc : EvmRpcCanister, wait : ?Nat32, services : RpcServices, config : ?GetLogsRpcConfig, args : GetLogsArgs) : async* MultiGetLogsResult {
-    switch (wait) {
-      case (null) { await (with cycles = RPC_CYCLES) rpc.eth_getLogs(services, config, args) };
-      case (?t) { await (with cycles = RPC_CYCLES; timeout = t) rpc.eth_getLogs(services, config, args) };
-    };
-  };
-
-  // ═══════════════════════════════════════════════════════════════════════
   // Chain mapping
   // ═══════════════════════════════════════════════════════════════════════
 

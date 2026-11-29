@@ -96,6 +96,15 @@ await suite("2.27.0: tokenBucketStepEvery, a bucket that can refill slower than 
     let r = Gateway.tokenBucketStepEvery(0, 0, 3, 10, 0);
     assert r.admit and r.tokens == 2;
   });
+
+  await test("tokenBucketRefill credits time at the capacity it is given, and takes no token", func() : async () {
+    // setSignatureCheckRate's first step: an hour idle at burst 60 is 60 tokens, not 7,260, so a
+    // burst raised afterwards starts from 60. Mutation: credit idle time against the new burst.
+    let idle = Gateway.tokenBucketRefill(60, 0, 3_600 * SEC, 60, 500_000_000);
+    assert idle.tokens == 60 and idle.lastRefill == 3_600 * SEC;
+    let next = Gateway.tokenBucketStepEvery(idle.tokens, idle.lastRefill, 3_600 * SEC, 10_000, 500_000_000);
+    assert next.admit and next.tokens == 59;
+  });
 });
 
 await suite("2.27.0: setSignatureCheckRate", func() : async () {
@@ -132,7 +141,7 @@ await suite("2.27.0: setSignatureCheckRate", func() : async () {
   });
 
   await test("lowering the burst drops the tokens above it at once", func() : async () {
-    // Mutation: change the capacity without clamping the tokens already held.
+    // Mutation: the bucket keeps refilling to the old burst (the setter or the step ignoring it).
     let g = gateway();
     assert isInvalidSig(await g.settle(forged, ?5000)); // the bucket is full: 59 left
     assert g.setSignatureCheckRate({ burst = 2; perMinute = 1 }) == #ok;
@@ -142,13 +151,23 @@ await suite("2.27.0: setSignatureCheckRate", func() : async () {
   });
 
   await test("raising the burst adds no tokens: they come at the rate", func() : async () {
-    // Mutation: fill the bucket to the new burst on a change (anyone could then get a fresh burst
-    // each time the operator re-applies the setting at an upgrade... or now).
+    // Mutation: fill the bucket to the new burst on a change.
     let g = gateway();
     var i = 0;
     while (i < 60) { ignore await g.settle(forged, ?5000); i += 1 };
     assert isRateLimited(await g.settle(forged, ?5000));
     assert g.setSignatureCheckRate({ burst = 100; perMinute = 120 }) == #ok;
+    assert isRateLimited(await g.settle(forged, ?5000));
+  });
+
+  await test("a burst raised before any check, as at init after an upgrade, starts from the default 60", func() : async () {
+    // A new gateway's bucket has never refilled, so its first refill would credit the whole clock.
+    // Mutation: the setter not bringing the bucket up to date at the old burst first (the raised
+    // burst of 100 would then be available at once).
+    let g = gateway();
+    assert g.setSignatureCheckRate({ burst = 100; perMinute = 120 }) == #ok;
+    var i = 0;
+    while (i < 60) { assert isInvalidSig(await g.settle(forged, ?5000)); i += 1 };
     assert isRateLimited(await g.settle(forged, ?5000));
   });
 

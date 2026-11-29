@@ -180,7 +180,12 @@ const LogsMode = IDL.Variant({
   inconsistent: IDL.Null,
 });
 // 2.27.0: the pending-nonce read once a tx has been sent (the re-read after a gas refusal).
-const NonceRereadMode = IDL.Variant({ ok: IDL.Null, error: IDL.Null, inconsistent: IDL.Null });
+const NonceRereadMode = IDL.Variant({
+  ok: IDL.Null,
+  error: IDL.Null,
+  inconsistent: IDL.Null,
+  hold: IDL.Null,
+});
 const BlockTag = IDL.Variant({
   Earliest: IDL.Null,
   Safe: IDL.Null,
@@ -490,7 +495,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
   it('2.27.0: with an EVM read wait set, a receipt read that never answers ends the sweep as pending within seconds; sent once', async () => {
     if (skip) return;
     await mock.reset();
-    expect(await example.setReadWaits({ evmSecs: [2n], ledgerSecs: [] })).toHaveProperty('ok');
+    expect(await example.setReadWaits({ evmSecs: [10n], ledgerSecs: [] })).toHaveProperty('ok');
     await mock.setHoldReceipts(true);
     try {
       const t0 = Date.now();
@@ -617,10 +622,33 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     expect(await example.liftEvmGasStop(CHAIN_ID)).toBe(true);
   });
 
+  // The re-read's timeout arm (a rejected read takes the same catch). Fails on: the catch read as
+  // "not moved" — the payment would fail and its authorization be released, as before 2.27.0.
+  it('2.27.0: a payment refused for gas whose nonce re-read times out is pending, and the chain stopped', async () => {
+    if (skip) return;
+    await mock.reset();
+    expect(await example.setReadWaits({ evmSecs: [10n], ledgerSecs: [] })).toHaveProperty('ok');
+    await mock.setSendMode({ insufficientFunds: null });
+    await mock.setNonceRereadMode({ hold: null });
+    await mock.setReceiptMode({ pendingThenConfirmed: 99n });
+    try {
+      const t0 = Date.now();
+      const res = await postSettle(await settleBody(1000n));
+      expect(res.success).toBe(false);
+      expect(res.errorReason).toBe('settlement_pending');
+      expect(Date.now() - t0).toBeLessThan(55_000); // the hold would last a minute
+      expect(await mock.sentTxCount()).toBe(1n);
+      expect(await example.liftEvmGasStop(CHAIN_ID)).toBe(true);
+    } finally {
+      await mock.setNonceRereadMode({ ok: null });
+      await example.setReadWaits({ evmSecs: [], ledgerSecs: [] });
+    }
+  });
+
   it('2.27.0: with an EVM read wait set, a simulation that never answers refuses the payment within seconds; nothing signed or sent', async () => {
     if (skip) return;
     await mock.reset();
-    expect(await example.setReadWaits({ evmSecs: [2n], ledgerSecs: [] })).toHaveProperty('ok');
+    expect(await example.setReadWaits({ evmSecs: [10n], ledgerSecs: [] })).toHaveProperty('ok');
     await mock.setHoldSimulations(true);
     try {
       const t0 = Date.now();

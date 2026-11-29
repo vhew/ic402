@@ -907,6 +907,52 @@ module {
   /// `EvmSender(keyName, rpc)` (empty path, the pre-2.16.0 behaviour) or `EvmSenderAt(...)`
   /// (validated). It must match the path of the signer and gateway recipient it settles for —
   /// see `Gateway.deriveEvmRecipientAt`.
+  // ═══════════════════════════════════════════════════════════════════════
+  // EVM-RPC reads with an optional wait bound (2.27.0, Gateway.setReadWaits)
+  // ═══════════════════════════════════════════════════════════════════════
+  //
+  // `wait = null` waits for the answer (an unbounded-wait call, the default). `?secs` makes a
+  // bounded-wait call: when no answer arrives within `secs`, the await throws (#system_unknown),
+  // and every caller in the library handles that exactly as a rejected read. Reads only: a send
+  // (eth_sendRawTransaction) is never bounded. The cycles attached to a read that times out may be
+  // lost instead of partly refunded. (Here, not in EvmRpc.mo: that module must stay free of
+  // awaits, since synchronous tests import it.)
+
+  public func readTransactionCount(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.RpcConfig, args : EvmRpc.GetTransactionCountArgs) : async* EvmRpc.MultiGetTransactionCountResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_getTransactionCount(services, config, args) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_getTransactionCount(services, config, args) };
+    };
+  };
+
+  public func readTransactionReceipt(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.RpcConfig, txHash : Text) : async* EvmRpc.MultiGetTransactionReceiptResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_getTransactionReceipt(services, config, txHash) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_getTransactionReceipt(services, config, txHash) };
+    };
+  };
+
+  public func readFeeHistory(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.RpcConfig, args : EvmRpc.FeeHistoryArgs) : async* EvmRpc.MultiFeeHistoryResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_feeHistory(services, config, args) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_feeHistory(services, config, args) };
+    };
+  };
+
+  public func readCall(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.RpcConfig, args : EvmRpc.CallArgs) : async* EvmRpc.MultiCallResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_call(services, config, args) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_call(services, config, args) };
+    };
+  };
+
+  public func readLogs(rpc : EvmRpc.EvmRpcCanister, wait : ?Nat32, services : EvmRpc.RpcServices, config : ?EvmRpc.GetLogsRpcConfig, args : EvmRpc.GetLogsArgs) : async* EvmRpc.MultiGetLogsResult {
+    switch (wait) {
+      case (null) { await (with cycles = EvmRpc.RPC_CYCLES) rpc.eth_getLogs(services, config, args) };
+      case (?t) { await (with cycles = EvmRpc.RPC_CYCLES; timeout = t) rpc.eth_getLogs(services, config, args) };
+    };
+  };
+
   public class Sender(ecdsaKeyName : Text, evmRpcCanister : ?Text, derivationPath : [Blob]) {
 
     var cachedPubKey : ?[Nat8] = null;
@@ -1089,7 +1135,7 @@ module {
         // the moment the other path landed a tx, producing stuck/replaced txs.
         // Reading #Pending each time self-heals and accounts for in-flight txs.
         let nonce = switch (
-          await* EvmRpc.readTransactionCount(evmRpc, readWait, services, rpcConfig(services), { address = senderAddr; block = #Pending })
+          await* readTransactionCount(evmRpc, readWait, services, rpcConfig(services), { address = senderAddr; block = #Pending })
         ) {
           case (#Consistent(#Ok(n))) { n };
           case (_) {
@@ -1170,7 +1216,7 @@ module {
             // that errors, disagrees, is rejected or times out cannot rule out the provider that
             // accepted it, so that is maybe sent too (it was "not sent" before).
             let reread : { #notMoved; #moved; #unread : Text } = try {
-              switch (await* EvmRpc.readTransactionCount(evmRpc, readWait, services, rpcConfig(services), { address = senderAddr; block = #Pending })) {
+              switch (await* readTransactionCount(evmRpc, readWait, services, rpcConfig(services), { address = senderAddr; block = #Pending })) {
                 case (#Consistent(#Ok(p))) { if (p > nonce) { #moved } else { #notMoved } };
                 case (#Consistent(#Err(e))) { #unread(EvmRpc.rpcErrorToText(e)) };
                 case (#Inconsistent(_)) { #unread("the providers disagree") };
@@ -1388,7 +1434,7 @@ module {
     // null only when NO provider produced a base fee — preserving the genuine-unavailable retry path.
     func getFeeData(evmRpc : EvmRpc.EvmRpcCanister, services : EvmRpc.RpcServices) : async ?(Nat, Nat) {
       try {
-        let result = await* EvmRpc.readFeeHistory(
+        let result = await* readFeeHistory(
           evmRpc, readWait, services, rpcConfig(services),
           { blockCount = 1; newestBlock = #Latest; rewardPercentiles = null },
         );
@@ -1457,7 +1503,7 @@ module {
           return #err("Insufficient cycles to poll the receipt — transaction status unknown (it may still mine). Top up the canister, then re-poll with the same tx hash; never re-broadcast on this outcome.");
         };
         let result = try {
-          await* EvmRpc.readTransactionReceipt(evmRpc, readWait, services, rpcConfig(services), txHash);
+          await* readTransactionReceipt(evmRpc, readWait, services, rpcConfig(services), txHash);
         } catch (_) { return #err("Receipt query failed — transaction status unknown (it may still mine). Transient RPC failure: re-poll confirmTransaction with the same tx hash; never re-broadcast on this outcome.") };
         // Not mined, no status, or no answer: keep polling; the last poll's verdict is returned.
         switch (receiptPollVerdict(result)) {
@@ -1497,7 +1543,7 @@ module {
           };
           let latest = try {
             switch (
-              await* EvmRpc.readTransactionCount(evmRpc, readWait, services, rpcConfig(services), { address = await getEvmAddress(); block = #Latest })
+              await* readTransactionCount(evmRpc, readWait, services, rpcConfig(services), { address = await getEvmAddress(); block = #Latest })
             ) {
               case (#Consistent(#Ok(c))) { c };
               case (_) { return #pending };
@@ -1508,7 +1554,7 @@ module {
           // disagreeing, an RPC error, a status-less receipt) into #pending, which was then
           // reported as dropped.
           let last = try {
-            await* EvmRpc.readTransactionReceipt(evmRpc, readWait, services, rpcConfig(services), txHash);
+            await* readTransactionReceipt(evmRpc, readWait, services, rpcConfig(services), txHash);
           } catch (_) { return #pending };
           switch (finalReceiptVerdict(last)) {
             case (#confirmed) { #confirmed };
@@ -1551,7 +1597,7 @@ module {
         block = ?#Latest;
       };
       try {
-        classifyAuthorizationState(await* EvmRpc.readCall(evmRpc, readWait, services, rpcConfig(services), call));
+        classifyAuthorizationState(await* readCall(evmRpc, readWait, services, rpcConfig(services), call));
       } catch (e) { #unknown("authorizationState call failed: " # Error.message(e)) };
     };
 
@@ -1584,13 +1630,13 @@ module {
         case (null) { return #unknown("Unsupported chain ID: " # Nat.toText(chainId)) };
       };
       try {
-        let block = switch (revertedBlock(await* EvmRpc.readTransactionReceipt(evmRpc, readWait, services, rpcConfig(services), revertedTxHash))) {
+        let block = switch (revertedBlock(await* readTransactionReceipt(evmRpc, readWait, services, rpcConfig(services), revertedTxHash))) {
           case (#ok(b)) { b };
           case (#err(e)) { return #unknown(e) };
         };
         let filter = authorizationLogsFilter(tokenAddress, authorizer, to, authNonce, block);
         classifyAuthorizationLogs(
-          await* EvmRpc.readLogs(evmRpc, readWait, services, EvmRpc.logsConsensusConfig(services), filter),
+          await* readLogs(evmRpc, readWait, services, EvmRpc.logsConsensusConfig(services), filter),
           tokenAddress, authorizer, to, value, authNonce,
         );
       } catch (e) { #unknown("the token's events could not be read: " # Error.message(e)) };
@@ -1620,7 +1666,7 @@ module {
           };
           block = ?#Latest;
         };
-        classifySimulation(await* EvmRpc.readCall(evmRpc, readWait, services, rpcConfig(services), call));
+        classifySimulation(await* readCall(evmRpc, readWait, services, rpcConfig(services), call));
       } catch (e) { #unknown("simulation call failed: " # Error.message(e)) };
     };
   };

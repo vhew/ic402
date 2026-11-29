@@ -36,12 +36,14 @@
 ///                                            how eth_sendRawTransaction answers
 ///   setPendingNonce(?n)                      pin eth_getTransactionCount(#Pending) at n;
 ///                                            null (default) = advance by one per call
-///   setNonceRereadMode(#ok | #error | #inconsistent)
+///   setNonceRereadMode(#ok | #error | #inconsistent | #hold)
 ///                                            2.27.0: how eth_getTransactionCount(#Pending)
 ///                                            answers once a raw tx has been sent since reset (the
 ///                                            library's re-read after a gas refusal): #ok (default)
 ///                                            as setPendingNonce says; #error: every provider
-///                                            errors; #inconsistent: the providers disagree
+///                                            errors; #inconsistent: the providers disagree;
+///                                            #hold: no answer (a minute at most) until the mode
+///                                            changes, then as setPendingNonce says
 ///   setHoldReceipts(true | false)            2.27.0: while true, a receipt read is counted but
 ///                                            does not answer (a minute at most), so a caller with
 ///                                            a read wait set (Gateway.setReadWaits) times out
@@ -161,7 +163,7 @@ persistent actor EvmRpcMock {
   // G5/G6: how eth_sendRawTransaction resolves. #ok = clean broadcast; #nonceTooHigh makes the
   // send AMBIGUOUS (#Consistent(#Ok(#NonceTooHigh))), which the library maps to #maybeSent — the
   // tx may have reached a mempool, so its hash must be preserved/tracked, not discarded as #err.
-  public type NonceRereadMode = { #ok; #error; #inconsistent }; // 2.27.0
+  public type NonceRereadMode = { #ok; #error; #inconsistent; #hold }; // 2.27.0
 
   public type SendMode = {
     #ok;
@@ -320,6 +322,10 @@ persistent actor EvmRpcMock {
     if (args.block != #Latest and sentTxs.size() > 0) {
       switch (nonceRereadMode) {
         case (#ok) {};
+        case (#hold) {
+          let deadline = Time.now() + 60_000_000_000; // never hold past a minute
+          while (nonceRereadMode == #hold and Time.now() < deadline) { ignore await management.raw_rand() };
+        };
         case (#error) { return #Consistent(#Err(#JsonRpcError({ code = -32000 : Int64; message = "upstream request timed out" }))) };
         case (#inconsistent) {
           return #Inconsistent([

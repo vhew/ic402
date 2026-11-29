@@ -16,7 +16,8 @@ after 2.26.0. No stored-state change (`STABLE_SCHEMA_VERSION` stays 1).
   again). Now only an agreed nonce at or below the tx's means "not sent". Anything else is
   `#maybeSent` (`EvmSender.GAS_REFUSAL_NONCE_UNREAD`): inbound, it is confirm-polled and answers
   `#settlementPending`; outbound it parks for a confirm-only reconcile, as a gas refusal already
-  did since 2.25.0. The chain's gas stop is set as before. Not exploitable by a caller: it needs a
+  did since 2.25.0 (a timer-driven close now parks it as any maybe-sent leg, without the gas
+  log line). The chain's gas stop is set as before. Not exploitable by a caller: it needs a
   provider disagreement and a failed read at the same moment.
 
 ### Added
@@ -26,8 +27,12 @@ after 2.26.0. No stored-state change (`STABLE_SCHEMA_VERSION` stays 1).
   it). One unanswered call keeps a canister from stopping, and so from upgrading.
   - `evmSecs` bounds the outbound sender's EVM-RPC reads: pending and mined nonce, fee history,
     receipts, `authorizationState`, the token's events and the pre-send simulation.
-    `ledgerSecs` bounds `icrc1_fee` and `icrc1_balance_of` in settle, session open, close,
-    reconcile and recovery.
+    `ledgerSecs` bounds `icrc1_fee` and `icrc1_balance_of` in settle (with `setLedgerDedup` on),
+    session open, close, reconcile and recovery.
+  - EVM-RPC reads routinely take several seconds: use 30 s or more for `evmSecs`. A smaller
+    bound makes most of them time out (payments refused at the simulation, sends at the nonce
+    read). A receipt poll that times out ends that confirmation as pending, as a rejected poll
+    always did: the transfer may have arrived, so reconcile it.
   - A read that times out is handled exactly as a rejected read on each path: nothing sent,
     outcome unknown, or the state left as it was. Every one of those paths was checked; the only
     one that read a failed read as "not sent" was the gas re-read above.
@@ -44,11 +49,15 @@ after 2.26.0. No stored-state change (`STABLE_SCHEMA_VERSION` stays 1).
   on EVM signature checks, shared by settle, settleToSplit, verifyPayment, EVM openSession and
   `facilitatorAdmit`, is now the operator's to set (burst 1 to 10,000, perMinute 1 to 60,000;
   defaults 60 and 120, as before).
-  - A forged well-formed payment costs about 0.4B cycles at the signature check, so a flood drains
-    about perMinute x 1,440 x 0.4B cycles a day until the cycle floor stops payments: about 70T
-    at 120 a minute, about 17T at 30. A lower rate also limits honest EVM payers to that rate,
-    and it bounds the rate of the drain, not a daily total.
-  - Lowering the burst drops any tokens above it at once; raising it adds none.
+  - A forged well-formed payment costs up to about 0.4B cycles at the signature check (~200M
+    instructions for parsing and the check; an integrator measured ~0.4B for the whole message
+    on its canister on PocketIC, garbage collection included). So a flood drains up to about
+    perMinute x 1,440 x 0.4B cycles a day until the cycle floor stops payments: about 70T at 120
+    a minute, about 17T at 30. A lower rate also limits honest EVM payers to that rate, and it
+    bounds the rate of the drain, not a daily total.
+  - The time before a change is credited at the old rate and burst. Lowering the burst drops any
+    tokens above it at once; raising it adds none, so after an upgrade the bucket starts with at
+    most the default 60 whatever burst is re-applied (`Gateway.tokenBucketRefill`).
   - The bucket now refills one token every 60 / perMinute seconds
     (`Gateway.tokenBucketStepEvery`), so it can run below one a second. `tokenBucketStep` stays.
   - Transient: call it at init and after every upgrade. `signatureCheckRate()` returns it.
@@ -57,10 +66,13 @@ after 2.26.0. No stored-state change (`STABLE_SCHEMA_VERSION` stays 1).
 
 ### Upgrade notes
 
-- A gas-refused broadcast whose nonce re-read fails now answers `#settlementPending` (settle,
-  EVM session open) with the reason "… the account's pending nonce could not be read afterwards
-  — a provider may have accepted this tx; confirming instead of re-sending". Before, it answered
-  `#settlementFailed("EIP-3009 execution failed: Insufficient ETH for gas …")`.
+- A gas-refused broadcast whose nonce re-read fails now answers settle and EVM session open with
+  their usual pending answer for a transfer that may be out (`#settlementPending`, "… broadcast
+  but not yet confirmed …" or "… confirmation unavailable …"), and the payment is confirmed or
+  reconciled from its tx hash. Before, it answered
+  `#settlementFailed("EIP-3009 execution failed: Insufficient ETH for gas …")` and released the
+  authorization. The reason text `EvmSender.GAS_REFUSAL_NONCE_UNREAD` reaches only callers that
+  read `#maybeSent` themselves.
 - Nothing else changes unless you call the new setters.
 
 ## v2.26.0 — 2026-11-29
