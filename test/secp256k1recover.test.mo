@@ -8,7 +8,8 @@
 ///   - the square root against the library's, including x ≥ p;
 ///   - recovery against the library's two separate multiplications (the 2.27 code), for random
 ///     inputs and for chosen u1, u2: zero, ±1, either side of n/2, n − 1, 2^128, and the
-///     points where the shared chain adds a point to itself or to its negative.
+///     points where the shared chain adds a point to itself or to its negative, in both the
+///     Jacobian addition (R's table) and, since 2.29.0, the affine one (G's table).
 /// Compiled to wasi: limb recovery is ~3.5 s a call in the interpreter. The library reference
 /// below is big-integer, so watch the peak memory (see test/secp256k1.test.mo).
 import Recover "../src/ic402/Secp256k1Recover";

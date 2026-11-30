@@ -111,6 +111,10 @@ e(
 );
 e('/// that keep every Nat64 from overflowing. test/secp256k1field.test.mo checks each function');
 e('/// against Nat arithmetic. Pure and await-free.');
+e('///');
+e('/// Inputs must be values this module made (fromNat, zero, one, or another function here):');
+e('/// every limb below 2^32 and the value below p. Nothing checks it; other inputs give wrong');
+e('/// results.');
 e('import Prim "mo:⛔";');
 e('');
 e('module {');

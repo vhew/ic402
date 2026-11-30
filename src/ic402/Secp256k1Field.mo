@@ -6,6 +6,10 @@
 /// canonical value (below p), so == on Fe is field equality. The generator explains the bounds
 /// that keep every Nat64 from overflowing. test/secp256k1field.test.mo checks each function
 /// against Nat arithmetic. Pure and await-free.
+///
+/// Inputs must be values this module made (fromNat, zero, one, or another function here):
+/// every limb below 2^32 and the value below p. Nothing checks it; other inputs give wrong
+/// results.
 import Prim "mo:⛔";
 
 module {

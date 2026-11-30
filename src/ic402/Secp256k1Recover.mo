@@ -54,8 +54,10 @@ module {
   let SEVEN : Fe = (7, 0, 0, 0, 0, 0, 0, 0);
   let INFINITY : Point = (Field.one, Field.one, Field.zero);
 
-  /// The y with the given parity for which (x, y) is on the curve, or null when none is.
-  /// Same result as the library's getYfromX, for every x (x ≥ p included: it is reduced mod p).
+  /// The y with the given parity for which (x, y) is on the curve, or null when none is. x is
+  /// reduced mod p. Same result as the library's getYfromX for every x < 2^256, p ≤ x included
+  /// (EvmAddress only passes 32-byte values). Far above 2^256 they differ: the library returns
+  /// null, and 2.28.0's version ran out of instructions.
   public func yFromX(x : Nat, even : Bool) : ?Nat {
     let fx = Field.fromNat(x);
     switch (Field.sqrt(Field.add(Field.mul(Field.sqr(fx), fx), SEVEN))) {
