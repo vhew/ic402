@@ -169,6 +169,21 @@ suite("recover against the library", func() {
     };
   });
 
+  test("the chain's last step adds a G-table point equal to the rest, or to its negative", func() {
+    // 2.29.0 adds G-table points with a mixed (affine) addition, which has its own P + P and
+    // P + (−P) branches. u1 = 1 and u2 = 2 make the chain: R; then 2R; then + 1·G from the table.
+    // With R = −½·G that last step is −G + G (infinity, so null); with R = +½·G it is G + G
+    // (doubles, so 2G). Random inputs essentially never land on either branch.
+    let half = (N + 1) / 2; // ½ mod n
+    for ((c, want) in [(N - half, null), (half, affine(curve.mul_base(#fr(2))))].values()) {
+      let (rx, ry) = onCurveTimes(c);
+      let r = rx % N;
+      let got = Recover.recover(zFor(1, r), r, sFor(2, r), rx, ry);
+      assert got == want;
+      assert got == libraryRecover(zFor(1, r), r, sFor(2, r), rx, ry);
+    };
+  });
+
   test("R.x different from r (ecRecover's x = r + n case uses both)", func() {
     var i = 0;
     while (i < 6) {
