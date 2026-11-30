@@ -20,6 +20,7 @@ import HttpHandler "../src/ic402/HttpHandler";
 import Keccak "../src/ic402/Keccak";
 import Nonce "../src/ic402/Nonce";
 import Policy "../src/ic402/Policy";
+import Secp256k1Field "../src/ic402/Secp256k1Field";
 import Secp256k1GTable "../src/ic402/Secp256k1GTable";
 import Secp256k1Recover "../src/ic402/Secp256k1Recover";
 import Types "../src/ic402/Types";
@@ -31,6 +32,6 @@ test("the await-free modules import into a synchronous wasm test", func() {
   assert Utils.satSub(3, 5) == 0;
   assert EvmRpc.RPC_CYCLES > 0;
   assert EvmUtils.hexToBytes("0x01").size() == 1;
-  ignore (Ed25519, Eip712, EvmAddress, EvmEscrow, EvmSplits, Grants, HttpHandler, Keccak, Nonce, Policy, Secp256k1GTable, Secp256k1Recover);
+  ignore (Ed25519, Eip712, EvmAddress, EvmEscrow, EvmSplits, Grants, HttpHandler, Keccak, Nonce, Policy, Secp256k1Field, Secp256k1GTable, Secp256k1Recover);
   let _ : ?Types.Account = null;
 });

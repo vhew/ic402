@@ -142,9 +142,9 @@ line-by-line state.
   consumer. (`canister_inspect_message` to bound ingress remains an optional future nicety.)
   **2.26.0:** the token was taken before any check, so malformed payments, free to send, emptied
   the bucket and refused every honest EVM payer while they lasted. It is now taken right before the
-  signature check (~180M instructions, measured; ~83M since 2.28.0), after every cheap check. A
-  flood of well-formed forgeries can still exhaust it (an availability residual; 2.28.0 halved
-  what each one costs in cycles). The cycle floor
+  signature check (~180M instructions, measured; ~83M since 2.28.0, ~14M since 2.29.0), after every
+  cheap check. A flood of well-formed forgeries can still exhaust it (an availability residual;
+  2.28.0 and 2.29.0 cut what each one costs in cycles to about a quarter). The cycle floor
   (`cyclesBelowFloor`) now sits before every paid route in the example (HTTP and Candid), and
   `Gateway.precheckEvmPayment` (cheap checks, fits `inspect`) drops malformed payments before they
   execute.

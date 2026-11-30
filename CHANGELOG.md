@@ -1,5 +1,96 @@
 # Changelog
 
+## v2.29.0 — 2026-11-30
+
+Minor. The EVM signature check costs about a sixth of what it did in 2.28.0, with identical
+results. Nothing existing changes; no stored-state change (`STABLE_SCHEMA_VERSION` stays 1).
+
+### Changed
+
+- **The EIP-3009 signature check is about 13.6M instructions, down from 82.8M.** Measured on a
+  local replica with the performance counter, 2.28.0 and this build on the same run:
+
+  | | 2.28.0 | 2.29.0 |
+  |---|---|---|
+  | `Eip712.verifyAuthorization`, real signature | 82.8M | 13.6M |
+  | the same, forged signature | 81.5M | 12.0M |
+  | `EvmAddress.ecRecoverEvm` | 80.6M | 11.8M |
+  | `EvmAddress.fromCompressedPublicKey` | 7.9M | 1.7M |
+  | `HttpHandler.parseX402PaymentHeader` (unchanged) | 22.2M | 22.2M |
+
+  - **What it changes for operators:** EngramX measured a whole forged payment message at 0.24B
+    cycles under 2.28.0. This release removes about 70M instructions of it, about 0.14B cycles
+    at the 2 cycles per instruction the IC bills wasm64 on a 13-node subnet, so the message comes
+    to about 0.1B (estimated, not measured). The drain a flood can cause, up to perMinute × 1,440
+    × the cost per message a day, falls to about 17T at the default 120 a minute and about 4T at
+    30 (from about 41T and 10T). The rate bucket and its defaults are unchanged.
+  - Parsing the x402 header (22M) is now the largest part of a forged message.
+- **How:** recovery's field arithmetic (mod p) moved from arbitrary-precision `Nat`, where every
+  operation allocates, to fixed-width limbs:
+  - `Secp256k1Field.mo` holds a field element as 8 limbs of 32 bits in `Nat64`, so every product
+    fits in 64 bits. Multiply and square are fully unrolled and reduce with 2^256 ≡ 2^32 + 977.
+    Inverse and square root use libsecp256k1's addition chains. `scripts/gen-secp256k1-field.mjs`
+    generates the file, and CI fails if it drifts.
+  - `Secp256k1Recover.mo` runs the same algorithm as in 2.28.0 (Strauss over the GLV halves,
+    width-8 wNAF for G, width-5 for R) on it, with mixed affine addition for the G table.
+  - The wNAF digits are computed on 64-bit words instead of per bit on big integers. That alone
+    was 7.6M fuel of 2.28.0's recovery. The digits are identical: a number has exactly one
+    width-w NAF.
+  - Scalars (mod n) still use the ecdsa library's `Fr`; its inverse is now the largest piece of
+    the recovery (about 3.4M).
+  - `Secp256k1GTable.mo` gains limb copies of its tables (`G_ODD_FE`, `LAMBDA_G_ODD_FE`) and
+    `BETA_FE`. The `Nat` tables are unchanged.
+- `EvmAddress.ecRecover`, `ecRecoverEvm`, `ecRecoverEvmAddress`, `recoverYParity` and
+  `fromCompressedPublicKey` run on the new code with the same results.
+
+### Added
+
+- `Secp256k1Field` (new module, generated) and the three `*_FE` values in `Secp256k1GTable`. Like
+  2.28.0's modules, they are not exported by `lib.mo` but can be imported.
+
+### Tests
+
+- The existing gates are unchanged and pass: `test/secp256k1evm.test.mo` pins the exact key
+  ecrecover returns for both v of all 252 Wycheproof vectors, and `test/secp256k1.test.mo` pins
+  the lenient recovery. Both now run as `// @testmode wasi` (compiled), as does
+  `test/evmaddress.test.mo`.
+- `test/secp256k1field.test.mo` (new, wasi) checks every operation against `Nat` arithmetic
+  mod p:
+  - 2,000 random pairs, and every pair of edge values (0, 1, 2, p − 1, p − 2, 2^32, 2^255, …);
+  - the rare reduction branches random inputs never reach: the third fold (for example
+    (p − 1)(p − 2^64)), the final subtraction, the carry out of `add` and a borrow through each
+    limb of `sub`;
+  - inverse and square root (inputs with roots and without), `fromNat` above p, and a
+    3,000-step chain of mixed operations.
+- `test/secp256k1recover.test.mo` (now wasi) adds:
+  - the limb tables and `BETA_FE`, checked against the `Nat` tables;
+  - the mixed addition's P + P and P + (−P) branches, through chosen u1, u2 and R.
+  - Its existing checks still compare every recovery with the library's.
+- Gateway suites stay interpreted, so their rate-limit loops in `test/noncebinding.test.mo` and
+  `test/operatorlimits.test.mo` now forge an r with no curve point. One-off forgeries keep an
+  on-curve r, so the full check still runs there.
+- CI regenerates `Secp256k1Field.mo` and fails on drift.
+- **Mutation checks:** 35 mutations were tried and 34 failed the tests: each reduction fold and
+  the final subtraction, the add carry and sub borrow, doubling of cross products, the inverse
+  and square-root chains, a square root that doesn't check its root, a corrupted limb table or
+  β, wNAF carries, windows and lengths, the point formulas, and negated digits. The first round
+  found the mixed addition's P + (−P) branch untested; the test above was added and kills it.
+  The one survivor, as in 2.28.0, removes the sign flip that only keeps the half-scalars short:
+  results stay correct and only speed changes.
+- A pre-release adversarial review found no result-changing bug. The five `EvmAddress`
+  functions match 2.28.0 on every input, traps included. Its documentation findings are fixed.
+
+### Upgrade notes
+
+- **Motoko tests that run payments in the interpreter are slower.** A recovery on limb
+  arithmetic is fast compiled but takes about 3.5 s in `moc`'s interpreter (the default
+  `mops test` mode), against about 0.07 s for the old big-integer code. A suite that settles many
+  EVM payments through a Gateway (which must stay interpreted: `Time.now()` traps under
+  `@testmode wasi`) slows down accordingly. Two ways to keep it fast: run pure suites as
+  `// @testmode wasi`, and in rate-limit loops use a forged r with no curve point (ic402 refuses it
+  after a square root, with the same answer). ic402's own suites do both; see
+  test/operatorlimits.test.mo.
+
 ## v2.28.0 — 2026-11-29
 
 Minor. The EVM signature check costs less than half what it did, with identical results. One
