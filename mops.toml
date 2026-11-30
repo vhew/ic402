@@ -21,13 +21,14 @@ base = "0.16.0"
 ic = "4.2.0"
 cbor = "4.1.0"
 sha2 = "0.3.2"
-sha3 = "0.1.1"
 ecdsa = "8.0.1"
 hmac = "1.1.0"
 chacha = "1.0.1"
 
 [dev-dependencies]
 test = "2.1.2"
+# test/keccak.test.mo compares Keccak.mo against it. The library itself no longer uses it (2.28.0).
+sha3 = "0.1.1"
 
 [toolchain]
 moc = "2.1.0"

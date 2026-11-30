@@ -1,18 +1,18 @@
 /// ic402 — EVM address derivation and ECDSA recovery for secp256k1.
 ///
-/// All EC point arithmetic is delegated to herumi's ecdsa library.
-/// This module provides:
+/// Recovery and square roots run on Secp256k1Recover.mo (built on the ecdsa library's field and
+/// point operations); hashing on Keccak.mo. This module provides:
 ///   - Address derivation: compressed pubkey → keccak256 → EVM address
-///   - ecRecover: recover pubkey from ECDSA signature (for EIP-3009)
-///   - keccak256: thin wrapper around mo:sha3
+///   - ecRecover / ecRecoverEvm / ecRecoverEvmAddress: recover the signer of an ECDSA signature
+///   - keccak256
 
 import Array "mo:base/Array";
 import Blob "mo:base/Blob";
 import Nat8 "mo:base/Nat8";
 import Text "mo:base/Text";
 import Result "mo:base/Result";
-import Sha3 "mo:sha3/lib";
-import EcdsaCurve "mo:ecdsa/Curve";
+import Keccak "Keccak";
+import Recover "Secp256k1Recover";
 
 module {
 
@@ -58,7 +58,7 @@ module {
     };
   };
 
-  // ── EC Recovery (using herumi's ecdsa library) ──
+  // ── EC Recovery (Secp256k1Recover.mo) ──
 
   /// True when s is in the lower half of the curve order (s <= n/2), the form USDC's
   /// ECRecover and OpenZeppelin's ECDSA require (EIP-2). Says nothing about s == 0.
@@ -66,22 +66,31 @@ module {
 
   // Q = r^(-1) * (s*R - z*G) for the decompressed nonce point R = (rx, ry), as a compressed
   // SEC1 key. null when Q is the point at infinity.
-  func recoverFromR(curve : EcdsaCurve.Curve, z : Nat, r : Nat, s : Nat, rx : Nat, ry : EcdsaCurve.FpElt) : ?[Nat8] {
-    let rJac = curve.toJacobi(#affine(#fp(rx), ry));
-
-    // u1 = -z * r^(-1) mod n, u2 = s * r^(-1) mod n
-    let rInv = curve.Fr.inv(curve.Fr.fromNat(r));
-    let u1 = curve.Fr.mul(curve.Fr.neg(curve.Fr.fromNat(z)), rInv);
-    let u2 = curve.Fr.mul(curve.Fr.fromNat(s), rInv);
-
-    // Q = u1*G + u2*R
-    switch (curve.fromJacobi(curve.add(curve.mul_base(u1), curve.mul(rJac, u2)))) {
-      case (#zero) { null };
-      case (#affine(#fp(qx), #fp(qy))) {
+  func recoverFromR(z : Nat, r : Nat, s : Nat, rx : Nat, ry : Nat) : ?[Nat8] {
+    switch (Recover.recover(z, r, s, rx, ry)) {
+      case (null) { null };
+      case (?(qx, qy)) {
         let prefix : Nat8 = if (qy % 2 == 0) 0x02 else 0x03;
         ?Array.append([prefix], natToBytes(qx, 32));
       };
     };
+  };
+
+  // The point ecrecover recovers, or null: v is 0 or 1, R.x = r only, R takes v's parity.
+  func recoverEvmPoint(msgHash : [Nat8], rBytes : [Nat8], sBytes : [Nat8], v : Nat8) : ?(Nat, Nat) {
+    if (v > 1) return null;
+    let r = bytesToNat(rBytes);
+    let s = bytesToNat(sBytes);
+    if (r == 0 or r >= SECP256K1_N or s == 0 or s >= SECP256K1_N) return null;
+    switch (Recover.yFromX(r, v == 0)) {
+      case (null) { null };
+      case (?ry) { Recover.recover(bytesToNat(msgHash), r, s, r, ry) };
+    };
+  };
+
+  // keccak256(x || y), last 20 bytes.
+  func addressBytes(x : [Nat8], y : Nat) : [Nat8] {
+    Array.subArray(keccak256(Array.append(x, natToBytes(y, 32))), 12, 20);
   };
 
   /// Recover the public key from an ECDSA signature, exactly as Ethereum's `ecrecover`
@@ -94,14 +103,23 @@ module {
   /// belongs to the caller (Eip712.recoverAuthorizationSigner).
   /// Returns the compressed SEC1 public key (33 bytes) or null.
   public func ecRecoverEvm(msgHash : [Nat8], rBytes : [Nat8], sBytes : [Nat8], v : Nat8) : ?[Nat8] {
-    if (v > 1) return null;
-    let r = bytesToNat(rBytes);
-    let s = bytesToNat(sBytes);
-    if (r == 0 or r >= SECP256K1_N or s == 0 or s >= SECP256K1_N) return null;
-    let curve = EcdsaCurve.Curve(#secp256k1);
-    switch (curve.getYfromX(#fp(r), v == 0)) {
+    switch (recoverEvmPoint(msgHash, rBytes, sBytes, v)) {
       case (null) { null };
-      case (?ry) { recoverFromR(curve, bytesToNat(msgHash), r, s, r, ry) };
+      case (?(qx, qy)) {
+        let prefix : Nat8 = if (qy % 2 == 0) 0x02 else 0x03;
+        ?Array.append([prefix], natToBytes(qx, 32));
+      };
+    };
+  };
+
+  /// The 20-byte EVM address ecrecover returns for this signature, or null: ecRecoverEvm's
+  /// rules, then keccak256(x || y). The same address as
+  /// fromCompressedPublicKey(ecRecoverEvm(…)), without decompressing the key a second time
+  /// (2.28.0). The EIP-3009 check (Eip712.recoverAuthorizationSigner) uses it.
+  public func ecRecoverEvmAddress(msgHash : [Nat8], rBytes : [Nat8], sBytes : [Nat8], v : Nat8) : ?[Nat8] {
+    switch (recoverEvmPoint(msgHash, rBytes, sBytes, v)) {
+      case (null) { null };
+      case (?(qx, qy)) { ?addressBytes(natToBytes(qx, 32), qy) };
     };
   };
 
@@ -127,18 +145,17 @@ module {
       vAdj := if (v == 0) 1 else 0;
     };
 
-    let curve = EcdsaCurve.Curve(#secp256k1);
     let isEven = vAdj == 0 or vAdj == 2;
 
     // Try preferred parity first, then the other
     for (even in [isEven, not isEven].values()) {
       // Decompress R: try x=r, then x=r+n (rare overflow case)
-      let rPoint = switch (curve.getYfromX(#fp(r), even)) {
+      let rPoint = switch (Recover.yFromX(r, even)) {
         case (?y) { ?(r, y) };
         case (null) {
           let rPlusN = r + SECP256K1_N;
           if (rPlusN < SECP256K1_P) {
-            switch (curve.getYfromX(#fp(rPlusN), even)) {
+            switch (Recover.yFromX(rPlusN, even)) {
               case (?y) { ?(rPlusN, y) };
               case (null) { null };
             };
@@ -150,7 +167,7 @@ module {
         case (null) {};
         case (?(rx, ry)) {
           // The point at infinity falls through to the other parity.
-          switch (recoverFromR(curve, z, r, s, rx, ry)) {
+          switch (recoverFromR(z, r, s, rx, ry)) {
             case (?q) { return ?q };
             case (null) {};
           };
@@ -173,11 +190,7 @@ module {
   // ── Hashing ──
 
   /// Compute the keccak256 hash of a byte array.
-  public func keccak256(data : [Nat8]) : [Nat8] {
-    let hasher = Sha3.Keccak(256);
-    hasher.update(data);
-    hasher.finalize();
-  };
+  public func keccak256(data : [Nat8]) : [Nat8] = Keccak.keccak256(data);
 
   /// Compute the keccak256 hash of a text string (UTF-8 encoded).
   public func keccak256Text(text : Text) : [Nat8] {
@@ -198,26 +211,18 @@ module {
 
   /// Derive an EVM address from a 33-byte compressed secp256k1 public key.
   /// Returns a checksumless 0x-prefixed lowercase hex address (42 chars).
-  /// Pipeline: decompress (herumi) → keccak256(x || y) → last 20 bytes
+  /// Pipeline: decompress → keccak256(x || y) → last 20 bytes
   public func fromCompressedPublicKey(compressedKey : [Nat8]) : Result.Result<Text, Text> {
     if (compressedKey.size() != 33) return #err("Invalid key length");
     let prefix = compressedKey[0];
     if (prefix != 0x02 and prefix != 0x03) return #err("Invalid prefix");
 
-    let x = bytesToNat(Array.subArray(compressedKey, 1, 32));
-    let curve = EcdsaCurve.Curve(#secp256k1);
-    let isEven = prefix == 0x02;
-
-    let y = switch (curve.getYfromX(#fp(x), isEven)) {
-      case (?#fp(yVal)) { yVal };
+    let xBytes = Array.subArray(compressedKey, 1, 32);
+    let y = switch (Recover.yFromX(bytesToNat(xBytes), prefix == 0x02)) {
+      case (?yVal) { yVal };
       case (null) { return #err("Point not on curve") };
     };
 
-    // keccak256(x || y) → last 20 bytes
-    let xBytes = Array.subArray(compressedKey, 1, 32);
-    let yBytes = natToBytes(y, 32);
-    let hash = keccak256(Array.append(xBytes, yBytes));
-    let addrBytes = Array.subArray(hash, 12, 20);
-    #ok(toHex(addrBytes));
+    #ok(toHex(addressBytes(xBytes, y)));
   };
 };
