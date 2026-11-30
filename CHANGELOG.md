@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.28.0 — 2026-11-29
 
 Minor. The EVM signature check costs less than half what it did, with identical results. One
 function is added and nothing existing changes; no stored-state change (`STABLE_SCHEMA_VERSION`

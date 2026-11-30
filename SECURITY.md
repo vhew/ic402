@@ -5,11 +5,15 @@ chains via tECDSA) on behalf of canisters and AI agents. Security is the product
 file states the current remediation posture, what is and is not yet production-ready, the
 threat models we design against, and how to report a vulnerability.
 
-> **Current release: v2.27.1** (2.27.0 plus a test-compatibility patch). Operators can now bound the read calls the library makes
-> (`setReadWaits`) and set the global rate limit on EVM signature checks
-> (`setSignatureCheckRate`), which caps how fast a flood of forged payments drains cycles. It also
-> fixes a gas-refused EVM broadcast being reported "not sent" when the nonce re-read failed,
-> although the transfer could still land (not triggerable by a caller; no advisory).
+> **Current release: v2.28.0.** The EVM signature check costs about 83M instructions instead of
+> 179M, with identical results. So a flood of well‑formed forged payments drains cycles about half
+> as fast at any `setSignatureCheckRate` setting. No security fix; no advisory.
+>
+> **v2.27.x** let operators bound the read calls the library makes (`setReadWaits`) and set the
+> global rate limit on EVM signature checks (`setSignatureCheckRate`). It also fixed a gas-refused
+> EVM broadcast being reported "not sent" when the nonce re-read failed, although the transfer
+> could still land (not triggerable by a caller; no advisory). 2.27.1 is a test-compatibility
+> patch.
 >
 > **v2.26.0** was a security release (high; advisory GHSA-wprr-h7f8-pcgc). Free or
 > nearly free requests could make EVM payments read "maybe paid" (`#settlementPending`) or be
@@ -66,7 +70,8 @@ threat models we design against, and how to report a vulnerability.
 
 | Version | Supported | Notes |
 |---|:--:|---|
-| 2.27.x | ✅ | Current (2.27.1). |
+| 2.28.x | ✅ | Current. |
+| 2.27.x | ✅ | Supported (2.27.1). 2.28.0 is a performance release: the signature check costs about half as much. |
 | 2.26.x | ⚠️ | Superseded; upgrade to 2.27.0. A gas-refused EVM broadcast whose nonce re-read fails is reported "not sent" (`#settlementFailed`), although a third provider may still land it. |
 | 2.25.x | ⚠️ | Superseded; upgrade to 2.27.0. Free requests can make EVM payments read "maybe paid" or be refused (high, GHSA-wprr-h7f8-pcgc). |
 | 2.24.x | ⚠️ | Superseded; upgrade to 2.27.0. An HTTP ICP payment can spend another principal's approval to the canister (high, GHSA-wp5r-hc95-q6mf), and EVM recovery and close paths can lose the record of a transfer that may have gone out, so that it is sent again. |
