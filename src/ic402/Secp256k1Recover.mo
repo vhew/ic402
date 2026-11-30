@@ -8,7 +8,7 @@
 ///     not two separate multiplications.
 ///   - The odd multiples of G are precomputed literals (Secp256k1GTable.mo, width 8), not
 ///     rebuilt on every call.
-///   - Doubling skips the Z⁴ term that only a curve with a ≠ 0 needs (secp256k1 has a = 0).
+///   - Doubling skips the Z² squaring, which the library computes even when a = 0 (secp256k1).
 ///   - The square root uses an addition chain on the library's fast multiply, instead of a
 ///     generic exponentiation.
 /// Measured: 2.28.0's CHANGELOG has the instruction counts.
@@ -30,7 +30,8 @@ module {
   type Jacobi = EcdsaCurve.Jacobi;
   type FpElt = EcdsaCurve.FpElt;
 
-  // The curve order n and ⌊n/2⌋ (the library's rHalf).
+  // The curve order n and ⌊n/2⌋. The library flips scalars above ⌊n/2⌋ + 1 (its rHalf); the one
+  // value in between, (n + 1)/2, gives the same point either way.
   let N : Nat = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
   let N_HALF : Nat = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
@@ -95,7 +96,7 @@ module {
 
   // ── Point arithmetic ──
 
-  /// Jacobian doubling for a = 0. The library's dbl also computes the a·Z⁴ term.
+  /// Jacobian doubling for a = 0. The library's dbl skips the a·Z⁴ term too, but still squares Z.
   func dbl0(curve : Curve, (x, y, z) : Jacobi) : Jacobi {
     if (z == #fp(0)) return curve.zeroJ;
     let Fp = curve.Fp;
@@ -193,7 +194,8 @@ module {
   };
 
   /// Q = r⁻¹·(s·R − z·G) for the nonce point R = (rx, ry), in affine (x, y); null when Q is
-  /// the point at infinity. The caller has checked 0 < r, s < n and that R is on the curve.
+  /// the point at infinity. The caller has checked 0 < r, s < n and that R is on the curve: an r
+  /// that is 0 mod n traps (no inverse). z may be any Nat; it is reduced mod n, as before.
   /// rx may differ from r: ecRecover's x = r + n case.
   public func recover(z : Nat, r : Nat, s : Nat, rx : Nat, ry : Nat) : ?(Nat, Nat) {
     let curve = EcdsaCurve.Curve(#secp256k1);

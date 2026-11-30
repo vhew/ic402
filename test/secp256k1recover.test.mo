@@ -105,7 +105,7 @@ suite("recover against the library", func() {
     while (i < 40) {
       let (rx, ry) = onCurveTimes(rand(i));
       let r = rx % N;
-      let z = rand(100 + i); // a full 256-bit hash, often ≥ n
+      let z = rand(100 + i); // a full 256-bit hash (≥ n only with probability ~2^-128; see below)
       let s = rand(200 + i) % N;
       if (r != 0 and s != 0) assert same(z, r, s, rx, ry);
       i += 1;
@@ -120,6 +120,19 @@ suite("recover against the library", func() {
       for (u2 in us.values()) {
         if (u2 != 0) assert same(zFor(u1, r), r, sFor(u2, r), rx, ry);
       };
+    };
+  });
+
+  test("a hash at or above n is reduced mod n, as before", func() {
+    // ecRecover and ecRecoverEvm are public and take any 32-byte hash. No Wycheproof hash and no
+    // random one reaches n (n is within 2^128 of 2^256), so these are chosen.
+    let (rx, ry) = onCurveTimes(rand(88));
+    let r = rx % N;
+    let s = 1 + rand(89) % (N - 1);
+    for (z in [N, N + 1, N + 7, 2 ** 256 - 1].values()) {
+      let got = Recover.recover(z, r, s, rx, ry);
+      assert got == libraryRecover(z, r, s, rx, ry);
+      assert got == Recover.recover(z % N, r, s, rx, ry);
     };
   });
 
