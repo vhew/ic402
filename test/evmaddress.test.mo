@@ -1,5 +1,7 @@
+// @testmode wasi
 /// Test EVM address derivation against well-known Ethereum test vectors.
 /// All expected values verified via `cast wallet address` (foundry).
+/// Compiled to wasi (2.29.0): recovery on limb arithmetic is ~3.5 s a call in the interpreter.
 import EvmAddress "../src/ic402/EvmAddress";
 import EvmUtils "../src/ic402/EvmUtils";
 import EcdsaCurve "mo:ecdsa/Curve";

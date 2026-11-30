@@ -17,12 +17,14 @@ import { test; suite } "mo:test/async";
 let canisterP = Principal.fromText("aaaaa-aa");
 let canisterEvm = "0x1111111111111111111111111111111111111111";
 // The EIP-3009 fields of test/noncebinding.test.mo, with a forged signature: well-formed, so it
-// passes every cheap check, takes a rate token and fails the signature check.
+// passes every cheap check, takes a rate token and fails the signature check. Its r has no curve
+// point (2.29.0), so the check refuses it after a square root: the same answer, without a whole
+// recovery, which takes ~3.5 s in the test interpreter since recovery moved to limb arithmetic.
 let signer = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 let tokenA = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 let network = "eip155:84532";
 let realS = Blob.fromArray(EvmUtils.hexToBytes("3d4668f36cee6112718e6d84883a841dd1bc4601d1007b00c35a05addcb65ef0"));
-let forgedR = Blob.fromArray(Array.tabulate<Nat8>(32, func(i : Nat) : Nat8 { Nat8.fromNat(i + 7) }));
+let forgedR = Blob.fromArray(Array.tabulate<Nat8>(32, func(i : Nat) : Nat8 { Nat8.fromNat(i + 8) }));
 let b32 = Blob.fromArray(Array.tabulate<Nat8>(32, func(_ : Nat) : Nat8 { 1 }));
 let SEC : Int = 1_000_000_000;
 

@@ -1,3 +1,4 @@
+// @testmode wasi
 /// 2.28.0: Secp256k1Recover.mo gives exactly what the ecdsa library's generic path gives.
 ///
 /// test/secp256k1evm.test.mo and test/secp256k1.test.mo pin the recovered key for every
@@ -8,9 +9,11 @@
 ///   - recovery against the library's two separate multiplications (the 2.27 code), for random
 ///     inputs and for chosen u1, u2: zero, ±1, either side of n/2, n − 1, 2^128, and the
 ///     points where the shared chain adds a point to itself or to its negative.
-/// Interpreted, not wasi: big-integer curve loops compiled to wasi have used 7 GB.
+/// Compiled to wasi: limb recovery is ~3.5 s a call in the interpreter. The library reference
+/// below is big-integer, so watch the peak memory (see test/secp256k1.test.mo).
 import Recover "../src/ic402/Secp256k1Recover";
 import GTable "../src/ic402/Secp256k1GTable";
+import Field "../src/ic402/Secp256k1Field";
 import Keccak "../src/ic402/Keccak";
 import EcdsaCurve "mo:ecdsa/Curve";
 import Array "mo:base/Array";
@@ -66,6 +69,16 @@ suite("Secp256k1GTable", func() {
       pt := curve.add(pt, twoG);
     };
     assert GTable.G_ODD.size() == 64;
+  });
+  test("the limb tables (2.29.0) hold the same points, and BETA_FE is β", func() {
+    assert GTable.G_ODD_FE.size() == 64 and GTable.LAMBDA_G_ODD_FE.size() == 64;
+    for (i in GTable.G_ODD.keys()) {
+      let (x, y) = GTable.G_ODD[i];
+      assert GTable.G_ODD_FE[i] == (Field.fromNat(x), Field.fromNat(y));
+      let (lx, ly) = GTable.LAMBDA_G_ODD[i];
+      assert GTable.LAMBDA_G_ODD_FE[i] == (Field.fromNat(lx), Field.fromNat(ly));
+    };
+    assert Field.toNat(GTable.BETA_FE) == 0x7ae96a2b657c07106e64479eac3434e99cf0497512f58995c1396c28719501ee;
   });
   test("LAMBDA_G_ODD[i] is λ·(2i + 1)·G, computed by the library", func() {
     assert GTable.LAMBDA_G_ODD.size() == GTable.G_ODD.size();

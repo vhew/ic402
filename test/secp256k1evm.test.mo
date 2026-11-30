@@ -1,9 +1,9 @@
+// @testmode wasi
 /// Pins EvmAddress.ecRecoverEvm (Ethereum's ecrecover) and the EIP-3009 payment path built on it,
 /// Eip712.recoverAuthorizationSigner. See test/secp256k1.test.mo for the shared fixtures and for
 /// ecRecover, the lenient recovery.
 ///
-/// Runs in the interpreter on purpose, like test/secp256k1.test.mo (see the note there): compiled
-/// to wasi, recovery-heavy tests peaked at 7 GB and killed the CI runner. Each of the ~510
+/// Compiled to wasi, like test/secp256k1.test.mo (see the note there on memory). Each of the ~510
 /// recoveries here is done once and every test reads the results.
 import EvmAddress "../src/ic402/EvmAddress";
 import EvmUtils "../src/ic402/EvmUtils";

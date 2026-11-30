@@ -80,6 +80,11 @@ func expiredPayment(serverNonce : Blob) : Types.PaymentSignature {
   withAuthz(payment(serverNonce, realR), func(a) { { a with validBefore = 100; v = 28 : Nat8; r = expiredR; s = expiredS } });
 };
 let forgedR = Blob.fromArray(Array.tabulate<Nat8>(32, func(i : Nat) : Nat8 { Nat8.fromNat(i + 7) }));
+// 2.29.0: an r with no curve point (x³ + 7 has no square root). The signature check refuses it
+// at its first step, a square root, with the same answer as any forged signature. The metering
+// loops below use it, because a whole recovery takes ~3.5 s in the test interpreter since
+// recovery moved to limb arithmetic; the single forgeries keep forgedR, which runs all of it.
+let offCurveR = Blob.fromArray(Array.tabulate<Nat8>(32, func(i : Nat) : Nat8 { Nat8.fromNat(i + 8) }));
 let none = Blob.fromArray([]);
 
 /// A gateway whose EVM recipient is derived (restored), so an EVM settle reaches the signature
@@ -252,7 +257,7 @@ await suite("2.26.0: the lock on a server nonce belongs to one payment", func() 
 });
 
 await suite("2.26.0: the global bucket is taken right before the signature check, not first", func() : async () {
-  // The signature check costs ~180M instructions (measured 2026-11-29), so it stays metered by the
+  // The signature check costs ~180M instructions (measured 2026-11-29; ~14M since 2.29.0), so it stays metered by the
   // global bucket (60 at once, +2 a second; the test interpreter's clock does not move, so no
   // refill here). 2.26.0 takes the token only after every cheap check: a malformed request spends
   // none, so it cannot empty the bucket. A flood of well-formed forgeries still can (known
@@ -272,7 +277,7 @@ await suite("2.26.0: the global bucket is taken right before the signature check
     // instructions each, for anyone).
     let g = gateway();
     var i = 0;
-    while (i < 60) { assert isInvalidSig(await g.settle(payment(none, forgedR), ?5000)); i += 1 };
+    while (i < 60) { assert isInvalidSig(await g.settle(payment(none, offCurveR), ?5000)); i += 1 };
     assert isRateLimited(await g.settle(payment(none, forgedR), ?5000));
     assert isRateLimited(await g.settle(payment(none, realR), ?5000)); // the residual: honest payers wait too
   });
@@ -288,7 +293,7 @@ await suite("2.26.0: the global bucket is taken right before the signature check
     };
     assert g.verifyPayment(payment(none, realR), 5000, canisterEvm, tokenA).isValid;
     i := 1;
-    while (i < 60) { ignore g.verifyPayment(payment(none, forgedR), 5000, canisterEvm, tokenA); i += 1 };
+    while (i < 60) { ignore g.verifyPayment(payment(none, offCurveR), 5000, canisterEvm, tokenA); i += 1 };
     assert g.verifyPayment(payment(none, realR), 5000, canisterEvm, tokenA).invalidReason == ?"rate_limited";
   });
 
@@ -312,7 +317,7 @@ await suite("2.26.0: the global bucket is taken right before the signature check
     };
     i := 0;
     while (i < 60) {
-      switch (await g.openSession(caller(100 + i), intent, cfg, { payment(none, forgedR) with publicKey = ?b32 })) {
+      switch (await g.openSession(caller(100 + i), intent, cfg, { payment(none, offCurveR) with publicKey = ?b32 })) {
         case (#err(r)) { assert isInvalidSig(r) };
         case (#ok(_)) { assert false };
       };

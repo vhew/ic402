@@ -1,3 +1,4 @@
+// @testmode wasi
 /// Conformance suite for ic402's two secp256k1 signer recoveries:
 ///   - EvmAddress.ecRecoverEvm, Ethereum's ecrecover exactly. Eip712.recoverAuthorizationSigner
 ///     uses it for every EIP-3009 payment check (/verify, settle, EVM session-open), so ic402
@@ -13,9 +14,11 @@
 /// test/fixtures/secp256k1/README.md.
 ///
 /// This file pins ecRecover. ecRecoverEvm and the payment path are pinned in
-/// test/secp256k1evm.test.mo. Both run in the INTERPRETER on purpose (~50 s each, under 300 MB).
-/// Compiled to wasi this file ran in ~5 s but peaked at 7 GB of memory, and with the strict
-/// suite added the CI runner was killed twice (2.18.2). Keep the recoveries out of wasi.
+/// test/secp256k1evm.test.mo. Both are compiled to wasi. Until 2.28 they ran in the interpreter,
+/// because the big-integer recovery compiled to wasi peaked at 7 GB and the CI runner was killed
+/// twice (2.18.2). Since 2.29.0 recovery runs on fixed-width limbs: compiled, this file takes ~5 s
+/// and under 2 GB, while one recovery takes ~3.5 s in the interpreter. Check the peak memory
+/// (/usr/bin/time -l mops test --mode wasi secp256k1) before adding recoveries here.
 ///
 /// HOW A VECTOR IS JUDGED. Wycheproof gives (public key, message, r || s) and asks "does this
 /// verify?". ecRecover instead takes a digest, r, s and a recovery id v, and returns a key. ic402

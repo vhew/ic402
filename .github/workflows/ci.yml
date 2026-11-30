@@ -371,3 +371,7 @@ jobs:
       - run: node scripts/gen-secp256k1-gtable.mjs
       - name: Fail if Secp256k1GTable.mo is stale (run scripts/gen-secp256k1-gtable.mjs and commit)
         run: git diff --exit-code src/ic402/Secp256k1GTable.mo
+      # 2.29.0: the limb field arithmetic (fully unrolled multiply and square).
+      - run: node scripts/gen-secp256k1-field.mjs
+      - name: Fail if Secp256k1Field.mo is stale (run scripts/gen-secp256k1-field.mjs and commit)
+        run: git diff --exit-code src/ic402/Secp256k1Field.mo
