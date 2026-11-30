@@ -1,5 +1,86 @@
 # Changelog
 
+## Unreleased
+
+Minor. The EVM signature check costs less than half what it did, with identical results. One
+function is added and nothing existing changes; no stored-state change (`STABLE_SCHEMA_VERSION`
+stays 1).
+
+### Changed
+
+- **The EIP-3009 signature check is about 83M instructions, down from 179M.** Measured on a local
+  replica with the performance counter, 2.27.1 and this build on the same run:
+
+  | | 2.27.1 | 2.28.0 |
+  |---|---|---|
+  | `Eip712.verifyAuthorization`, real signature | 179.0M | 82.8M |
+  | the same, forged signature | 179.8M | 81.5M |
+  | `EvmAddress.keccak256`, 64 bytes | 1.90M | 0.11M |
+  | `HttpHandler.parseX402PaymentHeader` (unchanged) | 22.2M | 22.2M |
+
+  - **What it changes for operators:** a forged well-formed payment now costs about 0.2B cycles
+    on a 13-node subnet instead of about 0.4B. That is about 105M instructions for parsing and
+    the check, at the 2 cycles per instruction the IC bills wasm64 there. This is estimated from
+    the measured instructions; it is not a whole-message measurement. So the drain a flood can
+    cause, up to perMinute × 1,440 × the cost per check a day, roughly halves: about 36T at the
+    default 120 a minute, about 9T at 30. The rate bucket and its defaults are unchanged.
+  - Parsing plus the check (~105M) would now fit under `inspect_message`'s 200M limit. ic402
+    still doesn't run it there: inspect is skipped for calls from other canisters, so the update
+    path must verify and meter regardless.
+- **How:** the ecdsa library (still held at 8.0.1) already used Jacobian coordinates, the GLV
+  endomorphism and wNAF. The savings come from elsewhere, all inside ic402 and through the
+  library's public field and point operations only:
+  - `Secp256k1Recover.mo` computes Q = u1·G + u2·R as one shared doubling chain over the four GLV
+    half-scalars (Strauss), instead of two separate multiplications.
+  - The odd multiples of G are precomputed literals (`Secp256k1GTable.mo`, width 8). The library
+    rebuilt its table on every call. Motoko can't compute module-level values, so
+    `scripts/gen-secp256k1-gtable.mjs` generates the file, and CI fails if it drifts.
+  - Doubling skips one squaring of Z that the library's formula computes and secp256k1 (a = 0)
+    doesn't use.
+  - The square root uses an addition chain on the library's fast multiply.
+  - The EIP-3009 check goes straight from the recovered point to the address. Before, it
+    compressed the key and then decompressed it again.
+  - `Keccak.mo` replaces mo:sha3 behind `EvmAddress.keccak256`: the 25 state lanes are local
+    `Nat64` variables and the rounds are unrolled. Every keccak hash in ic402 goes through it.
+    mo:sha3 is now only a dev dependency, used by the tests to compare.
+- `EvmAddress.ecRecover`, `ecRecoverEvm`, `recoverYParity` and `fromCompressedPublicKey` run on
+  the new code with the same results.
+
+### Added
+
+- `EvmAddress.ecRecoverEvmAddress(msgHash, r, s, v) : ?[Nat8]`: the 20-byte address ecrecover
+  returns. It equals `fromCompressedPublicKey(ecRecoverEvm(…))`, without the second
+  decompression. `Eip712.recoverAuthorizationSigner` uses it.
+- Three new modules: `Keccak`, `Secp256k1Recover` and `Secp256k1GTable`. They are not exported by
+  `lib.mo`, but the package publishes every module, so they can be imported.
+  `Secp256k1Recover.recover` expects what EvmAddress checks first: 0 < r, s < n and R on the curve.
+  An r that is 0 mod n traps.
+
+### Tests
+
+- The existing gate is unchanged and passes: `test/secp256k1evm.test.mo` pins the exact key
+  ecrecover returns for both v of all 252 Wycheproof vectors (504 recoveries, cross-checked
+  against @noble/curves), and `test/secp256k1.test.mo` pins the lenient recovery.
+- `test/secp256k1recover.test.mo` checks old against new:
+  - every table entry, recomputed with the library;
+  - the square root against the library's, including x ≥ p;
+  - recovery against the library's two separate multiplications, for random inputs and for
+    chosen u1, u2: 0, ±1, either side of n/2, n − 1, 2^128, and the cases where the shared
+    chain adds a point to itself or to its negative (infinity, so null);
+  - hashes at or above n (n, n + 1, n + 7, 2^256 − 1), which no fixture reaches.
+- `test/keccak.test.mo` (wasi) checks:
+  - published digests;
+  - @noble/hashes digests at and around the 136-byte block boundary;
+  - agreement with mo:sha3 for every length from 0 to 300.
+- `test/secp256k1evm.test.mo` checks that `ecRecoverEvmAddress` equals the 2.27 route.
+- `test/awaitfree.test.mo` imports the three new modules.
+- **Mutation checks:** 14 mutations were tried and 13 failed the tests: a corrupted table entry,
+  a dropped digit sign, a broken square-root step, a wrong keccak rotation or padding, a wrong
+  doubling term, swapped parities, a missing λ map, the wrong y in the address, and a hash not
+  reduced mod n (found by the pre-release review, which added the test above). The one
+  survivor removes a sign flip that only keeps the half-scalars short. The results stay correct
+  and only speed changes, so no correctness test can catch it.
+
 ## v2.27.1 — 2026-11-29
 
 Patch. No behaviour change.

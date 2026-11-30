@@ -162,15 +162,8 @@ module {
     let structHash = hashTransferWithAuthorization(from, to, value, validAfter, validBefore, nonce);
     let msgHash = digest(domSep, structHash);
 
-    let recoveredPubKey = switch (EvmAddress.ecRecoverEvm(msgHash, r, s, recoveryId)) {
-      case (?pk) { pk };
-      case (null) { return null };
-    };
-
-    switch (EvmAddress.fromCompressedPublicKey(recoveredPubKey)) {
-      case (#ok(addrHex)) { ?EvmUtils.hexToBytes(addrHex) };
-      case (#err(_)) { null };
-    };
+    // Straight from the recovered point to the address (2.28.0): no second decompression.
+    EvmAddress.ecRecoverEvmAddress(msgHash, r, s, recoveryId);
   };
 
   /// Verify that the authorization is signed by the `from` address.

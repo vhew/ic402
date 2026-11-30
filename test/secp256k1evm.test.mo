@@ -102,6 +102,38 @@ suite("ecRecoverEvm — Ethereum's ecrecover, for every signature the chain chec
       assert EvmAddress.ecRecoverEvm(h, r, s, 1) == opt(p.evm1);
     });
   };
+
+  test("ecRecoverEvmAddress is the address of ecRecoverEvm's key, or none (every 8th vector)", func() {
+    // 2.28.0: the EIP-3009 check goes straight from the point to the address. It must equal
+    // the 2.27 route, fromCompressedPublicKey(ecRecoverEvm(…)).
+    func viaKey(key : ?[Nat8]) : ?[Nat8] = switch (key) {
+      case (null) { null };
+      case (?k) {
+        switch (EvmAddress.fromCompressedPublicKey(k)) {
+          case (#ok(a)) { ?EvmUtils.hexToBytes(a) };
+          case (#err(_)) { assert false; null };
+        };
+      };
+    };
+    var addresses = 0;
+    var i = 0;
+    while (i < strict.size()) {
+      let x = strict[i];
+      let sig = Blob.toArray(x.w.sig);
+      if (sig.size() == 64) {
+        let h = Blob.toArray(x.w.hash);
+        let r = Array.subArray(sig, 0, 32);
+        let s = Array.subArray(sig, 32, 32);
+        for ((v, key) in [(0 : Nat8, x.evm0), (1 : Nat8, x.evm1)].values()) {
+          let got = EvmAddress.ecRecoverEvmAddress(h, r, s, v);
+          assert got == viaKey(key);
+          if (got != null) addresses += 1;
+        };
+      };
+      i += 8;
+    };
+    assert addresses > 20; // not vacuous
+  });
 });
 
 suite("Eip712.recoverAuthorizationSigner recovers as ecrecover does", func() {
