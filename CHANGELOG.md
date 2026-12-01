@@ -15,8 +15,10 @@ small, older API edges change; nothing on ic402's own payment paths does. No sto
 - **`Eip712.recoverAuthorizationSigner` returns null for a malformed length**, as its doc says:
   `tokenAddress`, `from` and `to` must be 20 bytes, `nonce`, `r` and `s` 32. Before, a short
   nonce or address trapped, and an `r` or `s` of another length could still recover.
-  `verifyAuthorization` (what `settle`, `verifyPayment` and session open use) already checked
-  lengths itself and is unchanged.
+  **Pass `r` and `s` as full 32-byte words:** a value whose top byte is zero, written in 31
+  bytes, now gives null (about 1 signature in 256 for r, 1 in 128 for s). `verifyAuthorization`
+  (what `settle`, `verifyPayment` and session open use) already required 32 bytes and is
+  unchanged.
 
 ### Tests
 
@@ -25,14 +27,16 @@ testing against @noble/curves and @noble/hashes: about 60,000 recoveries, 2.4M f
 pairs and 8,000 keccak inputs, with no mismatch) found these gaps. Each could have let a future
 regression pass CI.
 
-- `test/secp256k1field.test.mo`: every result is now checked to be canonical (each limb below
-  2^32), not only equal as a number. New cases cover `neg`'s borrow stopping at each limb and
-  `add` near 2^256. 17 mutants that passed the old suite fail it now.
+- `test/secp256k1field.test.mo`: the results of `mul`, `sqr`, `add`, `sub` and `neg` are now
+  checked to be canonical (each limb below 2^32), not only equal as a number. New cases cover
+  `neg`'s borrow stopping at each limb, and `add` and `sqr` results just below 2^256. Mutants
+  that passed the old suite (the review found 17) fail it now.
 - `test/secp256k1recover.test.mo`: eight vectors force P + P or P + (−P) mid-chain in each of the
-  four tables (G, λ·G, R, λ·R). Attackers can choose r and s to reach these additions; before,
-  only the G table's last step was pinned.
-- `test/evmaddress.test.mo`: the Hardhat #0 vector was misaligned by one byte and never asserted.
-  It is corrected and pinned, and it is the first test of `recoverYParity` answering 0 (the
+  four tables (G, λ·G, R, λ·R). Attackers can choose r and s to reach these additions. The
+  earlier tests reached the same branches only through a few chosen cases (R = ±G, and the G
+  table's last step); now every table's path is pinned.
+- `test/evmaddress.test.mo`: the Hardhat #0 vector (two copies) was misaligned by one byte and
+  never asserted. It is corrected and pinned, and it is the first test of `recoverYParity` answering 0 (the
   canister's own signatures need that answer about half the time).
 - `test/secp256k1evm.test.mo` and `test/evmaddress.test.mo` cover the two fixes above.
 

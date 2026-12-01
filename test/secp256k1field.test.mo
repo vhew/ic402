@@ -145,6 +145,20 @@ suite("Secp256k1Field against Nat", func() {
     };
   });
 
+  test("sqr: a result just below 2^256 with one limb not all ones is not reduced", func() {
+    // a² mod p = 2^256 − 1 − 2^(32k) (− 4 for k = 5): limbs all ones except limb k (and limb 0 for
+    // k = 5). It is below p, so the final subtraction must check limb k before it fires.
+    for ((a, want) in [
+      (0x2ed3d027231e3c0611921d7cb39f44532b98b518832547c2dfb1b145862c20ca, 2 ** 256 - 1 - 2 ** 64),
+      (0x71c23df9c2530e8c75903011ebdacc9ad6ac04a92dbcfa339a8eeef75cdaf40, 2 ** 256 - 1 - 2 ** 96),
+      (0x994d138a3d8079d9ed28cecf958c5ea119eeefe3781ae730610d693a0ef80264, 2 ** 256 - 1 - 2 ** 128),
+      (0x64e7841f8dc4974e7bad7e53c549fe233a0179b8043e3f5796161a8527044a16, 2 ** 256 - 5 - 2 ** 160),
+    ].values()) {
+      assert nat(Field.sqr(fe(a))) == want;
+      assert nat(Field.mul(fe(a), fe(a))) == want;
+    };
+  });
+
   test("add: carry past 2^256 and results in [p, 2^256)", func() {
     assert Field.add(fe(P - 1), Field.one) == Field.zero;
     assert nat(Field.add(fe(P - 1), fe(P - 1))) == P - 2;

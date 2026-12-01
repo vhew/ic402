@@ -126,9 +126,10 @@ module {
   /// Recover the signer of a TransferWithAuthorization EIP-712 signature.
   /// Uses custom token name/version for the domain separator (handles testnet USDC).
   /// Returns the recovered signer address (20 bytes), or null if verification fails or the
-  /// signature is not in a form USDC accepts on chain (see below). 2.29.1: also null for a
-  /// malformed length (tokenAddress, from and to must be 20 bytes; nonce, r and s 32), which
-  /// trapped before, and for an r or s longer than 32 bytes, which could recover before.
+  /// signature is not in a form USDC accepts on chain (see below). 2.29.1: also null unless
+  /// tokenAddress, from and to are 20 bytes and nonce, r and s are 32. Before, a bad address or
+  /// nonce length trapped, and an r or s of any length was read as a number. Pass r and s as full
+  /// 32-byte words: a value whose top byte is zero, written in 31 bytes, now gives null.
   public func recoverAuthorizationSigner(
     chainId : Nat,
     tokenAddress : [Nat8],

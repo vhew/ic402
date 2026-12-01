@@ -82,13 +82,13 @@ function reduceTail(indent) {
   }
   e(`${indent}var t8 : Nat64 = c15;`);
   propagate('t', 0, 8, indent);
-  e(`${indent}// Fold the overflow (t8 < 2^35) in again.`);
+  e(`${indent}// Fold the overflow (t8 ≤ 2^32 + 977) in again.`);
   e(`${indent}t0 +%= t8 *% 977;`);
   e(`${indent}t1 +%= t8;`);
   e(`${indent}t8 := 0;`);
   propagate('t', 0, 8, indent);
   e(
-    `${indent}// At most one more overflow; when there is one, the rest is below 2^68, so this last`,
+    `${indent}// At most one more overflow; when there is one, the rest is below (2^32 + 977)^2, so this last`,
   );
   e(`${indent}// fold cannot overflow.`);
   e(`${indent}t0 +%= t8 *% 977;`);

@@ -273,8 +273,8 @@ await suite("2.26.0: the global bucket is taken right before the signature check
   });
 
   await test("well-formed payments are metered: the 61st signature check in a burst is refused", func() : async () {
-    // Mutation: no token before the signature check (the check would run unmetered, ~180M
-    // instructions each, for anyone).
+    // Mutation: no token before the signature check (the check would run unmetered, ~14M
+    // instructions each since 2.29.0, for anyone).
     let g = gateway();
     var i = 0;
     while (i < 60) { assert isInvalidSig(await g.settle(payment(none, offCurveR), ?5000)); i += 1 };
@@ -338,8 +338,9 @@ await suite("2.26.0: precheckEvmPayment, for an integrator's inspect", func() : 
     let g = gateway();
     let n = g.requireEvm(5000)[0].nonce;
     assert g.precheckEvmPayment(payment(n, realR), 5000, null) == #ok;
-    // No signature check (~180M instructions; it does not fit inspect): a forged signature on a
-    // well-formed payment passes the filter and is refused by settle, which meters the check.
+    // No signature check (settle meters it; inspect alone would not cover calls from other
+    // canisters): a forged signature on a well-formed payment passes the filter and is refused by
+    // settle.
     assert g.precheckEvmPayment(payment(n, forgedR), 5000, null) == #ok;
     assert g.precheckEvmPayment(payment(n, realR), 4000, null) == #err("invalid_exact_evm_payload_authorization_value_mismatch");
     let elsewhere = { payment(n, realR) with authorization = ?{ (switch (payment(n, realR).authorization) { case (?a) { a }; case (null) { assert false; loop {} } }) with to = "0x2222222222222222222222222222222222222222" } };

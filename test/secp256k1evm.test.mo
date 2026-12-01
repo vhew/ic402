@@ -198,6 +198,16 @@ suite("Eip712.recoverAuthorizationSigner recovers as ecrecover does", func() {
     assert call(token, from, from, short(nonce), r, s) == null;
     assert call(token, from, from, nonce, long(r), s) == null;
     assert call(token, from, from, nonce, r, long(s)) == null;
-    assert call(token, from, from, nonce, short(r), s) == null;
+    // Too short, though the value is the same: s = 12345 fits in 31 bytes, and x(153·G) has a zero
+    // top byte, so these recovered before 2.29.1 (a non-curve short r would be null anyway).
+    assert call(token, from, from, nonce, r, short(s)) == null;
+    let #affine(#fp(rx153), #fp(_)) = curve.fromJacobi(curve.mul_base(#fr(153))) else {
+      assert false;
+      return;
+    };
+    assert rx153 < 2 ** 248;
+    let r153 = EvmUtils.natToBytes(rx153, 32);
+    assert call(token, from, from, nonce, r153, s) != null;
+    assert call(token, from, from, nonce, short(r153), s) == null;
   });
 });
