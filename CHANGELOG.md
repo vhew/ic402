@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## v2.29.1 — 2026-11-30
 
-Patch (planned as 2.29.1): follow-ups from an independent review of the maths 2.28.0 and 2.29.0
+Patch: follow-ups from an independent review of the maths 2.28.0 and 2.29.0
 introduced. The review found no bug in recovery, field arithmetic, keccak or their callers. Two
 small, older API edges change; nothing on ic402's own payment paths does. No stored-state change.
 
