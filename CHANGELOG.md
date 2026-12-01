@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+Patch (planned as 2.29.1): follow-ups from an independent review of the maths 2.28.0 and 2.29.0
+introduced. The review found no bug in recovery, field arithmetic, keccak or their callers. Two
+small, older API edges change; nothing on ic402's own payment paths does. No stored-state change.
+
+### Fixed
+
+- **`EvmAddress.fromCompressedPublicKey` rejects x ≥ p** with `#err("Point not on curve")`, as
+  SEC1 requires. Before, such an x was decompressed as x − p while the address hashed the
+  unreduced bytes, so it returned an address that no key has. Keys from the management canister
+  or from recovery always have x < p, so ic402's own callers never passed one.
+- **`Eip712.recoverAuthorizationSigner` returns null for a malformed length**, as its doc says:
+  `tokenAddress`, `from` and `to` must be 20 bytes, `nonce`, `r` and `s` 32. Before, a short
+  nonce or address trapped, and an `r` or `s` of another length could still recover.
+  `verifyAuthorization` (what `settle`, `verifyPayment` and session open use) already checked
+  lengths itself and is unchanged.
+
+### Tests
+
+The review's four parts (field arithmetic, point maths and recovery, callers, and differential
+testing against @noble/curves and @noble/hashes: about 60,000 recoveries, 2.4M field operation
+pairs and 8,000 keccak inputs, with no mismatch) found these gaps. Each could have let a future
+regression pass CI.
+
+- `test/secp256k1field.test.mo`: every result is now checked to be canonical (each limb below
+  2^32), not only equal as a number. New cases cover `neg`'s borrow stopping at each limb and
+  `add` near 2^256. 17 mutants that passed the old suite fail it now.
+- `test/secp256k1recover.test.mo`: eight vectors force P + P or P + (−P) mid-chain in each of the
+  four tables (G, λ·G, R, λ·R). Attackers can choose r and s to reach these additions; before,
+  only the G table's last step was pinned.
+- `test/evmaddress.test.mo`: the Hardhat #0 vector was misaligned by one byte and never asserted.
+  It is corrected and pinned, and it is the first test of `recoverYParity` answering 0 (the
+  canister's own signatures need that answer about half the time).
+- `test/secp256k1evm.test.mo` and `test/evmaddress.test.mo` cover the two fixes above.
+
+### Docs
+
+- Cost comments in `Gateway.mo` and `Sessions.mo` still gave 2.27's figures (~180M instructions,
+  0.4B cycles and 70T a day per forged flood, and "the signature check does not fit inspect").
+  They now give 2.29.0's: ~14M instructions, 0.10B cycles (measured by an integrator), ~17T a day
+  at 120 a minute.
+- `EvmAddress.mo` no longer says recovery runs on the ecdsa library's field operations.
+  `Eip712.recoverAuthorizationSigner` notes that a payer address with code (an EIP-7702 delegate)
+  is checked by EIP-1271 on chain: settle's simulation catches it, `/verify` alone does not.
+- `scripts/gen-secp256k1-field.mjs` states tighter (still sound) overflow bounds.
+
 ## v2.29.0 — 2026-11-30
 
 Minor. The EVM signature check costs about a sixth of what it did in 2.28.0, with identical

@@ -751,8 +751,8 @@ module {
         return #err(#invalidSignature("Public key must be a 32-byte Ed25519 key, not a small-order point (anyone can sign as one)"));
       };
 
-      // SEC-0 (round 2): the Gateway's global bucket meters the signature check below (~180M
-      // instructions). 2.26.0: taken only here, after every cheap check, so a malformed open costs
+      // SEC-0 (round 2): the Gateway's global bucket meters the signature check below (~14M
+      // instructions since 2.29.0; 180M before 2.28.0). 2.26.0: taken only here, after every cheap check, so a malformed open costs
       // no token. admitRateFn is injected by the Gateway (no-op default for unit tests).
       switch (admitRateFn()) {
         case (#ok) {};

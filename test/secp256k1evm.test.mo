@@ -170,4 +170,34 @@ suite("Eip712.recoverAuthorizationSigner recovers as ecrecover does", func() {
     assert recover(v + 27) == null;
     assert recover(1 - v) != null; // the other parity is a real recovery, on chain too
   });
+
+  test("a malformed length gives null, not a trap or a recovery (2.29.1)", func() {
+    // Its doc promises null; before 2.29.1 a short nonce or address trapped in the ABI encoder
+    // and a 33-byte r or s with a leading zero still recovered. (verifyAuthorization already
+    // checked lengths itself; integrators can call this directly.)
+    let curve = EcdsaCurve.Curve(#secp256k1);
+    let token = Array.tabulate<Nat8>(20, func(_) = 0xcc);
+    let from = Array.tabulate<Nat8>(20, func(_) = 0xab);
+    let nonce = Array.tabulate<Nat8>(32, func(_) = 0x01);
+    let #affine(#fp(rx), #fp(_)) = curve.fromJacobi(curve.mul_base(#fr(7))) else {
+      assert false;
+      return;
+    };
+    let r = EvmUtils.natToBytes(rx, 32);
+    let s = EvmUtils.natToBytes(12345, 32);
+    let call = func(tk : [Nat8], fr : [Nat8], to : [Nat8], nc : [Nat8], rb : [Nat8], sb : [Nat8]) : ?[Nat8] = Eip712.recoverAuthorizationSigner(
+      8453, tk, fr, to, 1, 0, 1, nc, 0, rb, sb, ?"USD Coin", ?"2",
+    );
+    // Well-formed: some signer is recovered (any r on the curve with a low s is a signature).
+    assert call(token, from, from, nonce, r, s) != null;
+    let short = func(b : [Nat8]) : [Nat8] = Array.subArray(b, 1, b.size() - 1);
+    let long = func(b : [Nat8]) : [Nat8] = Array.append<Nat8>([0], b);
+    assert call(short(token), from, from, nonce, r, s) == null;
+    assert call(token, long(from), from, nonce, r, s) == null;
+    assert call(token, from, [], nonce, r, s) == null;
+    assert call(token, from, from, short(nonce), r, s) == null;
+    assert call(token, from, from, nonce, long(r), s) == null;
+    assert call(token, from, from, nonce, r, long(s)) == null;
+    assert call(token, from, from, nonce, short(r), s) == null;
+  });
 });

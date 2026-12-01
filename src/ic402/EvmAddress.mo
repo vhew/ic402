@@ -1,7 +1,8 @@
 /// ic402 — EVM address derivation and ECDSA recovery for secp256k1.
 ///
-/// Recovery and square roots run on Secp256k1Recover.mo (built on the ecdsa library's field and
-/// point operations); hashing on Keccak.mo. This module provides:
+/// Recovery and square roots run on Secp256k1Recover.mo, on ic402's own field arithmetic
+/// (Secp256k1Field.mo) since 2.29.0; only scalars mod n use the ecdsa library. Hashing runs on
+/// Keccak.mo. This module provides:
 ///   - Address derivation: compressed pubkey → keccak256 → EVM address
 ///   - ecRecover / ecRecoverEvm / ecRecoverEvmAddress: recover the signer of an ECDSA signature
 ///   - keccak256
@@ -13,6 +14,7 @@ import Text "mo:base/Text";
 import Result "mo:base/Result";
 import Keccak "Keccak";
 import Recover "Secp256k1Recover";
+import Field "Secp256k1Field";
 
 module {
 
@@ -177,8 +179,9 @@ module {
     null;
   };
 
-  /// Determine yParity by trying both v=0 and v=1 and comparing
-  /// the recovered public key to the known canister public key.
+  /// Determine yParity: 0 when recovery with v = 0 gives the known public key, otherwise 1.
+  /// For a valid signature by that key one of the two does, so 1 is not re-checked; for any other
+  /// signature the answer means nothing.
   public func recoverYParity(msgHash : [Nat8], rBytes : [Nat8], sBytes : [Nat8], knownPubKey : [Nat8]) : Nat8 {
     switch (ecRecover(msgHash, rBytes, sBytes, 0)) {
       case (?recovered) { if (recovered == knownPubKey) return 0 };
@@ -212,13 +215,18 @@ module {
   /// Derive an EVM address from a 33-byte compressed secp256k1 public key.
   /// Returns a checksumless 0x-prefixed lowercase hex address (42 chars).
   /// Pipeline: decompress → keccak256(x || y) → last 20 bytes
+  /// 2.29.1: x must be below p, as SEC1 requires. Before, x ≥ p was decompressed as x − p but the
+  /// address hashed the unreduced bytes, giving an address no key has. Keys from the management
+  /// canister or from recovery always have x < p, so ic402's own callers are unaffected.
   public func fromCompressedPublicKey(compressedKey : [Nat8]) : Result.Result<Text, Text> {
     if (compressedKey.size() != 33) return #err("Invalid key length");
     let prefix = compressedKey[0];
     if (prefix != 0x02 and prefix != 0x03) return #err("Invalid prefix");
 
     let xBytes = Array.subArray(compressedKey, 1, 32);
-    let y = switch (Recover.yFromX(bytesToNat(xBytes), prefix == 0x02)) {
+    let x = bytesToNat(xBytes);
+    if (x >= Field.P) return #err("Point not on curve");
+    let y = switch (Recover.yFromX(x, prefix == 0x02)) {
       case (?yVal) { yVal };
       case (null) { return #err("Point not on curve") };
     };

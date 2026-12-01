@@ -502,7 +502,8 @@ module {
   };
 
   /// A square root of a, or null when a has none. The root returned is a^((p + 1)/4), the
-  /// one the ecdsa library's Fp.pow gives. (253 squarings, 13 multiplications.)
+  /// one the ecdsa library's Fp.pow gives. (253 squarings and 13 multiplications, plus one
+  /// squaring to check the root.)
   public func sqrt(a : Fe) : ?Fe {
     let (x, x22, x2) = x223(a);
     var t = mul(sqrN(x, 23), x22);

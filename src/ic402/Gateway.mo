@@ -387,8 +387,9 @@ module {
     func facilitatorIntervalNs() : Nat { 60_000_000_000 / facilitatorPerMinute };
 
     /// Pure rate-limit admission (token bucket only, NO cycle floor). SEC-0: settle, verifyPayment
-    /// and openSession call this right before the signature check (~180M instructions of
-    /// attacker-triggerable work, measured 2026-11-29), so a flood cannot run it unmetered.
+    /// and openSession call this right before the signature check (attacker-triggerable work:
+    /// ~14M instructions since 2.29.0, 180M when first measured on 2026-11-29), so a flood cannot
+    /// run it unmetered.
     /// 2.26.0: after every cheap check, so only a well-formed payment spends a token. Keyed on
     /// nothing: a flood of well-formed forgeries can still exhaust it (known residual).
     func admitRate() : { #ok; #throttled } {
@@ -401,11 +402,12 @@ module {
     /// 2.27.0: set the global rate limit on EVM signature checks: at most `burst` at once, then
     /// `perMinute` a minute (one token every 60/perMinute seconds). The defaults are 60 and 120.
     /// settle, settleToSplit, verifyPayment, EVM openSession and facilitatorAdmit share it.
-    /// - Each signature check a forged payment reaches costs up to about 0.4B cycles (~200M
-    ///   instructions for parsing and the check; an integrator measured ~0.4B for the whole message
-    ///   on its canister, garbage collection included), so a flood of well-formed forgeries drains
-    ///   up to about perMinute x 1,440 x 0.4B cycles a day until the cycle floor stops payments:
-    ///   about 70T a day at 120 a minute, about 17T at 30.
+    /// - Each forged payment that reaches the signature check costs about 0.1B cycles (2.29.0: an
+    ///   integrator measured 0.10B for the whole message on its canister, garbage collection
+    ///   included; ~22M instructions to parse plus ~14M for the check), so a flood of well-formed
+    ///   forgeries drains up to about perMinute x 1,440 x 0.1B cycles a day until the cycle floor
+    ///   stops payments: about 17T a day at 120 a minute, about 4T at 30. (0.24B in 2.28, about
+    ///   0.4B before.)
     /// - A lower rate also limits honest EVM payers to that rate, and it bounds the rate of the
     ///   drain, not a daily total.
     /// `burst` is 1 to 10,000 and `perMinute` 1 to 60,000. The time before the change is credited
@@ -918,8 +920,8 @@ module {
         case (#ok(c)) { c };
         case (#err(e)) { return { isValid = false; invalidReason = ?e.reason; payer = e.payer } };
       };
-      // SEC-0: the global bucket meters the signature check below (~180M instructions, measured
-      // 2026-11-29), shared with settle and openSession. 2.26.0: taken only after every cheap check
+      // SEC-0: the global bucket meters the signature check below (~14M instructions since
+      // 2.29.0; 180M before 2.28.0), shared with settle and openSession. 2.26.0: taken only after every cheap check
       // (evmPaymentChecks), so a malformed request costs no token.
       switch (admitRate()) {
         case (#ok) {};
@@ -999,9 +1001,10 @@ module {
     /// (this canister's EVM address, or the split under the operator's ceiling), amount
     /// (`expectedAmount`, the price you advertised), configured chain and token. Pure: reads state,
     /// changes nothing, makes no call, takes no rate token. It does NOT check the signature: that
-    /// costs ~180M instructions (measured 2026-11-29) and is metered by the bucket inside `settle`.
-    /// Parsing an x402 header costs ~22M more, so this fits `system func inspect` (limit 200M
-    /// instructions) and the signature check does not. Use it there, on the update carrying an
+    /// costs ~14M instructions (2.29.0; 180M before 2.28.0) and is metered by the bucket inside
+    /// `settle`. With parsing an x402 header (~22M) this fits `system func inspect` (limit 200M
+    /// instructions); since 2.28.0 the signature check would fit too, but the update path must
+    /// verify and meter regardless (see below). Use it in inspect, on the update carrying an
     /// EVM payment, and refuse the message on #err: a malformed payment (wrong price, wrong
     /// recipient, bad fields, outside its window, unknown token) is dropped before it executes and
     /// spends no rate token. A forged signature on a well-formed payment still reaches `settle`.
@@ -1401,8 +1404,8 @@ module {
             };
           };
         };
-        // SEC-0: the global bucket meters the signature check below (~180M instructions, measured
-        // 2026-11-29), shared with verifyPayment and openSession. 2.26.0: taken only here, after
+        // SEC-0: the global bucket meters the signature check below (~14M instructions since
+        // 2.29.0; 180M before 2.28.0), shared with verifyPayment and openSession. 2.26.0: taken only here, after
         // every cheap check above, so a malformed payment costs no token; before, it was taken
         // first. Keyed on nothing, so a flood of well-formed forgeries can still exhaust it (known
         // residual until the signature check is cheaper). Nothing is locked yet: nothing to unlock.
