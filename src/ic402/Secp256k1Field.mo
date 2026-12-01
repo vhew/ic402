@@ -139,7 +139,7 @@ module {
     t6 +%= t5 >> 32; t5 &= M;
     t7 +%= t6 >> 32; t6 &= M;
     t8 +%= t7 >> 32; t7 &= M;
-    // Fold the overflow (t8 < 2^35) in again.
+    // Fold the overflow (t8 ≤ 2^32 + 977) in again.
     t0 +%= t8 *% 977;
     t1 +%= t8;
     t8 := 0;
@@ -151,7 +151,7 @@ module {
     t6 +%= t5 >> 32; t5 &= M;
     t7 +%= t6 >> 32; t6 &= M;
     t8 +%= t7 >> 32; t7 &= M;
-    // At most one more overflow; when there is one, the rest is below 2^68, so this last
+    // At most one more overflow; when there is one, the rest is below (2^32 + 977)^2, so this last
     // fold cannot overflow.
     t0 +%= t8 *% 977;
     t1 +%= t8;
@@ -265,7 +265,7 @@ module {
     t6 +%= t5 >> 32; t5 &= M;
     t7 +%= t6 >> 32; t6 &= M;
     t8 +%= t7 >> 32; t7 &= M;
-    // Fold the overflow (t8 < 2^35) in again.
+    // Fold the overflow (t8 ≤ 2^32 + 977) in again.
     t0 +%= t8 *% 977;
     t1 +%= t8;
     t8 := 0;
@@ -277,7 +277,7 @@ module {
     t6 +%= t5 >> 32; t5 &= M;
     t7 +%= t6 >> 32; t6 &= M;
     t8 +%= t7 >> 32; t7 &= M;
-    // At most one more overflow; when there is one, the rest is below 2^68, so this last
+    // At most one more overflow; when there is one, the rest is below (2^32 + 977)^2, so this last
     // fold cannot overflow.
     t0 +%= t8 *% 977;
     t1 +%= t8;
@@ -502,7 +502,8 @@ module {
   };
 
   /// A square root of a, or null when a has none. The root returned is a^((p + 1)/4), the
-  /// one the ecdsa library's Fp.pow gives. (253 squarings, 13 multiplications.)
+  /// one the ecdsa library's Fp.pow gives. (253 squarings and 13 multiplications, plus one
+  /// squaring to check the root.)
   public func sqrt(a : Fe) : ?Fe {
     let (x, x22, x2) = x223(a);
     var t = mul(sqrN(x, 23), x22);

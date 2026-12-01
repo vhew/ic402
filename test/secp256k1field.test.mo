@@ -38,11 +38,16 @@ func powMod(b : Nat, e : Nat) : Nat {
 func fe(n : Nat) : Field.Fe = Field.fromNat(n);
 func nat(f : Field.Fe) : Nat = Field.toNat(f);
 
+// Canonical form: every limb below 2^32 and the value below p. fromNat builds exactly that form,
+// so a result equals fromNat(toNat(result)) only if it is canonical. Comparing through toNat
+// alone would not see an un-normalised limb, and Recover's == / isZero depend on it.
+func canon(f : Field.Fe) : Bool = Field.fromNat(Field.toNat(f)) == f;
+
 // Every operation on (a, b) against Nat; a and b may be ≥ p (fromNat reduces them).
 func agrees(a : Nat, b : Nat) : Bool {
   let am = a % P;
   let bm = b % P;
-  nat(fe(a)) == am and nat(Field.mul(fe(a), fe(b))) == am * bm % P and nat(Field.sqr(fe(a))) == am * am % P and nat(Field.add(fe(a), fe(b))) == (am + bm) % P and nat(Field.sub(fe(a), fe(b))) == (am + P - bm) % P and nat(Field.neg(fe(a))) == (P - am) % P;
+  canon(Field.mul(fe(a), fe(b))) and canon(Field.sqr(fe(a))) and canon(Field.add(fe(a), fe(b))) and canon(Field.sub(fe(a), fe(b))) and canon(Field.neg(fe(a))) and nat(fe(a)) == am and nat(Field.mul(fe(a), fe(b))) == am * bm % P and nat(Field.sqr(fe(a))) == am * am % P and nat(Field.add(fe(a), fe(b))) == (am + bm) % P and nat(Field.sub(fe(a), fe(b))) == (am + P - bm) % P and nat(Field.neg(fe(a))) == (P - am) % P;
 };
 
 let edges : [Nat] = [
@@ -100,10 +105,12 @@ suite("Secp256k1Field against Nat", func() {
     for (m in [C, C + 1, 2 ** 40, 2 ** 60, 2 ** 64, 3 * 2 ** 63].values()) {
       assert nat(Field.mul(fe(P - 1), fe(P - m))) == m;
       assert nat(Field.mul(fe(P - m), fe(P - 1))) == m;
+      assert canon(Field.mul(fe(P - 1), fe(P - m))) and canon(Field.sqr(fe(P - m)));
     };
     assert nat(Field.mul(fe(P - 3), fe(P - 2 ** 50))) == 3 * 2 ** 50;
     assert nat(Field.sqr(fe(P - 2 ** 17))) == 2 ** 34;
     assert nat(Field.sqr(fe(P - 2 ** 30))) == 2 ** 60;
+    assert canon(Field.sqr(fe(P - 2 ** 17))) and canon(Field.sqr(fe(P - 2 ** 30))) and canon(Field.sqr(fe(P - 2 ** 32)));
   });
 
   test("mul and sqr: the final subtraction (a result in [p, 2^256))", func() {
@@ -112,6 +119,44 @@ suite("Secp256k1Field against Nat", func() {
     assert Field.mul(fe(P - 1), fe(P - 1)) == Field.one;
     assert Field.sqr(fe(P - 1)) == Field.one;
     assert nat(Field.mul(fe(P - 1), fe(P - (C - 1)))) == C - 1;
+  });
+
+  test("neg's borrow stopping at each limb; add near 2^256 with one limb not all ones", func() {
+    // neg(2^(32k) − 1): the borrow runs through limbs 0 … k−1 and stops at limb k.
+    var k = 1;
+    while (k <= 7) {
+      assert nat(Field.neg(fe(2 ** (32 * k) - 1))) == P + 1 - 2 ** (32 * k);
+      k += 1;
+    };
+    // (p − 1) + (2^(32k) + C) = 2^256 + 2^(32k) − 1: the carry folds back in as + C, which then
+    // ripples through limbs 0 … k−1.
+    k := 1;
+    while (k <= 7) {
+      let r = Field.add(fe(P - 1), fe(2 ** (32 * k) + C));
+      assert canon(r) and nat(r) == 2 ** (32 * k) + C - 1;
+      k += 1;
+    };
+    // A sum just below 2^256 whose limb k is not all ones is already canonical: the final
+    // subtraction must check every limb before it fires.
+    k := 2;
+    while (k <= 6) {
+      assert nat(Field.add(fe(2 ** 256 - 6 - 2 ** (32 * k)), fe(5))) == 2 ** 256 - 1 - 2 ** (32 * k);
+      k += 1;
+    };
+  });
+
+  test("sqr: a result just below 2^256 with one limb not all ones is not reduced", func() {
+    // a² mod p = 2^256 − 1 − 2^(32k) (− 4 for k = 5): limbs all ones except limb k (and limb 0 for
+    // k = 5). It is below p, so the final subtraction must check limb k before it fires.
+    for ((a, want) in [
+      (0x2ed3d027231e3c0611921d7cb39f44532b98b518832547c2dfb1b145862c20ca, 2 ** 256 - 1 - 2 ** 64),
+      (0x71c23df9c2530e8c75903011ebdacc9ad6ac04a92dbcfa339a8eeef75cdaf40, 2 ** 256 - 1 - 2 ** 96),
+      (0x994d138a3d8079d9ed28cecf958c5ea119eeefe3781ae730610d693a0ef80264, 2 ** 256 - 1 - 2 ** 128),
+      (0x64e7841f8dc4974e7bad7e53c549fe233a0179b8043e3f5796161a8527044a16, 2 ** 256 - 5 - 2 ** 160),
+    ].values()) {
+      assert nat(Field.sqr(fe(a))) == want;
+      assert nat(Field.mul(fe(a), fe(a))) == want;
+    };
   });
 
   test("add: carry past 2^256 and results in [p, 2^256)", func() {

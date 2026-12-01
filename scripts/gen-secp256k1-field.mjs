@@ -15,13 +15,14 @@
 //
 // Bounds (why no Nat64 overflows):
 //   - mul/sqr columns: column k sums at most 8 low halves and 8 high halves of 32×32-bit
-//     products (sqr: at most 8 doubled ones), so each is < 2^37 before the carry pass.
+//     products (sqr: at most 8 doubled ones), so each is < 2^36 before the carry pass.
 //   - Reduction: after the carry pass the product is c0 … c15, each < 2^32 (c15 holds every
 //     carry, and the product is < p^2 < 2^512). Since 2^256 ≡ 2^32 + 977 (mod p), the high
 //     half H folds in as t_k = c_k + 977·c_(k+8) + c_(k+7), each < 2^42, and t8 = c15.
-//   - After the first fold the value is < 2^256 + 2^290, so its overflow t8 is < 2^35; folding
-//     that again leaves at most one more overflow, and folding it gives a value < 2^256
-//     (when it overflows, what is left is below 2^68).
+//   - With C = 2^32 + 977: after the first fold the value is < 2^256·(C + 1), so its overflow
+//     t8 is at most C. Folding that again gives a value < 2^256 + C², so at most one more
+//     overflow, with what is left below C² (just over 2^64); folding it gives a value < 2^256.
+//     (Bounds checked by abstract interpretation of the generated code, 2026-11-30.)
 //   - A final conditional subtraction maps [p, 2^256) to [0, 2^256 − p).
 //
 //   node scripts/gen-secp256k1-field.mjs
@@ -81,13 +82,13 @@ function reduceTail(indent) {
   }
   e(`${indent}var t8 : Nat64 = c15;`);
   propagate('t', 0, 8, indent);
-  e(`${indent}// Fold the overflow (t8 < 2^35) in again.`);
+  e(`${indent}// Fold the overflow (t8 ≤ 2^32 + 977) in again.`);
   e(`${indent}t0 +%= t8 *% 977;`);
   e(`${indent}t1 +%= t8;`);
   e(`${indent}t8 := 0;`);
   propagate('t', 0, 8, indent);
   e(
-    `${indent}// At most one more overflow; when there is one, the rest is below 2^68, so this last`,
+    `${indent}// At most one more overflow; when there is one, the rest is below (2^32 + 977)^2, so this last`,
   );
   e(`${indent}// fold cannot overflow.`);
   e(`${indent}t0 +%= t8 *% 977;`);
@@ -275,7 +276,8 @@ e('    mul(sqrN(t, 2), a);');
 e('  };');
 e('');
 e('  /// A square root of a, or null when a has none. The root returned is a^((p + 1)/4), the');
-e("  /// one the ecdsa library's Fp.pow gives. (253 squarings, 13 multiplications.)");
+e("  /// one the ecdsa library's Fp.pow gives. (253 squarings and 13 multiplications, plus one");
+e('  /// squaring to check the root.)');
 e('  public func sqrt(a : Fe) : ?Fe {');
 e('    let (x, x22, x2) = x223(a);');
 e('    var t = mul(sqrN(x, 23), x22);');

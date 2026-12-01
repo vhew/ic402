@@ -126,7 +126,10 @@ module {
   /// Recover the signer of a TransferWithAuthorization EIP-712 signature.
   /// Uses custom token name/version for the domain separator (handles testnet USDC).
   /// Returns the recovered signer address (20 bytes), or null if verification fails or the
-  /// signature is not in a form USDC accepts on chain (see below).
+  /// signature is not in a form USDC accepts on chain (see below). 2.29.1: also null unless
+  /// tokenAddress, from and to are 20 bytes and nonce, r and s are 32. Before, a bad address or
+  /// nonce length trapped, and an r or s of any length was read as a number. Pass r and s as full
+  /// 32-byte words: a value whose top byte is zero, written in 31 bytes, now gives null.
   public func recoverAuthorizationSigner(
     chainId : Nat,
     tokenAddress : [Nat8],
@@ -142,8 +145,17 @@ module {
     tokenName : ?Text,
     tokenVersion : ?Text,
   ) : ?[Nat8] {
-    // Accept only what USDC's transferWithAuthorization accepts on chain, so /verify, settle and
-    // session-open never pass a signature the transfer then reverts on. FiatToken's ECRecover
+    if (
+      tokenAddress.size() != 20 or from.size() != 20 or to.size() != 20
+      or nonce.size() != 32 or r.size() != 32 or s.size() != 32
+    ) {
+      return null;
+    };
+    // Accept only the ECDSA signatures USDC's transferWithAuthorization accepts on chain, so
+    // /verify, settle and session-open never pass one the transfer then reverts on. (Not
+    // covered: a payer address with code, e.g. an EIP-7702 delegate, which USDC checks by
+    // EIP-1271 instead. Settle's simulation catches that; /verify alone does not. See
+    // docs/x402-compliance.md.) FiatToken's ECRecover
     // (and OpenZeppelin's ECDSA, for other EIP-3009 tokens) requires s <= n/2 and v = 27/28, then
     // calls Ethereum's ecrecover. ic402 receives v as the recovery id 0/1 (HttpHandler converts
     // 27/28) and EvmSender writes 27/28 back into the calldata, so 0, 1, 27 and 28 are exactly
