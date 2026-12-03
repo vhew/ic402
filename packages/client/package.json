@@ -51,7 +51,7 @@
   },
   "dependencies": {
     "@icp-sdk/core": "6.1.1",
-    "cborg": "6.2.1",
+    "cborg": "7.0.0",
     "viem": "2.57.17"
   },
   "devDependencies": {
