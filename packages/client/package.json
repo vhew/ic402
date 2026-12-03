@@ -50,13 +50,13 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@icp-sdk/core": "6.1.1",
+    "@icp-sdk/core": "6.1.3",
     "cborg": "6.2.1",
-    "viem": "2.57.17"
+    "viem": "2.58.8"
   },
   "devDependencies": {
-    "@icp-sdk/core": "6.1.1",
+    "@icp-sdk/core": "6.1.3",
     "typescript": "6.0.3",
-    "vitest": "5.1.0"
+    "vitest": "5.1.2"
   }
 }
