@@ -248,7 +248,7 @@ await suite("2.27.0: setReadWaits", func() : async () {
 await suite("2.30.0: cyclesBelowFloorAt, the cycle floor on a balance the caller supplies", func() : async () {
   await test("below 500B is below the floor; 500B and above are not", func() : async () {
     // Mutations: `<=` (500B itself refused); the comparison reversed; the argument ignored for this
-    // message's own balance (0 or anything else here, so one of the four answers flips).
+    // message's own balance (the test interpreter traps on Cycles.balance(), so that fails too).
     let g = gateway();
     assert g.cyclesBelowFloorAt(0);
     assert g.cyclesBelowFloorAt(499_999_999_999);

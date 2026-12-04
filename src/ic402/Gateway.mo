@@ -463,9 +463,16 @@ module {
     ///   cyclesBelowFloor() then refuses, after the buyer has signed. Nothing is taken, and the
     ///   signed authorization goes unused.
     /// - Pass the reading the update would make, e.g. the query's `Cycles.balance()` less that
-    ///   prepay, so the two agree. In the update, keep cyclesBelowFloor().
+    ///   prepay, so the two agree. In the update, keep cyclesBelowFloor(). The balance is a Nat:
+    ///   subtract with a floor at zero (`if (b > offset) b - offset else 0`), or it traps.
     /// No system call tells a query what an update would prepay, so the offset is yours. Round it
     /// up: then the router refuses a little early, rather than upgrading what the update refuses.
+    /// Known residual: this makes the router and the update agree, not the EVM sender. The sender
+    /// checks its own 500B inbound reserve (EvmSender LOW_INBOUND_CYCLES) two local `async` levels
+    /// below the caller's update in settle, settleFrom and settleToSplit, and four levels below it
+    /// in an EVM session open. There it reads about 164B and 328B lower. Above this floor but
+    /// below those figures, an EVM payment passes the floor and its signature check, then is
+    /// refused before any threshold signature or send, after the buyer has signed.
     public func cyclesBelowFloorAt(balance : Nat) : Bool { balance < FACILITATOR_MIN_CYCLES };
 
     /// 2.23.1: lift every EVM payer cooldown. A payer whose sent inbound transfer reverted is refused

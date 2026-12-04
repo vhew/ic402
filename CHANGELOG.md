@@ -11,17 +11,31 @@ supplies, so a query router and the update behind it agree. No stored-state chan
 - **`Gateway.cyclesBelowFloorAt(balance : Nat) : Bool`**: the cycle floor (about 500B) compared
   with the balance you pass, not with this message's own `Cycles.balance()`.
   - A query reads the whole balance; an update reads it less its own execution prepay, which
-    depends on the subnet (about 80B on a local replica, measured here and by an integrator; a
-    local `async` call reads about 82B lower again for each pending call). So in that band
+    depends on the subnet: about 80B on a local replica (icp-cli 1.9.0, measured with a probe
+    canister; an integrator measured the same). Inside a local `async` call the reading is about
+    82B lower again for each pending call. So in that band
     above the floor, a query router that called `cyclesBelowFloor()` quoted a 402 or upgraded a
     request that the update's `cyclesBelowFloor()` then refused, after the buyer had signed.
     Nothing was taken; the signed authorization went unused. The floor is the library's own
     constant, so a caller could not correct for it.
   - On a query router, pass the reading the update would make: the query's `Cycles.balance()`
     less the prepay, rounded up so the router refuses a little early rather than upgrading what
-    the update refuses. In the update, keep `cyclesBelowFloor()`.
+    the update refuses. Subtract with a floor at zero: the balance is a `Nat`. In the update, keep
+    `cyclesBelowFloor()`.
   - `cyclesBelowFloor()` and `facilitatorAdmit()` now call it with `Cycles.balance()`: same
     answers as before.
+
+### Known residual
+
+- **The EVM sender's inbound reserve still reads lower than the floor.** `EvmSender` checks its own
+  500B reserve for new inbound payments (`LOW_INBOUND_CYCLES`) two local `async` levels below
+  the caller's update in `settle`, `settleFrom` and `settleToSplit`, and four below it in an EVM
+  session open. There the balance reads about 164B and 328B lower (local replica). Above the
+  floor but below those figures, an EVM payment passes the floor and its signature check, then
+  is refused before any threshold signature or send, after the buyer has signed. Its nonce,
+  authorization and daily spend are released. This release does not change it. The same
+  applies to the 2.23.1 note that inbound work stops below 500B: that is the sender's reading,
+  not the caller's.
 
 ### Tests
 
