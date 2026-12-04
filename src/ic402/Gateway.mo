@@ -92,6 +92,30 @@ module {
     { tokens = Nat.min(upToDate.tokens, newCapacity); lastRefill = upToDate.lastRefill };
   };
 
+  /// 2.30.0: what one pending local `async` call (a message to self) holds for its reply, as a
+  /// reading of `Cycles.balance()` below it shows. 82.1B measured on a local replica (icp-cli
+  /// 1.9.0), rounded up. It grows with the subnet's node count: on a larger subnet the EVM
+  /// floor below covers less than the whole gap.
+  public let ASYNC_LEVEL_HOLD_CYCLES : Nat = 85_000_000_000;
+
+  /// 2.30.0: how many local `async` levels below the caller's update the EVM sender checks its
+  /// inbound reserve (EvmSender.MIN_INBOUND_CYCLES).
+  /// - settle, settleFrom, settleToSplit: settle, then executeTransferWithAuthorization.
+  /// - EVM session open: openSession, Sessions.openSession, openEvmSession, then the sender.
+  /// (`await*` adds no level.) Change these with any level added or removed on either path.
+  public let SETTLE_RESERVE_DEPTH : Nat = 2;
+  public let SESSION_OPEN_RESERVE_DEPTH : Nat = 4;
+
+  /// 2.30.0: the balance, as the caller's update reads it, below which the EVM sender's inbound
+  /// reserve refuses a payment on that path: 670B for settle, 840B for an EVM session open.
+  public func evmPaymentFloor(path : { #settle; #sessionOpen }) : Nat {
+    let levels = switch (path) {
+      case (#settle) { SETTLE_RESERVE_DEPTH };
+      case (#sessionOpen) { SESSION_OPEN_RESERVE_DEPTH };
+    };
+    EvmSender.MIN_INBOUND_CYCLES + levels * ASYNC_LEVEL_HOLD_CYCLES;
+  };
+
   /// 2.27.0: the global signature-check rate limit's defaults and bounds (setSignatureCheckRate).
   public let DEFAULT_SIGNATURE_CHECK_BURST : Nat = 60;
   public let DEFAULT_SIGNATURE_CHECKS_PER_MINUTE : Nat = 120;
@@ -467,13 +491,29 @@ module {
     ///   subtract with a floor at zero (`if (b > offset) b - offset else 0`), or it traps.
     /// No system call tells a query what an update would prepay, so the offset is yours. Round it
     /// up: then the router refuses a little early, rather than upgrading what the update refuses.
-    /// Known residual: this makes the router and the update agree, not the EVM sender. The sender
-    /// checks its own 500B inbound reserve (EvmSender LOW_INBOUND_CYCLES) two local `async` levels
-    /// below the caller's update in settle, settleFrom and settleToSplit, and four levels below it
-    /// in an EVM session open. There it reads about 164B and 328B lower. Above this floor but
-    /// below those figures, an EVM payment passes the floor and its signature check, then is
-    /// refused before any threshold signature or send, after the buyer has signed.
+    /// For an EVM payment use evmPaymentBelowFloorAt instead: it also covers the sender's own
+    /// reserve, which is read lower down.
     public func cyclesBelowFloorAt(balance : Nat) : Bool { balance < FACILITATOR_MIN_CYCLES };
+
+    /// 2.30.0: the floor for an EVM payment, judged on a balance you supply (as cyclesBelowFloorAt).
+    /// True below the cycle floor, or below evmPaymentFloor(path).
+    /// - Why it is higher: the EVM sender checks its own 500B inbound reserve
+    ///   (EvmSender.MIN_INBOUND_CYCLES) local `async` levels below your update: two in settle,
+    ///   settleFrom and settleToSplit (`#settle`), four in an EVM session open (`#sessionOpen`).
+    ///   Each level reads about 82B lower, so there the reserve refuses what the 500B floor admitted,
+    ///   after the buyer signed: 670B and 840B, as your update reads its balance, cover it.
+    /// - Use it in the update (evmPaymentBelowFloor) and on a query router, before the payment is
+    ///   quoted or checked. ICP payments do not reach the sender: keep cyclesBelowFloor for them.
+    /// - Cycles that other calls hold in flight lower both readings alike, but a call that starts
+    ///   between this check and the sender's can still move the sender's below its reserve.
+    public func evmPaymentBelowFloorAt(balance : Nat, path : { #settle; #sessionOpen }) : Bool {
+      cyclesBelowFloorAt(balance) or balance < evmPaymentFloor(path);
+    };
+
+    /// 2.30.0: evmPaymentBelowFloorAt on this message's own balance: call it in the update.
+    public func evmPaymentBelowFloor(path : { #settle; #sessionOpen }) : Bool {
+      evmPaymentBelowFloorAt(Cycles.balance(), path);
+    };
 
     /// 2.23.1: lift every EVM payer cooldown. A payer whose sent inbound transfer reverted is refused
     /// for an hour, or 5 minutes when it had not confirmed or another transaction executed its
@@ -1513,6 +1553,7 @@ module {
 
           // 2.22.0: each await below is in `try`. Untried, a reject left the nonce locked as if in
           // flight ("busy" for a day), the authorization claimed and the daily reservation held.
+          // 2.30.0: the second local `async` level below the caller's update (SETTLE_RESERVE_DEPTH).
           let execResult = try {
             await sender.executeTransferWithAuthorization(
               chainId, tokenAddr,

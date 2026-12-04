@@ -2,8 +2,9 @@
 
 ## v2.30.0 — 2026-12-04
 
-Minor. One addition, requested by EngramX: the cycle floor can be judged on a balance the caller
-supplies, so a query router and the update behind it agree. No stored-state change
+Minor. Two additions, requested by EngramX: the cycle floor can be judged on a balance the caller
+supplies, so a query router and the update behind it agree, and an EVM payment floor covers the
+EVM sender's own reserve, which is read lower down. No stored-state change
 (`STABLE_SCHEMA_VERSION` stays 1). Nothing that existed changes behaviour.
 
 ### Added
@@ -13,34 +14,60 @@ supplies, so a query router and the update behind it agree. No stored-state chan
   - A query reads the whole balance; an update reads it less its own execution prepay, which
     depends on the subnet: about 80B on a local replica (icp-cli 1.9.0, measured with a probe
     canister; an integrator measured the same). Inside a local `async` call the reading is about
-    82B lower again for each pending call. So in that band
-    above the floor, a query router that called `cyclesBelowFloor()` quoted a 402 or upgraded a
-    request that the update's `cyclesBelowFloor()` then refused, after the buyer had signed.
-    Nothing was taken; the signed authorization went unused. The floor is the library's own
-    constant, so a caller could not correct for it.
+    82B lower again for each pending call. So in that band above the floor, a query router that
+    called `cyclesBelowFloor()` quoted a 402 or upgraded a request that the update's
+    `cyclesBelowFloor()` then refused, after the buyer had signed. Nothing was taken; the signed
+    authorization went unused. The floor is the library's own constant, so a caller could not
+    correct for it.
   - On a query router, pass the reading the update would make: the query's `Cycles.balance()`
     less the prepay, rounded up so the router refuses a little early rather than upgrading what
     the update refuses. Subtract with a floor at zero: the balance is a `Nat`. In the update, keep
     `cyclesBelowFloor()`.
   - `cyclesBelowFloor()` and `facilitatorAdmit()` now call it with `Cycles.balance()`: same
     answers as before.
+- **`Gateway.evmPaymentBelowFloorAt(balance, path)` and `evmPaymentBelowFloor(path)`**, with
+  `path` `#settle` or `#sessionOpen`: the floor for an EVM payment. Use them in place of
+  `cyclesBelowFloorAt` and `cyclesBelowFloor` before an EVM payment: on a query router with the
+  reading the update would make, and in the update itself.
+  - Why: the EVM sender checks its own 500B reserve for new inbound payments
+    (`EvmSender.MIN_INBOUND_CYCLES`, refusal `LOW_INBOUND_CYCLES`) local `async` levels below
+    the caller's update. That is two levels in `settle`, `settleFrom` and `settleToSplit`, and
+    four in an EVM session open. There the balance reads about 164B and 328B lower. So above
+    the 500B floor but below those figures, an EVM payment passed the floor and its signature
+    check, then was refused before any threshold signature or send, after the buyer had signed.
+    Its nonce, authorization and daily spend were released.
+  - The floor is `Gateway.evmPaymentFloor(path)`: `MIN_INBOUND_CYCLES` + levels ×
+    `ASYNC_LEVEL_HOLD_CYCLES` (85B, the 82.1B measured locally, rounded up). That is 670B for
+    `#settle` and 840B for `#sessionOpen`, as the update reads its balance.
+  - `EvmSender.MIN_INBOUND_CYCLES` is now public and module-level, so both read one figure.
+    `SETTLE_RESERVE_DEPTH` (2) and `SESSION_OPEN_RESERVE_DEPTH` (4) record the depths; comments at
+    both sender calls point to them.
+  - ICP payments do not reach the EVM sender: keep `cyclesBelowFloor` for them.
 
-### Known residual
+### Known residuals
 
-- **The EVM sender's inbound reserve still reads lower than the floor.** `EvmSender` checks its own
-  500B reserve for new inbound payments (`LOW_INBOUND_CYCLES`) two local `async` levels below
-  the caller's update in `settle`, `settleFrom` and `settleToSplit`, and four below it in an EVM
-  session open. There the balance reads about 164B and 328B lower (local replica). Above the
-  floor but below those figures, an EVM payment passes the floor and its signature check, then
-  is refused before any threshold signature or send, after the buyer has signed. Its nonce,
-  authorization and daily spend are released. This release does not change it. The same
-  applies to the 2.23.1 note that inbound work stops below 500B: that is the sender's reading,
-  not the caller's.
+- The hold per level grows with the subnet's node count. 85B is the local replica's figure, so
+  on a larger subnet the EVM floor covers less than the whole gap.
+- Cycles held by other calls in flight lower both readings alike, but a call that starts between
+  the caller's check and the sender's can still take the sender's reading below its reserve.
+- The depths are constants: a level added or removed on either path needs them changed. No test
+  can see the depth in the interpreter.
 
 ### Tests
 
-- `test/operatorlimits.test.mo`: the floor's boundary on a supplied balance (0, 500B − 1, 500B,
-  581B). Mutation-checked: `<=`, a reversed comparison and an ignored argument each fail it.
+- `test/operatorlimits.test.mo`:
+  - the floor's boundary on a supplied balance (0, 500B − 1, 500B, 581B);
+  - the EVM floor's boundaries (670B for `#settle`, 840B for `#sessionOpen`, and below 500B).
+- Mutation-checked: each of these fails a test:
+  - `<=`;
+  - a reversed comparison;
+  - an ignored argument;
+  - one level fewer;
+  - the paths swapped;
+  - another hold;
+  - `or` read as `and`.
+- Dropping the 500B floor term from the EVM floor is equivalent today, because 670B and 840B
+  are above it, so no test can fail on it.
 
 ## v2.29.1 — 2026-11-30
 

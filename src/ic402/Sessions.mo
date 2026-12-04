@@ -831,6 +831,8 @@ module {
       };
 
       try {
+        // 2.30.0: the fourth local `async` level below the caller's update
+        // (Gateway.SESSION_OPEN_RESERVE_DEPTH).
         let execResult = try {
           await sender.executeTransferWithAuthorization(
             chainId, intent.token,

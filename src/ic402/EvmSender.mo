@@ -583,6 +583,13 @@ module {
   /// it contains "retry this same payment".
   public let SIMULATION_BUSY : Text = "The canister's budget for checking payments against the chain is spent for now (too many checks lately led to no send), so this one was not checked, signed or sent — retry this same payment in a minute.";
 
+  /// 2.23.1: new inbound transfers (and their simulation, an outcall anyone can trigger) stop below
+  /// this, above the 120B broadcast floor, so a flood of them cannot spend the reserve closes and
+  /// refunds need. It is read inside executeTransferWithAuthorization, local `async` levels below
+  /// the caller's update, where the balance reads lower (Gateway.evmPaymentFloor). 2.30.0: public,
+  /// so Gateway.evmPaymentFloor uses the same figure.
+  public let MIN_INBOUND_CYCLES : Nat = 500_000_000_000;
+
   /// 2.23.1: the refusal below MIN_INBOUND_CYCLES.
   public let LOW_INBOUND_CYCLES : Text = "The canister's cycles are below its reserve for new inbound payments (500B), which it keeps for closes and refunds. Nothing was signed or sent; the operator must top up the canister.";
 
@@ -1039,9 +1046,7 @@ module {
     // canister to clear it. (Surfaced via the example's `health` query cycle balance.)
     let MIN_BROADCAST_CYCLES : Nat = 120_000_000_000;
     let LOW_CYCLES_TEXT : Text = "Insufficient cycles to safely broadcast and confirm; top up the canister";
-    // 2.23.1: new inbound transfers (and their simulation, an outcall anyone can trigger) stop here,
-    // above MIN_BROADCAST_CYCLES, so a flood of them cannot spend the reserve closes and refunds need.
-    let MIN_INBOUND_CYCLES : Nat = 500_000_000_000;
+    // 2.23.1: new inbound transfers stop below MIN_INBOUND_CYCLES (module level since 2.30.0).
     // A receipt poll attaches RPC_CYCLES to its outcall, and attaching more than the canister can
     // spare traps (no catch runs, and the caller gets a reject). Below this floor confirmTransaction
     // answers #err before the outcall instead: "status unknown", which no caller reads as not sent.
