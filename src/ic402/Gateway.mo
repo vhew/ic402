@@ -498,14 +498,20 @@ module {
     /// 2.30.0: the floor for an EVM payment, judged on a balance you supply (as cyclesBelowFloorAt).
     /// True below the cycle floor, or below evmPaymentFloor(path).
     /// - Why it is higher: the EVM sender checks its own 500B inbound reserve
-    ///   (EvmSender.MIN_INBOUND_CYCLES) local `async` levels below your update: two in settle,
-    ///   settleFrom and settleToSplit (`#settle`), four in an EVM session open (`#sessionOpen`).
-    ///   Each level reads about 82B lower, so there the reserve refuses what the 500B floor admitted,
-    ///   after the buyer signed: 670B and 840B, as your update reads its balance, cover it.
-    /// - Use it in the update (evmPaymentBelowFloor) and on a query router, before the payment is
-    ///   quoted or checked. ICP payments do not reach the sender: keep cyclesBelowFloor for them.
-    /// - Cycles that other calls hold in flight lower both readings alike, but a call that starts
-    ///   between this check and the sender's can still move the sender's below its reserve.
+    ///   (EvmSender.MIN_INBOUND_CYCLES) local `async` levels below the message that calls settle
+    ///   or openSession: two in settle, settleFrom and settleToSplit (`#settle`), four in an EVM
+    ///   session open (`#sessionOpen`). Each level reads about 82B lower, so there the reserve
+    ///   refused what the 500B floor admitted, after the buyer signed. 670B and 840B, as that
+    ///   message reads its balance, cover it.
+    /// - Call evmPaymentBelowFloor in the same message that calls settle or openSession (from your
+    ///   own local `async` helper, add a level), and this on a query router, before the payment is
+    ///   quoted or checked. A 402 that offers both a settle and a session open needs
+    ///   `#sessionOpen`. ICP payments do not reach the sender: keep cyclesBelowFloor for them.
+    /// - Not a guarantee under concurrent payments: cycles already held at your check lower both
+    ///   readings alike, but each call another payment starts between the two checks lowers the
+    ///   sender's reading further (about 82B a self-call, plus what an outcall attaches: a settle
+    ///   leg ties up 340-500B in flight). The refusal still comes before any signature or send.
+    ///   Keep headroom above the floor if EVM payments run concurrently near it.
     public func evmPaymentBelowFloorAt(balance : Nat, path : { #settle; #sessionOpen }) : Bool {
       cyclesBelowFloorAt(balance) or balance < evmPaymentFloor(path);
     };

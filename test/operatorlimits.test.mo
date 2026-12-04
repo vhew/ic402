@@ -7,6 +7,7 @@
 /// a canister that does not answer, so it is in the replica suites (test/evm-outbound.test.ts,
 /// test/ledger-faults.test.ts); here the setters, their bounds, and the bucket arithmetic.
 import Gateway "../src/ic402/Gateway";
+import Ic402 "../src/ic402/lib";
 import Types "../src/ic402/Types";
 import EvmUtils "../src/ic402/EvmUtils";
 import Principal "mo:base/Principal";
@@ -270,6 +271,7 @@ await suite("2.30.0: evmPaymentBelowFloorAt, the floor that covers the EVM sende
   await test("EVM session open: 500B + 4 levels x 85B = 840B", func() : async () {
     let g = gateway();
     assert Gateway.evmPaymentFloor(#sessionOpen) == 840_000_000_000;
+    assert Ic402.evmPaymentFloor(#sessionOpen) == 840_000_000_000; // the facade exports it
     assert g.evmPaymentBelowFloorAt(839_999_999_999, #sessionOpen);
     assert not g.evmPaymentBelowFloorAt(840_000_000_000, #sessionOpen);
   });
