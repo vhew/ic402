@@ -5,7 +5,14 @@ chains via tECDSA) on behalf of canisters and AI agents. Security is the product
 file states the current remediation posture, what is and is not yet production-ready, the
 threat models we design against, and how to report a vulnerability.
 
-> **Current release: v2.29.1.** An independent review of the maths 2.28.0 and 2.29.0 introduced
+> **Current release: v2.30.0.** Two additions for integrators that check the cycle floor:
+> `cyclesBelowFloorAt(balance)` judges it on a balance the caller supplies (a query router reads
+> about 80B more than the update behind it), and `evmPaymentBelowFloorAt` /
+> `evmPaymentBelowFloor` add the EVM sender's own 500B reserve at the depth it is read (670B for
+> settle, 840B for an EVM session open). Without them a payment could pass the floor and be
+> refused after the buyer signed (nothing moved). No security fix; no advisory.
+>
+> **v2.29.1:** an independent review of the maths 2.28.0 and 2.29.0 introduced
 > (field arithmetic, recovery, keccak and their callers) found no bug. 2.29.1 adds the tests it
 > asked for and fixes two older API edges that ic402's own paths never reach:
 > `fromCompressedPublicKey` rejects x ≥ p, and `recoverAuthorizationSigner` returns null for a
@@ -79,7 +86,8 @@ threat models we design against, and how to report a vulnerability.
 
 | Version | Supported | Notes |
 |---|:--:|---|
-| 2.29.x | ✅ | Current (2.29.1). |
+| 2.30.x | ✅ | Current. |
+| 2.29.x | ✅ | Supported (2.29.1). 2.30.0 adds the floor checks above; nothing existing changes. |
 | 2.28.x | ✅ | Supported. 2.29.0 is a performance release: the signature check costs about a sixth as much. |
 | 2.27.x | ✅ | Supported (2.27.1). 2.28.0 and 2.29.0 are performance releases. |
 | 2.26.x | ⚠️ | Superseded; upgrade to 2.27.0. A gas-refused EVM broadcast whose nonce re-read fails is reported "not sent" (`#settlementFailed`), although a third provider may still land it. |
