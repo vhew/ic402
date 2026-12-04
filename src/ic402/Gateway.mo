@@ -102,7 +102,8 @@ module {
   /// inbound reserve (EvmSender.MIN_INBOUND_CYCLES).
   /// - settle, settleFrom, settleToSplit: settle, then executeTransferWithAuthorization.
   /// - EVM session open: openSession, Sessions.openSession, openEvmSession, then the sender.
-  /// (`await*` adds no level.) Change these with any level added or removed on either path.
+  /// (`await*` adds no level.) Change these with any level added or removed on either path;
+  /// scripts/check-reserve-depth.sh fails CI until the code and these counts agree.
   public let SETTLE_RESERVE_DEPTH : Nat = 2;
   public let SESSION_OPEN_RESERVE_DEPTH : Nat = 4;
 

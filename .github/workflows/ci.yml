@@ -152,6 +152,14 @@ jobs:
       # (including a whitespace variant) rather than having decayed into a green no-op.
       - run: bash scripts/check-derivation-paths.sh
       - run: bash scripts/check-derivation-paths.sh --self-test
+      # Gateway.evmPaymentFloor adds a fixed hold for each local `async` level between the
+      # message calling settle / openSession and the EVM sender's inbound-reserve check
+      # (SETTLE_RESERVE_DEPTH, SESSION_OPEN_RESERVE_DEPTH). `mops test` cannot see a level (the
+      # interpreter traps on Cycles.balance()), so a refactor that adds or removes one would
+      # leave the floor stale without a sound. The gate pins both call chains to the constants;
+      # the self-test plants each kind of drift and requires a failure.
+      - run: bash scripts/check-reserve-depth.sh
+      - run: bash scripts/check-reserve-depth.sh --self-test
       # The release's mops step (scripts/publish-mops.sh) must not go red on a registry reject
       # after a publish that landed, and must not report success when nothing landed. Its
       # self-test drives every branch against a stub mops; nothing is published.

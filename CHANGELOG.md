@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+Closes two of 2.30.0's known residuals. No library code changes: one doc comment in `Gateway.mo`.
+
+### Changed
+
+- **The example canister holds EVM payments to the EVM floor.** A `paymentBelowFloor(network,
+  path)` helper in `example/main.mo` applies `gate.evmPaymentBelowFloor` to an `eip155:*`
+  payment and `gate.cyclesBelowFloor` to the rest. It is used:
+  - with `#settle` on `search`, `getContent`, `submitServiceRequest` and the paid HTTP routes, and
+    on the facilitator's `/settle`, after it parses the payment;
+  - with `#sessionOpen` on `openSession`.
+  `/verify` sends nothing and keeps the base floor. So does the EVM buyer's confirm and dispute
+  admission (`facilitatorAdmit`). The controller-only `settleToSplit` hook has no floor check, as
+  before. Each check sits in the method that awaits `gate.settle*` or `gate.openSession`, which is
+  where the depths count from.
+
+### CI
+
+- **`scripts/check-reserve-depth.sh`** (+ `--self-test`, in `verify-scripts`) pins the two call
+  chains under `Gateway.evmPaymentFloor`:
+  - settle, settleFrom, settleToSplit → settleCore → `executeTransferWithAuthorization` (2 levels);
+  - `Gateway.openSession` → `Sessions.openSession` → `openEvmSession` → the sender (4 levels).
+  For each function the gate reads whether it is `async` (a level) or `async*` (none). It
+  requires every call site of the next function to sit in a listed caller, and no other file to
+  call the sender. It fails when a chain's count of `async` functions differs from
+  `SETTLE_RESERVE_DEPTH` or `SESSION_OPEN_RESERVE_DEPTH`.
+- Its self-test plants seven drifts and requires each to fail for its own reason:
+  - `settleCore` made `async`;
+  - the session open's sender call moved into a helper;
+  - the settle sender call wrapped in an anonymous `func`;
+  - a new entry point into `settleCore`;
+  - either constant changed alone;
+  - the sender's reserve check removed.
+- Checked under BSD awk (macOS) and under mawk and gawk (Ubuntu 24.04).
+
 ## v2.30.0 — 2026-12-04
 
 Minor. Two additions, requested by EngramX: the cycle floor can be judged on a balance the caller
