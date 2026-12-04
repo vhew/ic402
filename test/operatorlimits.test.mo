@@ -1,10 +1,13 @@
 /// 2.27.0 — operator limits: the global signature-check rate (setSignatureCheckRate) and the wait
-/// bounds on read calls (setReadWaits).
+/// bounds on read calls (setReadWaits). 2.30.0: the cycle floor on a supplied balance
+/// (cyclesBelowFloorAt), and the EVM payment floor that covers the sender's reserve
+/// (evmPaymentBelowFloorAt).
 ///
 /// Each test names the mutation that turns it red. What a timed-out read does on each path needs
 /// a canister that does not answer, so it is in the replica suites (test/evm-outbound.test.ts,
 /// test/ledger-faults.test.ts); here the setters, their bounds, and the bucket arithmetic.
 import Gateway "../src/ic402/Gateway";
+import Ic402 "../src/ic402/lib";
 import Types "../src/ic402/Types";
 import EvmUtils "../src/ic402/EvmUtils";
 import Principal "mo:base/Principal";
@@ -241,5 +244,42 @@ await suite("2.27.0: setReadWaits", func() : async () {
     };
     assert Gateway.readWaitSeconds("evmSecs", null) == #ok(null);
     assert Gateway.readWaitSeconds("evmSecs", ?300) == #ok(?300);
+  });
+});
+
+await suite("2.30.0: cyclesBelowFloorAt, the cycle floor on a balance the caller supplies", func() : async () {
+  await test("below 500B is below the floor; 500B and above are not", func() : async () {
+    // Mutations: `<=` (500B itself refused); the comparison reversed; the argument ignored for this
+    // message's own balance (the test interpreter traps on Cycles.balance(), so that fails too).
+    let g = gateway();
+    assert g.cyclesBelowFloorAt(0);
+    assert g.cyclesBelowFloorAt(499_999_999_999);
+    assert not g.cyclesBelowFloorAt(500_000_000_000);
+    assert not g.cyclesBelowFloorAt(581_000_000_000);
+  });
+});
+
+await suite("2.30.0: evmPaymentBelowFloorAt, the floor that covers the EVM sender's reserve at its depth", func() : async () {
+  await test("settle: 500B + 2 levels x 85B = 670B", func() : async () {
+    // Mutations: one level, or the paths swapped; another hold; `<=`; `or` read as `and`.
+    let g = gateway();
+    assert Gateway.evmPaymentFloor(#settle) == 670_000_000_000;
+    assert g.evmPaymentBelowFloorAt(669_999_999_999, #settle);
+    assert not g.evmPaymentBelowFloorAt(670_000_000_000, #settle);
+  });
+
+  await test("EVM session open: 500B + 4 levels x 85B = 840B", func() : async () {
+    let g = gateway();
+    assert Gateway.evmPaymentFloor(#sessionOpen) == 840_000_000_000;
+    assert Ic402.evmPaymentFloor(#sessionOpen) == 840_000_000_000; // the facade exports it
+    assert g.evmPaymentBelowFloorAt(839_999_999_999, #sessionOpen);
+    assert not g.evmPaymentBelowFloorAt(840_000_000_000, #sessionOpen);
+  });
+
+  await test("below the cycle floor is below it too", func() : async () {
+    // Mutation: the argument ignored for this message's own balance (the interpreter traps on it).
+    let g = gateway();
+    assert g.evmPaymentBelowFloorAt(0, #settle);
+    assert g.evmPaymentBelowFloorAt(499_999_999_999, #sessionOpen);
   });
 });

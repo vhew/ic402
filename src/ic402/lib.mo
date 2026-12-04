@@ -182,6 +182,9 @@ module {
   /// The policy principal of an EVM payer (`0x…` address, any hex case): the key its spending
   /// limits, rate limit and blocklist entry use. Build EVM blocklist entries with this.
   public let evmPolicyPrincipal = GatewayModule.evmPolicyPrincipal;
+  /// 2.30.0: the balance below which the EVM sender's inbound reserve refuses a payment on that
+  /// path, as the message calling settle or openSession reads it (Gateway.evmPaymentBelowFloorAt).
+  public let evmPaymentFloor = GatewayModule.evmPaymentFloor;
   /// Encrypted content store with chunked upload.
   public let ContentStore = ContentStoreMod.ContentStore;
   /// ERC-8004 agent identity: metadata and key derivation.

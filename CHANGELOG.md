@@ -1,5 +1,82 @@
 # Changelog
 
+## v2.30.0 — 2026-12-04
+
+Minor. Two additions, requested by EngramX: the cycle floor can be judged on a balance the caller
+supplies, so a query router and the update behind it agree, and an EVM payment floor covers the
+EVM sender's own reserve, which is read lower down. No stored-state change
+(`STABLE_SCHEMA_VERSION` stays 1). Nothing that existed changes behaviour.
+
+### Added
+
+- **`Gateway.cyclesBelowFloorAt(balance : Nat) : Bool`**: the cycle floor (about 500B) compared
+  with the balance you pass, not with this message's own `Cycles.balance()`.
+  - A query reads the whole balance; an update reads it less its own execution prepay, which
+    depends on the subnet: about 80B on a local replica (icp-cli 1.9.0, measured with a probe
+    canister; an integrator measured the same). Inside a local `async` call the reading is about
+    82B lower again for each pending call. So in that band above the floor, a query router that
+    called `cyclesBelowFloor()` quoted a 402 or upgraded a request that the update's
+    `cyclesBelowFloor()` then refused, after the buyer had signed. Nothing was taken; the signed
+    authorization went unused. The floor was the library's private constant, so a caller could
+    correct for it only by copying it.
+  - On a query router, pass the reading the update would make: the query's `Cycles.balance()`
+    less the prepay, rounded up so the router refuses a little early rather than upgrading what
+    the update refuses. Subtract with a floor at zero: the balance is a `Nat`. In the update, keep
+    `cyclesBelowFloor()`.
+  - `cyclesBelowFloor()` and `facilitatorAdmit()` now call it with `Cycles.balance()`: same
+    answers as before.
+- **`Gateway.evmPaymentBelowFloorAt(balance, path)` and `evmPaymentBelowFloor(path)`**, with
+  `path` `#settle` or `#sessionOpen`: the floor for an EVM payment. Use them in place of
+  `cyclesBelowFloorAt` and `cyclesBelowFloor` before an EVM payment: on a query router with the
+  reading the update would make, and in the same message that calls `settle` or `openSession`
+  (a local `async` helper in between adds a level). A 402 that offers both a settle and a
+  session open needs `#sessionOpen`.
+  - Why: the EVM sender checks its own 500B reserve for new inbound payments
+    (`EvmSender.MIN_INBOUND_CYCLES`, refusal `LOW_INBOUND_CYCLES`) local `async` levels below
+    the message that calls `settle` or `openSession`. That is two levels in `settle`,
+    `settleFrom` and `settleToSplit`, and four in an EVM session open. There the balance reads
+    about 164B and 328B lower. So above the 500B floor but below those figures, an EVM payment
+    passed the floor and its signature check, then was refused before any threshold signature
+    or send, after the buyer had signed. What it had claimed was released.
+  - The floor is `Gateway.evmPaymentFloor(path)`, also exported as `Ic402.evmPaymentFloor`:
+    `MIN_INBOUND_CYCLES` + levels × `ASYNC_LEVEL_HOLD_CYCLES` (85B, the 82.1B measured locally,
+    rounded up). That is 670B for `#settle` and 840B for `#sessionOpen`, as the message calling
+    `settle` or `openSession` reads its balance.
+  - `EvmSender.MIN_INBOUND_CYCLES` is now public and module-level, so both read one figure.
+    `SETTLE_RESERVE_DEPTH` (2) and `SESSION_OPEN_RESERVE_DEPTH` (4) record the depths; comments at
+    both sender calls point to them.
+  - ICP payments do not reach the EVM sender: keep `cyclesBelowFloor` for them.
+
+### Known residuals
+
+- The hold per level grows with the subnet's node count. 85B is the local replica's figure, so
+  on a larger subnet the EVM floor covers less than the whole gap.
+- Not a guarantee under concurrent payments. Cycles already held at the caller's check lower
+  both readings alike. But each call another payment starts between the two checks lowers the
+  sender's reading further: about 82B a self-call, plus what an outcall attaches (a settle leg
+  ties up 340–500B in flight). The refusal still comes before any signature or send. Keep
+  headroom above the floor if EVM payments run concurrently near it.
+- The example canister still applies `cyclesBelowFloor` on its paid routes, not the EVM floor.
+- The depths are constants: a level added or removed on either path needs them changed. No test
+  can see the depth in the interpreter.
+
+### Tests
+
+- `test/operatorlimits.test.mo`:
+  - the floor's boundary on a supplied balance (0, 500B − 1, 500B, 581B);
+  - the EVM floor's boundaries (670B for `#settle`, 840B for `#sessionOpen`, and below 500B),
+    and the facade's `Ic402.evmPaymentFloor`.
+- Mutation-checked: each of these fails a test:
+  - `<=`;
+  - a reversed comparison;
+  - an ignored argument;
+  - one level fewer;
+  - the paths swapped;
+  - another hold;
+  - `or` read as `and`.
+- Dropping the 500B floor term from the EVM floor is equivalent today, because 670B and 840B
+  are above it, so no test can fail on it.
+
 ## v2.29.1 — 2026-11-30
 
 Patch: follow-ups from an independent review of the maths 2.28.0 and 2.29.0
