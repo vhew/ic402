@@ -1,5 +1,33 @@
 # Changelog
 
+## v2.30.0 — 2026-12-04
+
+Minor. One addition, requested by EngramX: the cycle floor can be judged on a balance the caller
+supplies, so a query router and the update behind it agree. No stored-state change
+(`STABLE_SCHEMA_VERSION` stays 1). Nothing that existed changes behaviour.
+
+### Added
+
+- **`Gateway.cyclesBelowFloorAt(balance : Nat) : Bool`**: the cycle floor (about 500B) compared
+  with the balance you pass, not with this message's own `Cycles.balance()`.
+  - A query reads the whole balance; an update reads it less its own execution prepay, which
+    depends on the subnet (about 80B on a local replica, measured here and by an integrator; a
+    local `async` call reads about 82B lower again for each pending call). So in that band
+    above the floor, a query router that called `cyclesBelowFloor()` quoted a 402 or upgraded a
+    request that the update's `cyclesBelowFloor()` then refused, after the buyer had signed.
+    Nothing was taken; the signed authorization went unused. The floor is the library's own
+    constant, so a caller could not correct for it.
+  - On a query router, pass the reading the update would make: the query's `Cycles.balance()`
+    less the prepay, rounded up so the router refuses a little early rather than upgrading what
+    the update refuses. In the update, keep `cyclesBelowFloor()`.
+  - `cyclesBelowFloor()` and `facilitatorAdmit()` now call it with `Cycles.balance()`: same
+    answers as before.
+
+### Tests
+
+- `test/operatorlimits.test.mo`: the floor's boundary on a supplied balance (0, 500B − 1, 500B,
+  581B). Mutation-checked: `<=`, a reversed comparison and an ignored argument each fail it.
+
 ## v2.29.1 — 2026-11-30
 
 Patch: follow-ups from an independent review of the maths 2.28.0 and 2.29.0

@@ -440,14 +440,33 @@ module {
     /// verifyPayment or openSession: they take their own token right before the signature check,
     /// so it would charge the bucket twice. Use cyclesBelowFloor there.
     public func facilitatorAdmit() : { #ok; #throttled; #lowCycles } {
-      if (Cycles.balance() < FACILITATOR_MIN_CYCLES) { return #lowCycles };
+      if (cyclesBelowFloor()) { return #lowCycles };
       admitRate();
     };
 
     /// Just the cycle floor (no bucket). Apply it before every payment you check, on HTTP routes and
     /// Candid methods alike (the example does): settle, verifyPayment and openSession take their
     /// rate token themselves, right before the signature check.
-    public func cyclesBelowFloor() : Bool { Cycles.balance() < FACILITATOR_MIN_CYCLES };
+    /// It reads this message's own balance, so in a query it reads higher than the update that
+    /// checks the payment will: on a query router, use cyclesBelowFloorAt.
+    public func cyclesBelowFloor() : Bool { cyclesBelowFloorAt(Cycles.balance()) };
+
+    /// 2.30.0: the cycle floor (about 500B) judged on a balance you supply. Use it where your own
+    /// `Cycles.balance()` is not the reading that the update checking the payment will make.
+    /// - A query (an HTTP router choosing between a 402 quote and an upgrade) reads the whole
+    ///   balance. An update reads it less its own execution prepay, which depends on the subnet:
+    ///   about 80B on a local replica (measured, here and by an integrator).
+    /// - Inside a local `async` function (a message to self) the reading is lower again by what
+    ///   each pending call holds for its reply: about 82B a level on a local replica. `async*`
+    ///   reads what its caller reads.
+    /// - So, just above the floor, the router quotes or upgrades a request that the update's
+    ///   cyclesBelowFloor() then refuses, after the buyer has signed. Nothing is taken, and the
+    ///   signed authorization goes unused.
+    /// - Pass the reading the update would make, e.g. the query's `Cycles.balance()` less that
+    ///   prepay, so the two agree. In the update, keep cyclesBelowFloor().
+    /// No system call tells a query what an update would prepay, so the offset is yours. Round it
+    /// up: then the router refuses a little early, rather than upgrading what the update refuses.
+    public func cyclesBelowFloorAt(balance : Nat) : Bool { balance < FACILITATOR_MIN_CYCLES };
 
     /// 2.23.1: lift every EVM payer cooldown. A payer whose sent inbound transfer reverted is refused
     /// for an hour, or 5 minutes when it had not confirmed or another transaction executed its

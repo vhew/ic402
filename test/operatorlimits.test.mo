@@ -1,5 +1,6 @@
 /// 2.27.0 — operator limits: the global signature-check rate (setSignatureCheckRate) and the wait
-/// bounds on read calls (setReadWaits).
+/// bounds on read calls (setReadWaits). 2.30.0: the cycle floor on a supplied balance
+/// (cyclesBelowFloorAt).
 ///
 /// Each test names the mutation that turns it red. What a timed-out read does on each path needs
 /// a canister that does not answer, so it is in the replica suites (test/evm-outbound.test.ts,
@@ -241,5 +242,17 @@ await suite("2.27.0: setReadWaits", func() : async () {
     };
     assert Gateway.readWaitSeconds("evmSecs", null) == #ok(null);
     assert Gateway.readWaitSeconds("evmSecs", ?300) == #ok(?300);
+  });
+});
+
+await suite("2.30.0: cyclesBelowFloorAt, the cycle floor on a balance the caller supplies", func() : async () {
+  await test("below 500B is below the floor; 500B and above are not", func() : async () {
+    // Mutations: `<=` (500B itself refused); the comparison reversed; the argument ignored for this
+    // message's own balance (0 or anything else here, so one of the four answers flips).
+    let g = gateway();
+    assert g.cyclesBelowFloorAt(0);
+    assert g.cyclesBelowFloorAt(499_999_999_999);
+    assert not g.cyclesBelowFloorAt(500_000_000_000);
+    assert not g.cyclesBelowFloorAt(581_000_000_000);
   });
 });
