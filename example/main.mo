@@ -265,7 +265,7 @@ persistent actor KnowledgeBase {
     switch (paymentSig) {
       case (null) { #paymentRequired(gate.requireAll(amount)) };
       case (?sig) {
-        if (paymentBelowFloor(sig.network, #settle)) { return #error(LOW_CYCLES) }; // 2.26.0, 2.30.0
+        if (paymentBelowFloor(sig.network, #settle)) { return #error(LOW_CYCLES) }; // 2.26.0; EVM floor: see paymentBelowFloor
         // 2.17.0: settleFrom — on the ICP rail the caller must BE sig.sender, so a stranger cannot
         // spend another principal's allowance on THIS route. The HTTP routes below refuse ICP
         // payments unless setIcpOverHttp is on (see http_request_update). No Candid change.
@@ -404,14 +404,14 @@ persistent actor KnowledgeBase {
   };
 
   // 2.26.0: the paid routes' answer below the cycle floor (Gateway.cyclesBelowFloor; for EVM
-  // payments, since 2.30.0, the EVM floor in paymentBelowFloor). Nothing is checked or charged, so a
-  // flood of payments cannot run the canister toward its freezing threshold.
+  // payments, the EVM floor in paymentBelowFloor). Nothing is checked or charged, so a flood of
+  // payments cannot run the canister toward its freezing threshold.
   let LOW_CYCLES = "The canister is low on cycles, so it is not taking payments right now. Nothing was charged; try again later.";
 
-  // 2.30.0: the floor for a payment this message is about to settle or open a session with. An EVM
+  // The floor for a payment this message is about to settle or open a session with. An EVM
   // (eip155:*) payment must also clear the sender's inbound reserve, plus the cycles each local
-  // `async` call between here and the send holds (Gateway.evmPaymentFloor: 670B to settle, 840B to
-  // open a session). Below it the sender refuses after the buyer has signed. An ICP payment needs
+  // `async` call between here and the send holds (Gateway.evmPaymentFloor, added in 2.30.0: 670B
+  // to settle, 840B to open a session). Below it the sender refuses after the buyer has signed. An ICP payment needs
   // only the base floor. The levels count from the message that calls gate.settle* or
   // gate.openSession, so call this in that function, not in a helper it awaits.
   func paymentBelowFloor(network : Text, path : { #settle; #sessionOpen }) : Bool {
@@ -494,7 +494,7 @@ persistent actor KnowledgeBase {
         let v = gate.verifyPayment(parsed.sig, parsed.amount, parsed.payTo, parsed.asset);
         return Http.http200Json(Http.verifyResponseJson(v.isValid, v.invalidReason, v.payer));
       } else {
-        // 2.30.0: /settle sends on chain, so an EVM payment needs the EVM floor (/verify does not).
+        // /settle sends on chain, so an EVM payment needs the EVM floor (/verify does not).
         if (paymentBelowFloor(parsed.sig.network, #settle)) {
           return Http.httpError(503, "Facilitator temporarily unavailable (canister low on cycles)");
         };
@@ -561,7 +561,7 @@ persistent actor KnowledgeBase {
     };
     // 2.26.0: the cycle floor before any payment is checked, on every paid route (it was only on
     // /verify and /settle), so a flood of payments cannot run the canister down toward freezing.
-    // 2.30.0: every route below settles, so an EVM payment is held to the EVM floor.
+    // Every paid route below goes on to settle, so an EVM payment is held to the EVM floor here.
     if (paymentBelowFloor(sig.network, #settle)) { return Http.httpError(503, LOW_CYCLES) };
 
     // Settle payment and serve content
@@ -716,7 +716,7 @@ persistent actor KnowledgeBase {
     config : Ic402.SessionConfig,
     sig : Ic402.PaymentSignature,
   ) : async { #ok : Ic402.SessionState; #err : Text } {
-    if (paymentBelowFloor(sig.network, #sessionOpen)) { return #err(LOW_CYCLES) }; // 2.26.0, 2.30.0: see LOW_CYCLES
+    if (paymentBelowFloor(sig.network, #sessionOpen)) { return #err(LOW_CYCLES) }; // 2.26.0; EVM floor: see paymentBelowFloor
     // Honour the rail the client signed for: an EVM (eip155:*) signature opens an EVM session
     // (deposit via EIP-3009, settle/refund on that chain via tECDSA); anything else is the default
     // ICP ckUSDC session. Previously this always built the ICP intent, so an "EVM session" silently
@@ -835,7 +835,7 @@ persistent actor KnowledgeBase {
     switch (paymentSig) {
       case (null) { #paymentRequired(gate.requireAll(amount)) };
       case (?sig) {
-        if (paymentBelowFloor(sig.network, #settle)) { return #error(LOW_CYCLES) }; // 2.26.0, 2.30.0
+        if (paymentBelowFloor(sig.network, #settle)) { return #error(LOW_CYCLES) }; // 2.26.0; EVM floor: see paymentBelowFloor
         // M14: verify the content exists BEFORE settling. Otherwise a payment for a nonexistent
         // /typo'd id settles funds on-chain and then returns "Not found", keeping the buyer's
         // money with nothing delivered and no refund path.
@@ -1048,7 +1048,7 @@ persistent actor KnowledgeBase {
       // A1: quote price + ledger fee (matches quoteServiceRequest.total).
       case (null) { #paymentRequired(gate.requireAll(charge)) };
       case (?sig) {
-        if (paymentBelowFloor(sig.network, #settle)) { return #error(LOW_CYCLES) }; // 2.26.0, 2.30.0
+        if (paymentBelowFloor(sig.network, #settle)) { return #error(LOW_CYCLES) }; // 2.26.0; EVM floor: see paymentBelowFloor
         // Option A: validate BEFORE settling so a #ok settle always yields a job (money-moved ⇒
         // job-exists), closing the settled-then-no-job strand. expectedAmount is what settle will
         // produce — the 402 nonce was minted via requireAll(charge) above.

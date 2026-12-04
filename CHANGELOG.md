@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-Closes two of 2.30.0's known residuals. No library code changes: one doc comment in `Gateway.mo`.
+Follow-ups to 2.30.0's known residuals: the example now applies the EVM floor, and a CI gate
+narrows the depth residual (it checks the source text, so it narrows it rather than closing it).
+No library code changes: one doc comment in `Gateway.mo`.
 
 ### Changed
 
@@ -12,29 +14,38 @@ Closes two of 2.30.0's known residuals. No library code changes: one doc comment
   - with `#settle` on `search`, `getContent`, `submitServiceRequest` and the paid HTTP routes, and
     on the facilitator's `/settle`, after it parses the payment;
   - with `#sessionOpen` on `openSession`.
+
   `/verify` sends nothing and keeps the base floor. So does the EVM buyer's confirm and dispute
   admission (`facilitatorAdmit`). The controller-only `settleToSplit` hook has no floor check, as
   before. Each check sits in the method that awaits `gate.settle*` or `gate.openSession`, which is
-  where the depths count from.
+  where the depths count from. An EVM payment between 500B and its floor now gets the route's
+  low-cycles answer before the signature check, instead of the sender's refusal after it.
 
 ### CI
 
-- **`scripts/check-reserve-depth.sh`** (+ `--self-test`, in `verify-scripts`) pins the two call
-  chains under `Gateway.evmPaymentFloor`:
+- **`scripts/check-reserve-depth.sh`** (+ `--self-test`, in `verify-scripts`) checks the two call
+  chains under `Gateway.evmPaymentFloor` against `SETTLE_RESERVE_DEPTH` and
+  `SESSION_OPEN_RESERVE_DEPTH`:
   - settle, settleFrom, settleToSplit → settleCore → `executeTransferWithAuthorization` (2 levels);
   - `Gateway.openSession` → `Sessions.openSession` → `openEvmSession` → the sender (4 levels).
-  For each function the gate reads whether it is `async` (a level) or `async*` (none). It
-  requires every call site of the next function to sit in a listed caller, and no other file to
-  call the sender. It fails when a chain's count of `async` functions differs from
-  `SETTLE_RESERVE_DEPTH` or `SESSION_OPEN_RESERVE_DEPTH`.
-- Its self-test plants seven drifts and requires each to fail for its own reason:
-  - `settleCore` made `async`;
-  - the session open's sender call moved into a helper;
-  - the settle sender call wrapped in an anonymous `func`;
-  - a new entry point into `settleCore`;
-  - either constant changed alone;
-  - the sender's reserve check removed.
-- Checked under BSD awk (macOS) and under mawk and gawk (Ubuntu 24.04).
+
+  On the source text it requires that:
+  - each function on the chains is `async` (a level) or `async*` (none), read from the return
+    type after its parameter list;
+  - every call of the next function sits in a listed caller, and each listed caller keeps one;
+  - nothing in the library calls the entry points, EvmSender does not call its own sender, and no
+    other file calls it;
+  - no `async { }` block sits in a function on the chains;
+  - each chain's count of `async` functions equals its constant.
+- Its self-test plants a drift for each of these rules (23 in all, among them an entry point
+  delegating to another, wrappers inside and outside EvmSender, anonymous and one-line wrappers,
+  and `async` blocks), and requires each to fail with its own message. It also requires a
+  harmless edit (a record-typed parameter) to pass. Disabling any one of the gate's 19 rules makes
+  the self-test fail.
+- Limits: it reads text, not types. It assumes a block's contents are indented more than the line
+  that opens it, as everywhere in `src/`, so a multi-line wrapper formatted otherwise is not seen.
+  It ignores `/* */` comments. The example's own call sites are not checked.
+- Run under BSD awk (macOS) and under mawk and gawk (Ubuntu 24.04).
 
 ## v2.30.0 — 2026-12-04
 
