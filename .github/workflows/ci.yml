@@ -201,9 +201,9 @@ jobs:
         # PINNED: unpinned @latest broke CI when 1.1.0 (2026-07-15) made `root-key` required
         # for connected networks (icp.yaml carries it as hex so 1.0.x parses too). Bump
         # deliberately, with a local `icp canister status`/predemo check on the new version, and
-        # keep package.json's @icp-sdk/icp-cli devDependency on the same version (1.9.0 since
-        # 2026-11-26; Dependabot ignores it so the two cannot drift).
-        run: npm install -g @icp-sdk/icp-cli@1.9.0
+        # keep package.json's @icp-sdk/icp-cli devDependency on the same version (1.11.0 since
+        # 2026-12-24; Dependabot ignores it so the two cannot drift).
+        run: npm install -g @icp-sdk/icp-cli@1.11.0
       - run: pnpm install --frozen-lockfile
       - name: Deploy local replica + canisters
         run: pnpm setup:local
@@ -262,9 +262,9 @@ jobs:
         # PINNED: unpinned @latest broke CI when 1.1.0 (2026-07-15) made `root-key` required
         # for connected networks (icp.yaml carries it as hex so 1.0.x parses too). Bump
         # deliberately, with a local `icp canister status`/predemo check on the new version, and
-        # keep package.json's @icp-sdk/icp-cli devDependency on the same version (1.9.0 since
-        # 2026-11-26; Dependabot ignores it so the two cannot drift).
-        run: npm install -g @icp-sdk/icp-cli@1.9.0
+        # keep package.json's @icp-sdk/icp-cli devDependency on the same version (1.11.0 since
+        # 2026-12-24; Dependabot ignores it so the two cannot drift).
+        run: npm install -g @icp-sdk/icp-cli@1.11.0
       - run: pnpm install --frozen-lockfile
       - name: Deploy local replica + canisters
         run: pnpm setup:local
@@ -302,7 +302,7 @@ jobs:
           mops-version: 3.5.1 # PINNED — see the note on ci.yml's first setup-mops step
       - name: Install icp CLI
         # PINNED, as in test-integration: keep it equal to package.json's @icp-sdk/icp-cli.
-        run: npm install -g @icp-sdk/icp-cli@1.9.0
+        run: npm install -g @icp-sdk/icp-cli@1.11.0
       - run: pnpm install --frozen-lockfile
       - name: Deploy local replica + canisters
         run: pnpm setup:local

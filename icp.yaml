@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://github.com/dfinity/icp-cli/raw/refs/tags/v1.9.0/docs/schemas/icp-yaml-schema.json
+# yaml-language-server: $schema=https://github.com/dfinity/icp-cli/raw/refs/tags/v1.11.0/docs/schemas/icp-yaml-schema.json
 #
 # ic402 — example canister + local dev ledgers.
 
@@ -13,7 +13,7 @@ canisters:
 
   - name: ckusdc_ledger
     recipe:
-      type: '@dfinity/prebuilt@v2.0.0'
+      type: '@dfinity/prebuilt@v2.1.0'
       configuration:
         path: .icp/icrc1-ledger.wasm.gz
         candid: .icp/icrc1-ledger.did
@@ -23,7 +23,7 @@ canisters:
 
   - name: evm_rpc
     recipe:
-      type: '@dfinity/prebuilt@v2.0.0'
+      type: '@dfinity/prebuilt@v2.1.0'
       configuration:
         path: .icp/evm_rpc.wasm.gz
         candid: .icp/evm_rpc.did
@@ -33,7 +33,7 @@ canisters:
 
   - name: zk_verifier
     recipe:
-      type: '@dfinity/prebuilt@v2.0.0'
+      type: '@dfinity/prebuilt@v2.1.0'
       configuration:
         path: example/zk-verifier/prebuilt/zk_verifier.wasm.gz
         candid: example/zk-verifier/zk_verifier.did
