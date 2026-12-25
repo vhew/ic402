@@ -1,12 +1,11 @@
 /// ic402 — Optional encrypted in-canister content storage.
 ///
-/// Encrypts all content at rest using ChaCha20-Poly1305 (RFC 8439).
-/// The encryption key is derived from the canister's own principal —
-/// only the canister's code can decrypt. Authenticated encryption
-/// prevents both eavesdropping and tampering.
+/// Encrypts all content at rest with ChaCha20-Poly1305 (ChunkCipher.mo has the exact format).
+/// The key comes from the canister's own randomness (startTimers, initExternalSeed) and is kept in
+/// its state, next to the ciphertext: whoever can read the canister's memory or a snapshot of it (a
+/// controller, a node operator) can decrypt. Altered content is refused, not returned.
 import Types "Types";
 import SHA256 "mo:sha2/Sha256";
-import ChaCha "mo:chacha";
 import Array "mo:base/Array";
 import Blob "mo:base/Blob";
 import Buffer "mo:base/Buffer";
@@ -20,6 +19,7 @@ import Text "mo:base/Text";
 import Time "mo:base/Time";
 import Timer "mo:base/Timer";
 import Debug "mo:base/Debug";
+import ChunkCipher "ChunkCipher";
 import Utils "Utils";
 
 module {
@@ -64,29 +64,16 @@ module {
   func encryptChunkData(masterKey : [Nat8], salt : Nat, contentId : Text, chunkIndex : Nat, data : Blob) : Blob {
     let key = deriveChunkKey(masterKey, salt, contentId, chunkIndex);
     let nonce = deriveNonce(salt, contentId, chunkIndex);
-    let (ciphertext, tag) = ChaCha.aeadEncryptWithNonce(
-      Blob.toArray(data),
-      [], // no additional authenticated data
-      key,   // 32-byte key
-      nonce, // 12-byte nonce
-    );
-    Blob.fromArray(Array.append<Nat8>(ciphertext, tag));
+    ChunkCipher.seal(key, nonce, data);
   };
 
   /// Decrypt a chunk with ChaCha20-Poly1305 AEAD.
   /// Input is ciphertext || tag (last 16 bytes are tag).
   /// H-6: Returns null on authentication failure instead of silently returning empty blob.
   func decryptChunkData(masterKey : [Nat8], salt : Nat, contentId : Text, chunkIndex : Nat, data : Blob) : ?Blob {
-    let bytes = Blob.toArray(data);
-    if (bytes.size() < 16) return null;
-    let ciphertext = Array.subArray(bytes, 0, Utils.satSub(bytes.size(), 16));
-    let tag = Array.subArray(bytes, Utils.satSub(bytes.size(), 16), 16);
     let key = deriveChunkKey(masterKey, salt, contentId, chunkIndex);
     let nonce = deriveNonce(salt, contentId, chunkIndex);
-    switch (ChaCha.aeadDecryptWithNonce(ciphertext, tag, [], key, nonce)) {
-      case (?plaintext) { ?Blob.fromArray(plaintext) };
-      case (null) { null }; // authentication failed — tampered or wrong key
-    };
+    ChunkCipher.open(key, nonce, data);
   };
 
   /// Optional encrypted in-canister blob storage.
@@ -136,15 +123,22 @@ module {
     /// H-6 (v2): Auto-seed the master key from canister randomness on first deploy.
     /// Call once from actor context (requires <system>). Idempotent: does nothing
     /// if the key was already seeded (incl. restored from stable state on upgrade).
+    /// 2.34.0: tried again when raw_rand fails (see contentReady), as the gateway's grant seed is.
     public func startTimers<system>() {
       if (seedInitialized) { return };
-      ignore Timer.setTimer<system>(#seconds 0, func() : async () {
+      seedWithRetries<system>(0);
+    };
+
+    func seedWithRetries<system>(attempt : Nat) {
+      ignore Timer.setTimer<system>(#seconds (Utils.retryDelaySeconds(attempt)), func() : async () {
         if (seedInitialized) { return };
         let ic : actor { raw_rand : () -> async Blob } = actor "aaaaa-aa";
-        let seed = await ic.raw_rand();
-        ignore initExternalSeed(seed);
+        try { ignore initExternalSeed(await ic.raw_rand()) } catch (_) { seedWithRetries<system>(attempt + 1) };
       });
     };
+
+    /// Whether the encryption key exists. Until then put and putChunkedInit trap: check it first.
+    public func contentReady() : Bool { seedInitialized };
 
     var entries = HashMap.HashMap<Text, InternalEntry>(16, Text.equal, Text.hash);
 
