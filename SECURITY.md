@@ -94,15 +94,17 @@ threat models we design against, and how to report a vulnerability.
 
 | Version | Supported | Notes |
 |---|:--:|---|
-| 2.30.x | ✅ | Current. |
-| 2.29.x | ✅ | Supported (2.29.1). 2.30.0 adds the floor checks above; nothing existing changes. |
-| 2.28.x | ✅ | Supported. 2.29.0 is a performance release: the signature check costs about a sixth as much. |
-| 2.27.x | ✅ | Supported (2.27.1). 2.28.0 and 2.29.0 are performance releases. |
-| 2.26.x | ⚠️ | Superseded; upgrade to 2.27.0. A gas-refused EVM broadcast whose nonce re-read fails is reported "not sent" (`#settlementFailed`), although a third provider may still land it. |
-| 2.25.x | ⚠️ | Superseded; upgrade to 2.27.0. Free requests can make EVM payments read "maybe paid" or be refused (high, GHSA-wprr-h7f8-pcgc). |
-| 2.24.x | ⚠️ | Superseded; upgrade to 2.27.0. An HTTP ICP payment can spend another principal's approval to the canister (high, GHSA-wp5r-hc95-q6mf), and EVM recovery and close paths can lose the record of a transfer that may have gone out, so that it is sent again. |
-| 2.23.x | ⚠️ | Superseded; upgrade to 2.27.0. As 2.24.x. 2.23.1 also signs every inbound EVM payment, and every retried close, on a listed chain the canister cannot pay gas on; 2.23.0 lacks the 2.23.1 fixes. |
-| 2.22.x | ⚠️ | Superseded; upgrade to 2.27.0. Has the 2.22.0 security fixes but not 2.23.1's. EVM calls fail on the default-provider chains, and on the other chains an EVM payment that cannot succeed is signed and sent at the canister's cost. |
+| 2.32.x | ✅ | Current. |
+| 2.31.x | ✅ | Supported. 2.32.0 only moves dependencies and the toolchain. |
+| 2.30.x | ⚠️ | Superseded; upgrade to 2.32.0. Affected by both 2.31.0 advisories: the npm packages pay without a limit from the caller (critical, GHSA-jg78-96p3-72cw), and in the library a payer can name the price on a facilitator route and paid responses can be cached for others (high, GHSA-w2fg-m9xr-625r). |
+| 2.29.x | ⚠️ | Superseded; upgrade to 2.32.0. As 2.30.x. |
+| 2.28.x | ⚠️ | Superseded; upgrade to 2.32.0. As 2.30.x. |
+| 2.27.x | ⚠️ | Superseded; upgrade to 2.32.0. As 2.30.x. |
+| 2.26.x | ⚠️ | Superseded; upgrade to 2.32.0. As 2.30.x. A gas-refused EVM broadcast whose nonce re-read fails is reported "not sent" (`#settlementFailed`), although a third provider may still land it. |
+| 2.25.x | ⚠️ | Superseded; upgrade to 2.32.0. As 2.30.x. Free requests can make EVM payments read "maybe paid" or be refused (high, GHSA-wprr-h7f8-pcgc). |
+| 2.24.x | ⚠️ | Superseded; upgrade to 2.32.0. As 2.30.x. An HTTP ICP payment can spend another principal's approval to the canister (high, GHSA-wp5r-hc95-q6mf), and EVM recovery and close paths can lose the record of a transfer that may have gone out, so that it is sent again. |
+| 2.23.x | ⚠️ | Superseded; upgrade to 2.32.0. As 2.30.x and 2.24.x. 2.23.1 also signs every inbound EVM payment, and every retried close, on a listed chain the canister cannot pay gas on; 2.23.0 lacks the 2.23.1 fixes. |
+| 2.22.x | ⚠️ | Superseded; upgrade to 2.32.0. As 2.30.x. Has the 2.22.0 security fixes but not 2.23.1's. EVM calls fail on the default-provider chains, and on the other chains an EVM payment that cannot succeed is signed and sent at the canister's cost. |
 | 2.21.x | ⚠️ | Superseded; upgrade. Lacks the 2.22.0 security fixes, three of them high severity. |
 | 2.20.x | ⚠️ | Superseded; upgrade. A pending ICP charge can only be resolved by checking the ledger, and a session-open deposit rejected with an unknown outcome is left without a session record. |
 | 2.0.x – 2.19.x | ⚠️ | Superseded; upgrade. An ICP ledger reject with an unknown outcome is treated as "not paid", which can charge a payer twice (fixed in 2.20.0). |
