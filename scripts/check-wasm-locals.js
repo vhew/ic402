@@ -7,6 +7,11 @@
 // keep headroom. Fully-unrolled crypto (mo:sha2 SHA-256, mo:sha3 Keccak) is the usual
 // offender — a `wasm-opt -O` build step coalesces it far under the cap. See
 // docs/motoko-wasm-locals-review-prompt.md and scripts/build-example.sh.
+//
+// Also fails if the import section is not in the classic encoding (one module name, field
+// name and descriptor per import). binaryen version_132 and later write a compact encoding
+// under `--all-features` unless `--disable-compact-imports` is passed, and the IC does not
+// accept it.
 const fs = require('fs');
 const file = process.argv[2];
 const budget = Number(process.argv[3] || 1900);
@@ -30,10 +35,45 @@ function leb() {
   } while (b & 0x80);
   return r;
 }
+// Import section, classic encoding: vec(module name, field name, descriptor). Returns a reason
+// when the section does not parse that way, undefined when it does.
+function importsProblem(end) {
+  const limits = () => {
+    const flags = w[p++];
+    leb();
+    if (flags & 1) leb();
+  };
+  // Read each length before adding it: `p += leb()` would add to the pre-advance p.
+  const skipName = () => {
+    const len = leb();
+    p += len;
+  };
+  const n = leb();
+  for (let i = 0; i < n; i++) {
+    skipName(); // module name
+    skipName(); // field name
+    const kind = w[p++];
+    if (kind === 0)
+      leb(); // function: type index
+    else if (kind === 1)
+      (p++, limits()); // table: reference type, limits
+    else if (kind === 2)
+      limits(); // memory
+    else if (kind === 3)
+      p += 2; // global: value type, mutability
+    else if (kind === 4)
+      (p++, leb()); // tag: attribute, type index
+    else return `import ${i} has descriptor kind 0x${kind.toString(16)}`;
+    if (p > end) return `import ${i} runs past the end of the section`;
+  }
+  return p === end ? undefined : `${end - p} byte(s) left over after ${n} import(s)`;
+}
+let importsBad;
 while (p < w.length) {
   const id = w[p++];
   const size = leb();
   const end = p + size;
+  if (id === 2) importsBad = importsProblem(end);
   if (id === 10) {
     // Code section: vec(func body); each body = size, vec(local-decl), code
     const n = leb();
@@ -57,6 +97,11 @@ while (p < w.length) {
   }
   p = end;
 }
+if (fn === 0) {
+  // No code section, or an empty one: nothing was measured, so do not report "ok".
+  console.error(`ERROR: ${file}: no function bodies found; is this a wasm module?`);
+  process.exit(1);
+}
 const fail = max > budget;
 console.log(
   `${file}: max per-function locals = ${max} (code fn #${maxFn}); budget ${budget} -> ${fail ? 'FAIL' : 'ok'}`,
@@ -67,4 +112,11 @@ if (fail) {
       `(IC0505). Ensure the build runs wasm-opt -O (see scripts/build-example.sh).`,
   );
 }
-process.exit(fail ? 1 : 0);
+if (importsBad) {
+  console.error(
+    `ERROR: ${file}: the import section is not in the classic encoding (${importsBad}). ` +
+      `The IC does not accept the compact import encoding; pass --disable-compact-imports ` +
+      `to wasm-opt (see scripts/build-example.sh).`,
+  );
+}
+process.exit(fail || importsBad ? 1 : 0);

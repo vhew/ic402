@@ -174,6 +174,9 @@ jobs:
           node-version: 22
       - run: mops install
       - run: bash scripts/build-example.sh /tmp/example.wasm
+      # The check must still refuse what it exists to refuse on this moc and binaryen: the same
+      # module optimized without --disable-compact-imports, and a function over the budget.
+      - run: bash scripts/build-example.sh --self-test
 
   # B4: the integration suite (test/integration.test.ts, 60 cases) exercises the canister
   # END-TO-END, but every case is gated `if (skip) return` and SILENTLY PASSES (counts as passed,

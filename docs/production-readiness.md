@@ -46,8 +46,10 @@ line-by-line state.
   because only ~16 words are live at once. ⚠️ Needs binaryen **≥ v130** — `ic-wasm`'s bundled
   wasm-opt is too old (fails on moc's 64-bit table). **LANDED + VERIFIED:** (1) `scripts/build-example.sh`
   runs `moc → wasm-opt -O → check-wasm-locals.js` and `setup.sh` installs that optimized module
-  (`icp canister install --wasm`); (2) `scripts/fetch-binaryen.sh` pins binaryen v130 (SHA-checked,
-  mac+linux); (3) a `wasm-locals` CI job builds+optimizes and fails if any function exceeds the
+  (`icp canister install --wasm`); (2) `scripts/fetch-binaryen.sh` pins binaryen (SHA-checked,
+  mac+linux; v130 then, version_134.a since 2026-12 — from version_132 on the step must also pass
+  `--disable-compact-imports`, because `--all-features` otherwise writes an import encoding the IC
+  does not accept, and `check-wasm-locals.js` refuses such a module); (3) a `wasm-locals` CI job builds+optimizes and fails if any function exceeds the
   budget. `pnpm setup:local` now completes clean end-to-end (example installs, tECDSA EVM recipient
   derives, test-payer funded) — confirming no IC0505 and no crypto rewrite. A loop-based
   SHA-256/Keccak rewrite was NOT needed.
