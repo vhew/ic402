@@ -11,7 +11,8 @@
 // Also fails if the import section is not in the classic encoding (one module name, field
 // name and descriptor per import). binaryen version_132 and later write a compact encoding
 // under `--all-features` unless `--disable-compact-imports` is passed. The IC does not turn
-// that proposal on, and replicas differ on whether they take it (scripts/build-example.sh).
+// that proposal on, and acceptance can differ between replica versions
+// (scripts/build-example.sh).
 const fs = require('fs');
 const file = process.argv[2];
 const budget = Number(process.argv[3] || 1900);
@@ -115,7 +116,7 @@ if (fail) {
 if (importsBad) {
   console.error(
     `ERROR: ${file}: the import section is not in the classic encoding (${importsBad}). ` +
-      `Replicas differ on whether they take the compact import encoding; pass ` +
+      `Acceptance of the compact import encoding can differ between replica versions; pass ` +
       `--disable-compact-imports to wasm-opt (see scripts/build-example.sh).`,
   );
 }

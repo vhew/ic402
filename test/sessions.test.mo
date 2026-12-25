@@ -99,7 +99,7 @@ suite("Sessions", func() {
 
     test("matches the cross-boundary golden vectors for a 27-character canister id and 1-byte integers", func() {
       // Mirrors packages/client/test/voucher.test.ts. The two CBOR forms the vectors above skip
-      // and every real voucher uses: a text of 24 bytes or more (header 0x78, then the length)
+      // and real vouchers use: a text of 24 bytes or more (header 0x78, then the length)
       // and the one-byte integer (0x18, then the value). Bytes written out from RFC 8949 by hand.
       let prefix : [Nat8] = [132, 120, 27, 114, 121, 106, 108, 51, 45, 116, 121, 97, 97, 97, 45, 97, 97, 97, 97, 97, 45, 97, 97, 97, 98, 97, 45, 99, 97, 105, 102, 115, 101, 115, 115, 45, 49];
       let oneByte : [Nat8] = Array.append<Nat8>(prefix, [24, 255, 24, 24]);

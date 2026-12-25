@@ -58,14 +58,17 @@ echo "  moc compile -> $RAW" >&2
 echo "  wasm-opt -O -> $OUT" >&2
 # --disable-compact-imports: since binaryen version_132, `--all-features` writes the import section
 # in the compact encoding whenever imports share a module name, and a Motoko canister imports
-# everything from `ic0`. The IC does not turn that proposal on, and whether a replica takes such a
-# module depends on its version: the local replica of 2026-12 installed and ran one, while wasmtime
-# at its defaults refuses the same file. The classic encoding is read everywhere, so the build
-# keeps it; check-wasm-locals.js below fails the build if the import section is anything else.
+# everything from `ic0`. The IC does not turn that proposal on. The local replica of 2026-12
+# installed and ran such a module all the same, while wasmtime at its defaults refuses the same
+# file, so acceptance is not something to rely on and can differ between replica versions. The
+# classic encoding is read everywhere, so the build keeps it; check-wasm-locals.js below fails the
+# build if the import section is anything else.
 "$WASM_OPT" -O --all-features --disable-compact-imports "$RAW" -o "$OUT"
+# The self-test below optimizes the raw module a second time; its trap removes the directory.
+[ "$SELF_TEST" = 1 ] || rm -f "$RAW"
 
 # Guardrail: fail loudly if any function still exceeds the locals budget, or if the import
-# section is in an encoding the IC does not accept.
+# section is not in the classic encoding.
 node scripts/check-wasm-locals.js "$OUT" "$LOCALS_BUDGET"
 
 if [ "$SELF_TEST" = 1 ]; then
@@ -96,5 +99,4 @@ if [ "$SELF_TEST" = 1 ]; then
   exit 0
 fi
 
-rm -f "$RAW"
 echo "  build-example: optimized wasm ready at $OUT" >&2

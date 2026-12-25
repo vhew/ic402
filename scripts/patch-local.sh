@@ -174,7 +174,9 @@ patch_evm_recipient() {
   # publicKeyToAddress, which expects an uncompressed key: it returned a wrong address, and from
   # viem 2.57.20 it throws. The failure was swallowed, so the recipients silently stayed at the
   # placeholder. A failure here now stops the setup.
-  raw_output=$(icp canister call example getEvmAddress '()' -e local ${IC402_LOCAL_IDENTITY:+--identity="$IC402_LOCAL_IDENTITY"} 2>/dev/null || echo "")
+  # stderr is left alone so that icp's own error shows above the ERROR line below. Only stdout
+  # is captured, so a 0x string in an error message cannot be taken for the address.
+  raw_output=$(icp canister call example getEvmAddress '()' -e local ${IC402_LOCAL_IDENTITY:+--identity="$IC402_LOCAL_IDENTITY"} || echo "")
   canister_addr=$(echo "$raw_output" | grep -oE '0x[0-9a-fA-F]{40}' | head -1 || true)
 
   if [ -z "$canister_addr" ] || [ "$canister_addr" = "$EVM_PLACEHOLDER" ]; then

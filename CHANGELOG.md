@@ -14,27 +14,38 @@ example compiles with moc 2.1.0, against the new package versions.
   - **What a consumer sees.** A consumer that does not pin these at its own root moves with
     ic402: `ic` to 5.0.0, `sha2` to 0.3.4, `core` to 2.7.1, and so does any other package in its
     build that asks for the same unversioned name. `ic` 5.0.0 adds required fields to
-    `HttpRequestArgs`, `CanisterSettings` and `FetchCanisterLogsArgs`, so code that builds one of
-    those literals needs the new fields. ic402 builds none of them. A root pin still wins: put
-    `ic = "4.2.0"` or `sha2 = "0.3.2"` in your own `mops.toml` to stay, and ic402 compiles against
-    either (its source did not change).
+    `HttpRequestArgs`, `CanisterSettings`, `DefiniteCanisterSettings`, `FetchCanisterLogsArgs` and
+    `CanisterStatusResult.memory_metrics`, so code that builds one of those literals needs the
+    new fields. `EcdsaCurve` gains `#secp256r1`, so a `switch` over it needs the new case (an
+    error on moc 2, a warning on moc 1.x), and `canister_info` is now a `query` method. ic402
+    builds none of these and has no such switch.
+  - **To stay where you are.** A root pin wins: put `ic = "4.2.0"` or `sha2 = "0.3.2"` in your
+    own `mops.toml`. Pinning `sha2` alone leaves `core` at 2.7.1; add `core = "2.6.2"` if `core`
+    must stay too. With `ic = "4.2.0"`, mops prints `Conflicting major versions of dependency
+    "ic"` when it writes the lock, which is expected. ic402 type-checks under each of these pins
+    (tried with moc 2.1.0); its source did not change.
   - **Not taken, with the reasons next to the pins in `mops.toml`:**
     - `ic` 6.0.0 makes every canister that imports `mo:ic/Call` import
       `ic0.cost_http_request_v2`, which a replica without that system API refuses to install, and
       raises the package's moc floor to 2.1.0.
     - `sha2` 0.4.0 is tuned for the 64-bit heap (upstream: 22% fewer instructions there, 11% more
-      on moc 1.x's 32-bit heap) and changes the stable types of `Digest` and `Hasher`. It is its
-      own step, with the cost of a settle measured before and after.
+      on the 32-bit heap, which is moc 1.x with `--legacy-persistence`) and changes the stable
+      types of `Digest` and `Hasher`. It is its own step, with the cost of a settle measured
+      before and after.
     - `ecdsa` stays at 8.0.1. Re-checked with a scratch consumer: 8.0.2 still moves `sha2@0` to
       0.3 for every package in a consumer's build, and `ic-certification` 1.1.0 then stops
       compiling.
 - **Published npm dependencies:** `@icp-sdk/core` 6.1.1 → 6.1.5, `viem` 2.57.17 → 2.58.15, `cborg`
   6.2.1 → 7.0.1, `@modelcontextprotocol/sdk` 1.32.2 → 1.32.3.
-  - `@icp-sdk/core` 6.1.2 to 6.1.5 are fixes to certificate and query-response checking. One of
-    them (6.1.2) stops valid certificates being refused for canisters on subnets whose canister
-    ranges span several shards.
-  - `cborg` 7 rewrote its encoder. The voucher payload it produces is pinned byte for byte against
-    the canister's (see Tests).
+  - `@icp-sdk/core` 6.1.2 to 6.1.4 fix certificate and query-response checking (6.1.2 stops valid
+    certificates being refused for canisters on subnets whose canister ranges span several
+    shards). 6.1.5 changes the Candid decoder: a `nat` on the wire decodes where `int` is
+    expected, a fixed-width `vec` with the wrong element type is refused (`null` under `opt`),
+    and unreferenced type-table entries are checked but not built. Every fixed-width `vec` in the
+    client's interface is `vec nat8`, so ic402's own replies decode as before.
+  - `cborg` 7 changes several encoding edge cases (float16 subnormals, boxed primitives, maps with
+    duplicate keys) and replaces its byte writer. A voucher is an array of two texts and two
+    integers, none of those cases, and its bytes are pinned against the canister's (see Tests).
   - The lockfile was resolved afresh. `pnpm audit` reports nothing; before, `pnpm audit --prod`
     listed 69 advisories, all in packages the MCP SDK brings in (`hono`, `fast-uri`, `qs` and
     others). An install of the published packages resolves those transitive versions itself.
@@ -57,9 +68,10 @@ example compiles with moc 2.1.0, against the new package versions.
     and a Motoko canister imports everything from `ic0`. The IC's validator does not turn that
     proposal on (its fuzzing config lists it as disabled). Tested here: the local replica built
     from the IC's 2026-12-11 release installed and ran such a module, and wasmtime 52.0.1 at its
-    defaults refused the same file. The replica's first check runs through a wasmtime call that
-    does not apply the encoding gate, so the acceptance is a side effect; mainnet was not tested.
-    The classic encoding is read everywhere. `scripts/build-example.sh` passes the flag; if you
+    defaults refused the same file. The replica's wasmtime validity check
+    (`wasmtime::Module::validate`) does not apply the encoding gate, so the acceptance is a side
+    effect and not something to rely on; mainnet was not tested. The classic encoding is read
+    everywhere. `scripts/build-example.sh` passes the flag; if you
     run `wasm-opt --all-features` on your own canister with a newer binaryen, add it too.
   - icp CLI 1.10.0 changed the default `auto` install mode: a canister whose wasm is unchanged
     is no longer upgraded (`--args` or `--args-file` forces it). The scripts here reinstall
@@ -81,8 +93,8 @@ example compiles with moc 2.1.0, against the new package versions.
   address and stops the setup if that fails. Local development and the CI replica jobs only: the
   library and the published packages never used this path.
 - `test/fixtures/official/PROVENANCE.md` named the wrong upstream commit for the vendored
-  `ICRC-2.did`, and a refresh command with a tag form that does not exist. The vendored files were
-  right.
+  `ICRC-2.did`, and a refresh command with a tag form the EVM RPC releases stopped using at 2.6.0.
+  The vendored files were right.
 
 ### CI and tests
 
@@ -93,14 +105,13 @@ example compiles with moc 2.1.0, against the new package versions.
   in the release job after both npm packages are out.
 - `scripts/check-wasm-locals.js` also fails on an import section that is not in the classic
   encoding, and on a module with no function bodies (it used to report "ok").
-  `scripts/build-example.sh --self-test` proves both checks still discriminate on the pinned moc
-  and binaryen.
+  `scripts/build-example.sh --self-test` proves the import check and the locals budget still
+  discriminate on the pinned moc and binaryen.
 - The EngramX canary also compiles ic402's example with EngramX's moc. `moc --check` stops before
   code generation, and ic402's own toolchain is now ahead of theirs.
 - Voucher golden vectors for a 27-character canister id and for the integers 23, 24, 255 and 256,
   on both sides (cborg in the client, `mo:cbor` in the canister). The earlier vectors used an
-  8-character id and skipped the one-byte integer form, the two CBOR forms every real voucher
-  uses.
+  8-character id and skipped the one-byte integer form, two CBOR forms real vouchers use.
 
 ### Not changed
 

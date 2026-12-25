@@ -31,8 +31,8 @@ older local replicas install it — but a current replica (and mainnet) **reject
   some `ic-wasm` builds) fails on `moc`'s 64-bit table with *"Tables may not be 64-bit."*
   From binaryen **version_132** on, add `--disable-compact-imports`: `--all-features` then includes
   a compact import-section encoding, used whenever imports share a module name (a canister imports
-  everything from `ic0`). The IC does not turn that proposal on, and whether a replica takes such
-  a module depends on its version, so keep the classic encoding.
+  everything from `ic0`). The IC does not turn that proposal on and acceptance can differ between
+  replica versions, so keep the classic encoding.
 
 ## Tasks
 1. **Reproduce / measure.** Build the canister Wasm (`mops`/`moc` or the project's build) and

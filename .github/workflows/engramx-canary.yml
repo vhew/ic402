@@ -93,7 +93,10 @@ jobs:
         run: |
           MOC="$(cd engramx && mops toolchain bin moc 2>/dev/null || true)"
           cd ic402
-          mops install --locked
-          if [ -z "$MOC" ]; then MOC="$(mops toolchain bin moc)"; fi
+          mops install --locked --no-toolchain
+          if [ -z "$MOC" ]; then
+            echo "::warning::EngramX pins no moc, so this step used ic402's own moc, which the wasm-locals job already does"
+            MOC="$(mops toolchain bin moc)"
+          fi
           "$MOC" --version
           "$MOC" $(mops sources) -E M0145 example/main.mo -o "$RUNNER_TEMP/example-consumer-moc.wasm"

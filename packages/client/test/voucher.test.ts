@@ -57,10 +57,10 @@ describe('encodeVoucherPayload', () => {
   });
 
   // The vectors above use an 8-character canister id and never an integer from 24 to 255, so they
-  // skip two CBOR forms every real voucher uses: a text of 24 bytes or more (a canister id is 27
+  // skip two CBOR forms real vouchers use: a text of 24 bytes or more (a canister id is 27
   // characters: header 0x78 then the length) and the one-byte integer (0x18 then the value).
-  // Added with cborg 7, which rewrote its encoder. The expected bytes were written out from
-  // RFC 8949 by hand, not taken from either encoder. Mirrored in test/sessions.test.mo.
+  // Added with the move to cborg 7, a major. The expected bytes were written out from RFC 8949
+  // by hand, not taken from either encoder. Mirrored in test/sessions.test.mo.
   it('matches the canister golden vectors for a 27-character canister id and 1-byte integers', () => {
     // prettier-ignore
     const prefix = [
