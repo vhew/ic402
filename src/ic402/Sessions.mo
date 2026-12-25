@@ -1619,6 +1619,7 @@ module {
       expiryTimer := ?Timer.recurringTimer<system>(
         #seconds seconds,
         func() : async () {
+          if (expiryStopped) return; // stopped after this tick was sent, before it ran
           // `await*`, not `await closeExpiredSessions()`: a call to a local `async` function is a
           // message the canister sends itself, and every message pays the base fee (2.17.5).
           let _results = await* sweepExpiredSessions();

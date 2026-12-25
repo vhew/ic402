@@ -2447,7 +2447,9 @@ module {
     /// The host then MUST call runMaintenance() itself: see the Gateway header for why and how
     /// often.
     /// 2.34.1: a start replaces whatever an earlier one armed, also when the host cancelled those
-    /// timers by their ids.
+    /// timers by their ids. So call it once at init and once after a stop, not at every wake: each
+    /// start begins the sweep's interval and the clean-up's hour again, and starts that come faster
+    /// than those would keep them from ever running.
     public func startTimersWith<system>(opts : { hourlyGc : Bool }) {
       stopTimers();
       // Close expired sessions every 60 seconds, then GC stale entries. Armed unconditionally:
@@ -2484,8 +2486,11 @@ module {
     /// 2.34.1: cancel every timer of this gateway: the session sweep, the hourly clean-up and the two
     /// install steps, also one whose management call is out right now. Until the next startTimers or
     /// startTimersWith the gateway arms none, whatever is called or finishes meanwhile; open sessions
-    /// do not expire until then. For a host that stops its timers when it is low on cycles. What
-    /// already runs finishes.
+    /// do not expire until then, and a host without the hourly clean-up still owes runMaintenance().
+    /// For a host that stops its timers when it is low on cycles. What already runs finishes.
+    /// Call it while the canister can still make calls. A canister built with moc 2.1.0 or earlier
+    /// keeps a timer that it had no cycles to start under id 0, where the library cannot tell it from
+    /// one of the host's: call Timer.cancelTimer(0) too, once for each that may have failed.
     public func stopTimers() {
       timerRun += 1;
       for (timer in [maintenanceTimer, seedTimer, deriveTimer].vals()) {
@@ -2527,7 +2532,7 @@ module {
     };
 
     /// Whether startTimers armed the hourly clean-up (false after startTimersWith({ hourlyGc =
-    /// false }), and before any start). Timers do not survive an upgrade; the init body re-arms.
+    /// false }), after stopTimers, and before any start). Timers do not survive an upgrade; the init body re-arms.
     public func maintenanceTimerArmed() : Bool { maintenanceTimer != null };
 
     /// The hourly clean-up, run by the host instead (2.19.0): drops daily-spend entries from

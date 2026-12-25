@@ -454,6 +454,45 @@ describe('ic402 ICP-ledger faults (mock ledger)', () => {
     expect((await counts()).closing).toBe(before.closing);
   });
 
+  // Sessions.openSession, the count taken again after the deposit, when the refund that follows fails.
+  // EngramX reads the session's id from this answer: do not change its wording. Fails on: no record of
+  // the escrow that holds the deposit (nothing could find it), or no amount owed (recoverEscrow pays
+  // only that).
+  it('open: the limit is reached while the deposit is in flight and the refund fails; the payer takes the deposit back with recoverEscrow', async () => {
+    if (skip) return;
+    const p = await newPayer();
+    await approve(p, DEPOSIT + FEE);
+    const before = await counts();
+    const policy = await example.getPolicyConfig();
+    await script('icrc2_transfer_from', [{ holdThenOk: 4n }]);
+    await script('icrc1_transfer', [{ reject: 'mock: refund rejected' }]);
+    const opening = openSession(p);
+    opening.catch(() => {}); // awaited below
+    for (let i = 0; i < 50 && (await mock.held()) === 0n; i++) await sleep(100);
+    expect(await mock.held()).toBe(1n);
+    let err: string;
+    try {
+      await example.setPolicy({ ...policy, maxConcurrentSessions: [0n] });
+      err = String((await opening).err);
+    } finally {
+      await example.setPolicy(policy);
+    }
+    const m =
+      /^Settlement pending.*Concurrent session limit reached while the deposit was in flight, and the refund of the deposit failed \(.*mock: refund rejected.*\)\. No session was opened\. The deposit is in the escrow of session (sess-\d+): take it back with recoverEscrow\. Do not open another session for it\.$/.exec(
+        err,
+      );
+    expect(m, err).not.toBeNull();
+    const id = m![1];
+    expect(await mock.balanceOf(escrow(id))).toBe(DEPOSIT);
+    const during = await counts();
+    expect(during.open).toBe(before.open);
+    expect(during.refundOwed).toBe(before.refundOwed + 1n);
+
+    expect(await p.admin.recoverEscrow(id, MINT)).toHaveProperty('ok');
+    expect(await p.balance()).toBe(MINT - 3n * FEE); // the approval, the deposit and the recovery
+    expect((await counts()).refundOwed).toBe(before.refundOwed);
+  });
+
   // The same catch with a REAL stopped ledger after a good fee query (code 5, nothing moved), and
   // reconcileIcpClose's "escrow short, nothing consumed" arm (Sessions.mo:1664-1672: #closed,
   // nothing owed). Fails on: that arm recording the escrow as owed (recoverEscrow pointed at funds

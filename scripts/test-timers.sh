@@ -6,7 +6,7 @@
 # `mops test` has no timers, so this runs a fixture canister (test/fixtures/timers) on the local replica.
 #
 # PREREQUISITE: a local deploy (`pnpm setup:local`). Installs over the evm_rpc_mock canister: run
-# scripts/setup-evm-outbound.sh again before test/evm-outbound.test.ts. Takes about 40 seconds.
+# scripts/setup-evm-outbound.sh again before test/evm-outbound.test.ts. Takes about 50 seconds.
 #
 # Usage: bash scripts/test-timers.sh
 set -euo pipefail
@@ -30,7 +30,11 @@ rm -f "$RAW"
 icp canister create evm_rpc_mock "${ICP[@]}" >/dev/null 2>&1 || true
 icp canister install evm_rpc_mock --wasm "$WASM" --mode reinstall "${ICP[@]}" >/dev/null
 
-call() { icp canister call evm_rpc_mock "$1" "()" "${ICP[@]}" 2>&1 | tr -d ' \n_'; }
+call() {
+  local out
+  out="$(icp canister call evm_rpc_mock "$1" "()" "${ICP[@]}" 2>&1)" || { echo "FAILED: call $1: $out" >&2; exit 1; }
+  printf '%s' "$out" | tr -d ' \n_'
+}
 fail=0
 expect() { # NAME EXPECTED ACTUAL
   if [ "$2" = "$3" ]; then echo "OK: $1"; else echo "FAILED: $1: expected $2, got $3" >&2; fail=1; fi
@@ -56,6 +60,13 @@ sleep 7
 # The start's three, the fixture's own, and the store's.
 expect "a stop while the derive's call is out ends its tries" "(5:nat)" "$(call timersSet)"
 expect "a stopped content store does not seed itself" "(false)" "$(call storeReady)"
+
+call timersSet >/dev/null
+call startAndRestartDuringTheCall >/dev/null
+sleep 8
+# Three for each start, the fixture's own, and two tries of the second start. The first one's failed
+# call comes back when the second runs: it must see that it belongs to an earlier start.
+expect "a call from before a stop and a start sets no try beside the new ones" "(9:nat)" "$(call timersSet)"
 
 call cancelByIdAndStart >/dev/null
 call startStore >/dev/null

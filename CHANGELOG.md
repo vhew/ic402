@@ -9,7 +9,9 @@
   on cycles could not end that: a read that was out at that moment set the next timer when it failed.
 - **A start replaces the timers of an earlier start.** Before, a second start added a second chain of
   tries and a second hourly clean-up. And after a host had cancelled the timers by their ids, a start did
-  not arm the session sweep again, so that open sessions did not expire until the next upgrade.
+  not arm the session sweep again, so that open sessions did not expire until the next upgrade (or call
+  of `setSessionExpiryIntervalSeconds`). Start once at init and once after a stop, not at every wake:
+  each start begins the intervals anew.
 
 ## v2.34.0 — 2026-12-25
 

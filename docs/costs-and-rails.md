@@ -112,7 +112,10 @@ is in. An EngramX measurement put the hourly tick at 24 wakes and ~0.68B cycles 
 `stopTimers()` on a `ContentStore`), and starts them again with `startTimers` or `startTimersWith`.
 Cancelling timer ids yourself is not enough: a read of the random seed or of the EVM address that is out
 at that moment sets a new timer when it fails, and in 2.34.0 it goes on doing so at most an hour apart.
-A `ServiceRegistry` has no such retries; its sweep has no stop.
+Call it while the canister can still make calls: built with moc 2.1.0 or earlier, it keeps a timer that
+it had no cycles to start under id 0, which only `Timer.cancelTimer(0)` reaches (once for each). Start
+again once, not at every wake, since each start begins the intervals anew. A `ServiceRegistry` has no
+such retries and no stop; its sweep, if it is running at that moment, can set one more timer.
 
 **Since 2.17.5** "idle" includes finished state. Before, a `#closed` session (kept 24 h so the payer
 can still `recoverEscrow`) or a terminal job (kept 24 h before GC) counted as work, so every close

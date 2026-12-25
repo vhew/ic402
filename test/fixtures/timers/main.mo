@@ -53,6 +53,15 @@ persistent actor Self {
     ignore Timer.setTimer<system>(#seconds 0, func() : async () { gate.stopTimers() });
   };
 
+  /// Stop and start again while the call of the first start is out.
+  public func startAndRestartDuringTheCall() : async () {
+    gate.startTimersWith<system>({ hourlyGc = false });
+    ignore Timer.setTimer<system>(#seconds 0, func() : async () {
+      gate.stopTimers();
+      gate.startTimersWith<system>({ hourlyGc = false });
+    });
+  };
+
   /// What a host without stopTimers does: cancel every id it can know, then start again.
   public func cancelByIdAndStart() : async () {
     ignore gate.setSessionExpiryIntervalSeconds<system>(1);
