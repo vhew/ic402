@@ -52,12 +52,15 @@ example compiles with moc 2.1.0, against the new package versions.
     you pin a moc in this range, 2.2.9 is the oldest worth taking: the Linux binaries of 2.2.6
     and 2.2.7 abort at start-up on some GitHub runners (#6572), and 2.2.9 fixes an upgrade that
     lands while an incremental GC is marking (#6581).
-  - **binaryen from version_132 needs `--disable-compact-imports`.** `--all-features` there
-    includes a compact encoding of the import section, used whenever imports share a module name.
-    A Motoko canister imports everything from `ic0`, and the IC does not enable that proposal.
-    `scripts/build-example.sh` passes the flag, and `docs/motoko-wasm-locals-review-prompt.md`
-    says so. If you run `wasm-opt --all-features` on your own canister with a newer binaryen, add
-    the flag.
+  - **binaryen from version_132: pass `--disable-compact-imports`.** `--all-features` there
+    includes a compact encoding of the import section, used whenever imports share a module name,
+    and a Motoko canister imports everything from `ic0`. The IC's validator does not turn that
+    proposal on (its fuzzing config lists it as disabled). Tested here: the local replica built
+    from the IC's 2026-12-11 release installed and ran such a module, and wasmtime 52.0.1 at its
+    defaults refused the same file. The replica's first check runs through a wasmtime call that
+    does not apply the encoding gate, so the acceptance is a side effect; mainnet was not tested.
+    The classic encoding is read everywhere. `scripts/build-example.sh` passes the flag; if you
+    run `wasm-opt --all-features` on your own canister with a newer binaryen, add it too.
   - icp CLI 1.10.0 changed the default `auto` install mode: a canister whose wasm is unchanged
     is no longer upgraded (`--args` or `--args-file` forces it). The scripts here reinstall
     explicitly or deploy into an empty canister, so they are not affected.

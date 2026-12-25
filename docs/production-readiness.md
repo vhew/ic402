@@ -49,7 +49,8 @@ line-by-line state.
   (`icp canister install --wasm`); (2) `scripts/fetch-binaryen.sh` pins binaryen (SHA-checked,
   mac+linux; v130 then, version_134.a since 2026-12 — from version_132 on the step must also pass
   `--disable-compact-imports`, because `--all-features` otherwise writes an import encoding the IC
-  does not accept, and `check-wasm-locals.js` refuses such a module); (3) a `wasm-locals` CI job builds+optimizes and fails if any function exceeds the
+  does not turn on and not every replica version takes, and `check-wasm-locals.js` refuses such a
+  module); (3) a `wasm-locals` CI job builds+optimizes and fails if any function exceeds the
   budget. `pnpm setup:local` now completes clean end-to-end (example installs, tECDSA EVM recipient
   derives, test-payer funded) — confirming no IC0505 and no crypto rewrite. A loop-based
   SHA-256/Keccak rewrite was NOT needed.

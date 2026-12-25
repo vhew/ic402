@@ -15,7 +15,7 @@ set -euo pipefail
 # =============================================================================
 
 # From version_132 on, `--all-features` includes the compact-imports encoding, which the IC does
-# not accept: scripts/build-example.sh passes `--disable-compact-imports` for that reason. The two
+# not turn on: scripts/build-example.sh passes `--disable-compact-imports` and says why. The two
 # move together (version_130 does not know the flag).
 BINARYEN_VERSION="version_134.a"
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"

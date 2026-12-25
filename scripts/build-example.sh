@@ -58,8 +58,10 @@ echo "  moc compile -> $RAW" >&2
 echo "  wasm-opt -O -> $OUT" >&2
 # --disable-compact-imports: since binaryen version_132, `--all-features` writes the import section
 # in the compact encoding whenever imports share a module name, and a Motoko canister imports
-# everything from `ic0`. The IC does not accept that encoding, so the module would not install.
-# check-wasm-locals.js below fails the build if the import section is not in the classic encoding.
+# everything from `ic0`. The IC does not turn that proposal on, and whether a replica takes such a
+# module depends on its version: the local replica of 2026-12 installed and ran one, while wasmtime
+# at its defaults refuses the same file. The classic encoding is read everywhere, so the build
+# keeps it; check-wasm-locals.js below fails the build if the import section is anything else.
 "$WASM_OPT" -O --all-features --disable-compact-imports "$RAW" -o "$OUT"
 
 # Guardrail: fail loudly if any function still exceeds the locals budget, or if the import
