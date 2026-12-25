@@ -25,7 +25,8 @@ updates:
       # a devDependency-only bump would split the two. Bump both deliberately, by hand.
       - dependency-name: '@icp-sdk/icp-cli'
 
-  # GitHub Actions pinned in the CI + release workflows (actions/checkout, setup-node, setup-mops, ...).
+  # GitHub Actions pinned in the CI + release workflows (actions/checkout, setup-node, ...): commit
+  # and version comment move together. The mops CLI is pinned in scripts/install-mops.sh, by hand.
   - package-ecosystem: github-actions
     directory: /
     schedule:

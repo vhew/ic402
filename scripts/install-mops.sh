@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Install the pinned mops CLI for the release workflow (release.yml and release-build.yml).
+# Install the pinned mops CLI: every workflow's mops, in CI and in a release.
 #
-# Not caffeinelabs/setup-mops, which the other CI jobs use: it pipes a downloaded script into sh,
-# checks no hash, and restores a cache of compilers that any earlier CI job may have written. This
+# Not caffeinelabs/setup-mops: it pipes a downloaded script into sh, checks no hash, puts a Node of
+# its own first on the PATH, and restores a cache of compilers that any earlier CI job may have
+# written. This
 # takes the archive attached to the mops release (byte for byte the one setup-mops installs),
 # checks its hash, and restores nothing. The archive is a bundle that runs as unpacked, so npm
 # resolves nothing here.
@@ -11,7 +12,10 @@
 # job's later steps through $GITHUB_PATH. It needs Node >= 22 and touches no global install.
 #
 # Bump deliberately: version and hash together (the hash is the `digest` GitHub shows for cli.tgz),
-# with the mops-version in ci.yml.
+# and keep the local mops in step.
+# 3.9.0 since 2026-12-24 (3.5.1 ran 2.18.1-2.30.0). 3.7.1 and 3.8.1 update the CLI's own glob,
+# minimatch and tar (tar unpacks the moc and wasmtime archives); 3.9.0 reads mops.toml with a
+# different TOML parser and keeps comments when a command edits the file.
 set -euo pipefail
 
 MOPS_VERSION=3.9.0

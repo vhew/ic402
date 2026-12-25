@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Holds release.yml and release-build.yml to the rules that keep a release safe:
-//   - every action is pinned by commit SHA: a tag can be moved under us;
+//   - every action is pinned by commit SHA: a tag can be moved under us. This one holds for ci.yml
+//     and engramx-canary.yml too;
 //   - nothing restores a cache (setup-mops does, inside), so no earlier CI job can change what a
 //     release compiles or publishes;
 //   - release.yml runs for a tag only, gives no permission by default, and has one credential per
@@ -49,11 +50,13 @@ function jobsOf(text) {
   return jobs;
 }
 
-function violations({ release, build, ci }) {
+function violations({ release, build, ci, canary }) {
   const bad = [];
   for (const [file, text] of [
     ['release.yml', release],
     ['release-build.yml', build],
+    ['ci.yml', ci],
+    ['engramx-canary.yml', canary],
   ]) {
     for (const line of text.split('\n')) {
       const uses = /^\s*(?:- )?uses:\s*(\S+)(.*)$/.exec(line);
@@ -61,10 +64,14 @@ function violations({ release, build, ci }) {
       if (!/^[^@]+@[0-9a-f]{40}$/.test(uses[1]) || !/^ # v\d/.test(uses[2]))
         bad.push(`${file}: ${uses[1]} is not pinned to a commit SHA with its version in a comment`);
     }
+  }
+  for (const [file, text] of [
+    ['release.yml', release],
+    ['release-build.yml', build],
+  ])
     for (const line of lines(text))
       if (/^\s*cache:|actions\/cache|setup-mops/.test(line))
         bad.push(`${file}: restores a cache:${line}`);
-  }
   if (/secrets\.|: write|environment:/.test(lines(build).join('\n')))
     bad.push('release-build.yml: holds a credential');
 
@@ -121,6 +128,7 @@ const files = {
   release: read('release.yml'),
   build: read('release-build.yml'),
   ci: read('ci.yml'),
+  canary: read('engramx-canary.yml'),
 };
 
 if (process.argv[2] === '--self-test') {
@@ -129,6 +137,8 @@ if (process.argv[2] === '--self-test') {
   const cases = [
     ['a tag for a pin', 'release', pin, 'actions/setup-node@v7'],
     ['a tag for a pin in the build', 'build', pin, 'actions/setup-node@v7'],
+    ['a tag for a pin in CI', 'ci', pin, 'actions/setup-node@v7'],
+    ['a tag for a pin in the canary', 'canary', pin, 'actions/setup-node@v7'],
     ['a pin without its version', 'release', pin, `actions/setup-node@${'a'.repeat(40)}`],
     ['setup-mops', 'release', pin, `caffeinelabs/setup-mops@${'a'.repeat(40)} # v1.4.1`],
     [
@@ -192,4 +202,6 @@ if (process.argv[2] === '--self-test') {
 const bad = violations(files);
 for (const b of bad) console.error(`::error::${b}`);
 if (bad.length) process.exit(1);
-console.log('OK: the release workflows are pinned, uncached, and keep each credential apart.');
+console.log(
+  'OK: every workflow is pinned; the release ones are uncached and keep each credential apart.',
+);
