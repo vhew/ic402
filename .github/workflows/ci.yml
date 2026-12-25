@@ -37,29 +37,27 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:client
 
-  test-motoko:
+  # What a release does, up to the uploads: the Motoko tests, the package builds (which type-check the
+  # MCP server and the demo client), the packing and a real npm install of the pair. release.yml calls
+  # the same workflow. The jobs below check the rest of that path, which otherwise only a tag runs.
+  release-build:
+    uses: ./.github/workflows/release-build.yml
+
+  release-checks:
     runs-on: ubuntu-latest
+    permissions: # those of release.yml's guard job
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
-      # PINNED mops CLI (setup-mops otherwise installs `latest` on every run, unreviewed — the icp-cli
-      # @latest incident in reverse: a new mops release would run in every gate and in `mops publish`).
-      # 3.9.0 since 2026-12-24 (3.5.1 ran 2.18.1–2.30.0, 3.4.2 before it). 3.7.1 and 3.8.1 update the
-      # CLI's own glob, minimatch and tar (tar unpacks the moc and wasmtime archives here and in
-      # the release job); 3.9.0 reads mops.toml with a different TOML parser and keeps comments
-      # when a command edits the file. Bump deliberately; keep the local mops in step.
-      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
-        with:
-          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
-      # --locked: a plain `mops install` rewrites a mops.lock that disagrees with mops.toml and
-      # exits 0, so a manifest change with a forgotten lock update would pass every gate and the
-      # release job would resolve afresh. With --locked that is a failure. Same in the jobs below.
-      - run: mops install --locked
-      - run: mops test
-      # The publish path (file selection, docs archive) otherwise first runs in the release job,
-      # after both npm packages are out. --dry-run uploads nothing and contacts no mops registry.
-      # It does ask api.github.com for this version's release notes (mops does not match our
-      # "## vX.Y.Z" changelog headings); a 404 or a rate limit there is tolerated.
-      - run: mops publish --dry-run --no-bench --no-test
+      - run: node scripts/check-release-workflow.mjs
+      - run: node scripts/check-release-workflow.mjs --self-test
+      - run: bash scripts/release-guard.sh --self-test
+      - run: bash scripts/publish-npm.sh --self-test
+      - run: bash scripts/github-release.sh --dry-run
+      - run: bash scripts/release-guard.sh --dry-run
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   # Guard the library's stable types: a breaking change to any Stable*State (which would brick a
   # consumer's upgrade) fails here unless STABLE_SCHEMA_VERSION is bumped + the baseline advanced.
@@ -69,9 +67,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # PINNED mops CLI (setup-mops otherwise installs `latest` on every run, unreviewed — the icp-cli
+      # @latest incident in reverse: a new mops release would run in every gate).
+      # 3.9.0 since 2026-12-24 (3.5.1 ran 2.18.1–2.30.0, 3.4.2 before it). 3.7.1 and 3.8.1 update the
+      # CLI's own glob, minimatch and tar (tar unpacks the moc and wasmtime archives); 3.9.0 reads
+      # mops.toml with a different TOML parser and keeps comments when a command edits the file.
+      # Bump deliberately, together with scripts/install-mops.sh (the release path's mops, pinned by
+      # hash); keep the local mops in step.
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
           mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
+      # --locked: a plain `mops install` rewrites a mops.lock that disagrees with mops.toml and
+      # exits 0, so a manifest change with a forgotten lock update would pass every gate and the
+      # release job would resolve afresh. With --locked that is a failure. Same in the jobs below.
       - run: mops install --locked
       - run: ./scripts/check-stable-compat.sh
       - run: ./scripts/check-stable-compat.sh --self-test
@@ -126,31 +134,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:client
       - run: pnpm exec vitest run
-
-  # Type-check the MCP server and the demo client (catches wiring regressions in the
-  # extracted security/guards modules and the demo's MCP integration).
-  build-integrations:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v5
-      # The setup steps of release.yml, in its order: that workflow only runs on a tag, so what breaks
-      # them has to show here (setup-mops putting npm 10 first stopped the first v2.33.0 release).
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
-        with:
-          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
-      - run: pnpm install --frozen-lockfile
-      - run: mops install --locked
-      - run: bash scripts/setup-release-npm.sh
-      - run: pnpm build:client
-      - run: pnpm build:demo
-      # Pack @ic402/client + @ic402/mcp as release.yml publishes them and install the pair with
-      # npm. Every @ic402/mcp up to 2.17.0 shipped "workspace:*" and could not be installed.
-      - run: bash scripts/check-npm-pack.sh
 
   # S19/S20: fail the build if example/main.mo's mainnet markers drift from what
   # scripts/patch-local.sh rewrites (a drifted pattern silently no-ops, shipping a
