@@ -25,7 +25,9 @@
 /// it adds five types that no method uses and changes no existing one, so bytes encoded
 /// against v2.8.0 are what v2.9.0 encodes too, and the [evm_rpc v2.8.0] labels below still
 /// name the interface each fixture was generated from. ICRC fixtures
-/// are encoded against dfinity/ICRC-1@f8c39bec ICRC-1.did + ICRC-2.did. Encoder:
+/// are encoded against the vendored ICRC-1.did + ICRC-2.did. The [ICRC-1/2@f8c39bec] labels
+/// below name the right commit for ICRC-1.did only: the ICRC-2.did bytes are the file at
+/// dfinity/ICRC-1@1daa045e (PROVENANCE.md has the correction). Encoder:
 /// @icp-sdk/core 6.0.0 IDL over the didc-0.6.2-bound official .dids — an encoder (and type
 /// table layout) independent of moc, so these byte pins are stable across moc upgrades.
 /// Cross-verified value-by-value by an independent hand-transcribed decoder (golden tracks

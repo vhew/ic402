@@ -12,7 +12,7 @@ Do NOT hand-edit; refresh deliberately (see below) so every change is a reviewed
 | File | Source | Pinned at | sha256 |
 | --- | --- | --- | --- |
 | `ICRC-1.did` | [dfinity/ICRC-1](https://github.com/dfinity/ICRC-1) `standards/ICRC-1/ICRC-1.did` (normative standard) | `main` @ `f8c39bec71b1ac7f6cdb1a6c9844726efc58be38` (fetched 2026-07-10) | `bcefc2af41745128fb295a895cc63aa0f1931918472afca4007d5adce65734f4` |
-| `ICRC-2.did` | [dfinity/ICRC-1](https://github.com/dfinity/ICRC-1) `standards/ICRC-2/ICRC-2.did` (normative standard) | `main` @ `f8c39bec71b1ac7f6cdb1a6c9844726efc58be38` (fetched 2026-07-10) | `f436b04176b81f7c86948a200a4474b5d8be45e0bed05005434a6085db4fa6a5` |
+| `ICRC-2.did` | [dfinity/ICRC-1](https://github.com/dfinity/ICRC-1) `standards/ICRC-2/ICRC-2.did` (normative standard) | `main` @ `1daa045ed4dc53ffd37fc45a3188220e4d0e5cd2`, the last commit to the file (fetched 2026-07-10; unchanged at `main` on 2026-12-24) | `f436b04176b81f7c86948a200a4474b5d8be45e0bed05005434a6085db4fa6a5` |
 | `evm_rpc.did` | [dfinity/evm-rpc-canister](https://github.com/dfinity/evm-rpc-canister) `candid/evm_rpc.did` | release tag `evm_rpc-v2.9.0` (fetched 2026-12-24) | `ff64d5d3bb9225cf864157a5838924e82903df0226596458d71edc4fe2afe15b` |
 
 ## Why evm_rpc.did is pinned to the deployed release (not repo `main`)
@@ -35,6 +35,11 @@ would gate against methods and types that do not exist on the wire yet.
 - **`evm_rpc-v2.8.0`, the pin until 2026-12-24.** Its interface was sha256-identical
   (`11735568…`) to the deployed canister's `candid:service` metadata, fetched live on
   2026-07-10.
+
+The `ICRC-2.did` row named commit `f8c39bec…` until 2026-12-24. That was wrong: at that commit
+the file is an older draft (sha256 `18861460…`, no `spender_subaccount`). The vendored bytes were
+always the current standard; only the recorded commit was off. `ICRC-1.did` is identical at both
+commits.
 
 The ICRC dids come from the normative standard (the interface every compliant ledger,
 including the ICP ledger and the ICRC-1 ledger suite, must serve). The generation run
