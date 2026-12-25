@@ -189,7 +189,9 @@ Booleans are true only for `"1"` or `"true"`; amounts are atomic-unit integer **
 read.
 
 Give the server a tool timeout above 5 minutes in your client, if it has that setting: `fetch_x402`
-waits up to that long for a seller that settles on chain before it answers.
+waits up to that long for a seller that settles on chain before it answers. If the client gives up
+earlier, have it call `fetch_x402` again with the same `url` and `chainId` within the hour: the server
+sends the same payment again and signs nothing new. It remembers the payment only while it runs.
 
 | Env var | Config file key | Default | Gates |
 |---|---|---|---|
