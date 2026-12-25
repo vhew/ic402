@@ -54,12 +54,13 @@ jobs:
           token: ${{ secrets.ENGRAMX_READ_TOKEN }}
           path: engramx
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 26 # floating, as in ci.yml
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
           mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
+      # After setup-mops, which puts its own Node 22 first on the PATH.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26 # floating, as in ci.yml
 
       # Repoint EngramX's ic402 dep from the pinned registry version to this checkout (siblings:
       # ./ic402 and ./engramx). Matches the verified local rehearsal.

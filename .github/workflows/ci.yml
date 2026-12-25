@@ -134,11 +134,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v5
+      # The setup steps of release.yml, in its order: that workflow only runs on a tag, so what breaks
+      # them has to show here (setup-mops putting npm 10 first stopped the first v2.33.0 release).
       - uses: actions/setup-node@v7
         with:
-          node-version: 26
+          node-version: 22
           cache: pnpm
+      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
+        with:
+          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
       - run: pnpm install --frozen-lockfile
+      - run: mops install --locked
+      - run: bash scripts/setup-release-npm.sh
+      - run: pnpm build:client
       - run: pnpm build:demo
       # Pack @ic402/client + @ic402/mcp as release.yml publishes them and install the pair with
       # npm. Every @ic402/mcp up to 2.17.0 shipped "workspace:*" and could not be installed.
@@ -217,13 +225,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v5
+      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
+        with:
+          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
+      # After setup-mops, which puts its own Node 22 first on the PATH.
       - uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: pnpm
-      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
-        with:
-          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
       - name: Install icp CLI
         # PINNED: unpinned @latest broke CI when 1.1.0 (2026-07-15) made `root-key` required
         # for connected networks (icp.yaml carries it as hex so 1.0.x parses too). Bump
@@ -278,13 +287,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v5
+      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
+        with:
+          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
+      # After setup-mops, which puts its own Node 22 first on the PATH.
       - uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: pnpm
-      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
-        with:
-          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
       - name: Install icp CLI
         # PINNED: unpinned @latest broke CI when 1.1.0 (2026-07-15) made `root-key` required
         # for connected networks (icp.yaml carries it as hex so 1.0.x parses too). Bump
@@ -320,13 +330,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v5
+      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
+        with:
+          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
+      # After setup-mops, which puts its own Node 22 first on the PATH.
       - uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: pnpm
-      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
-        with:
-          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
       - name: Install icp CLI
         # PINNED, as in test-integration: keep it equal to package.json's @icp-sdk/icp-cli.
         run: npm install -g @icp-sdk/icp-cli@1.11.0
