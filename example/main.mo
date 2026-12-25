@@ -22,6 +22,7 @@ import Debug "mo:base/Debug";
 import Prim "mo:⛔"; // rts_total_allocation, for the ed25519VerifyCost diagnostic only
 import IC "mo:base/ExperimentalInternetComputer";
 import Ed25519 "../src/ic402/Ed25519";
+import Array "mo:base/Array";
 import Utils "../src/ic402/Utils"; // escapeJsonString, for the JSON this file builds by hand
 
 persistent actor KnowledgeBase {
@@ -384,7 +385,7 @@ persistent actor KnowledgeBase {
           case (#Upto(p)) { p + CKUSDC_FEE };
           case (#Session) { 0 };
         };
-        if (amt > 0) {
+        if (amt > 0 and not buyerConfirms(svc)) {
           items #= "," # Http.discoveryItemJson(
             Http.buildResourceUrl(request.headers, "/service/" # svc.id),
             "http",
@@ -507,6 +508,7 @@ persistent actor KnowledgeBase {
                 case (null) { return Http.httpError(404, "Service not found") };
                 case (?svc) {
                   if (not svc.enabled) return Http.httpError(404, "Service not available");
+                  if (buyerConfirms(svc)) return Http.httpError(400, "This service pays out when the buyer confirms, which needs a payment with ICP: call submitServiceRequest on the canister");
                   switch (serviceCharge(svc)) {
                     // #Session is billed against an existing session deposit, not a
                     // per-request 402 charge — requireAll(0) would trap.
@@ -618,6 +620,10 @@ persistent actor KnowledgeBase {
       };
       switch (registry.validateSubmittable(sig.sender, serviceId, charge)) {
         case (#err(e)) { return Http.httpError(400, e) };
+        case (#ok) {};
+      };
+      switch (registry.validatePayload(request.body)) {
+        case (#err(e)) { return Http.httpError(413, e) };
         case (#ok) {};
       };
       // Cycles: the registry's expiry sweep idles at one tick/hour when no job is unfinished, and
@@ -1000,6 +1006,12 @@ persistent actor KnowledgeBase {
     };
   };
 
+  // Whether the buyer must confirm the result. Such a service is not sold for an EVM payment
+  // (validateSubmittable), which is the only kind the HTTP routes take, so it is not offered there.
+  func buyerConfirms(svc : Ic402.ServiceDefinition) : Bool {
+    switch (svc.verification) { case (#BuyerConfirm(_)) { true }; case (_) { false } };
+  };
+
   // Paid: submit a service request (charge per request, then create job)
   public shared(msg) func submitServiceRequest(
     serviceId : Text,
@@ -1025,15 +1037,27 @@ persistent actor KnowledgeBase {
     };
     switch (paymentSig) {
       // A1: quote price + ledger fee (matches quoteServiceRequest.total).
-      case (null) { #paymentRequired(gate.requireAll(charge)) };
+      case (null) {
+        // Offer only what validateSubmittable accepts below.
+        #paymentRequired(Array.filter<Ic402.PaymentRequirement>(gate.requireAll(charge), func(r) { not (buyerConfirms(svc) and Text.startsWith(r.network, #text "eip155:")) }));
+      };
       case (?sig) {
         if (paymentBelowFloor(sig.network, #settle)) { return #error(LOW_CYCLES) }; // 2.26.0; EVM floor: see paymentBelowFloor
         // Option A: validate BEFORE settling so a #ok settle always yields a job (money-moved ⇒
         // job-exists), closing the settled-then-no-job strand. expectedAmount is what settle will
         // produce — the 402 nonce was minted via requireAll(charge) above.
         // See docs/decisions/settled-then-job-failed.md (Option A).
-        switch (registry.validateSubmittable(Principal.toText(msg.caller), serviceId, charge)) {
+        // The buyer as the job will record it (below): an EVM payment's is the paying address.
+        let payer = switch (Text.startsWith(sig.network, #text "eip155:"), sig.authorization) {
+          case (true, ?a) { a.from };
+          case (_, _) { Principal.toText(msg.caller) };
+        };
+        switch (registry.validateSubmittable(payer, serviceId, charge)) {
           case (#err(e)) { return #error(e) }; // rejected before any funds move
+          case (#ok) {};
+        };
+        switch (registry.validatePayload(params)) {
+          case (#err(e)) { return #error(e) };
           case (#ok) {};
         };
         // Arm the job-expiry sweep BEFORE settling — see the /service/ handler for why the arm
@@ -1660,6 +1684,50 @@ persistent actor KnowledgeBase {
   public shared(msg) func forceResolveSession(sessionId : Text) : async { #ok; #err : Text } {
     requireController(msg.caller);
     gate.forceResolveSession(sessionId);
+  };
+
+  // Controller-only: the limits on opening EVM sessions (Gateway.setEvmSessionLimits). Until an
+  // upgrade, which restores the library's defaults: a real deployment sets its own at init.
+  public shared(msg) func setEvmSessionLimits(limits : { reopenDelaySeconds : Nat; maxPerHour : ?Nat }) : async { #ok; #err : Text } {
+    requireController(msg.caller);
+    gate.setEvmSessionLimits(limits);
+  };
+
+  // Controller-only: after a snapshot of the canister was loaded, payouts are held, because its
+  // records may be older than what it has paid. checkPayouts looks now, and says why each kind is
+  // held. Close what was already paid (forceResolveSession, resolveJob), then resumePayouts.
+  // docs/recovery-runbook.md has the steps.
+  public shared(msg) func checkPayouts() : async { sessions : ?Text; jobs : ?Text } {
+    requireController(msg.caller);
+    { sessions = await gate.checkPayouts(); jobs = await registry.checkPayouts() };
+  };
+
+  public shared(msg) func resumePayouts() : async { sessions : Bool; jobs : Bool } {
+    requireController(msg.caller);
+    { sessions = gate.resumePayouts(); jobs = registry.resumePayouts() };
+  };
+
+  // Controller-only: every session that has not ended, to compare with the ledger and the chain.
+  public type UnfinishedSession = {
+    id : Text;
+    network : Text;
+    status : Ic402.SessionStatus;
+    payer : Principal;
+    payerEvmAddress : ?Text;
+    deposited : Nat;
+    consumed : Nat;
+    escrowSubaccount : Blob; // of the canister; ICP sessions
+  };
+  public shared query (msg) func listUnfinishedSessions() : async [UnfinishedSession] {
+    requireController(msg.caller);
+    var out : [UnfinishedSession] = [];
+    for (s in gate.toStable().sessions.values()) {
+      if (s.status != #closed) {
+        let payerEvmAddress = switch (s.evmDeposit) { case (?d) { ?d.payerEvmAddress }; case (null) { null } };
+        out := Array.append(out, [{ s with payerEvmAddress; escrowSubaccount = s.subaccount }]);
+      };
+    };
+    out;
   };
 
   // Controller-only: drop an owed-refund entry (health().sessions.refundOwed) whose escrow is in

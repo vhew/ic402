@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import { execSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { createLocalAgent, createExampleActor, getCanisterId } from './helpers.js';
@@ -122,6 +123,24 @@ const exampleIdl = () =>
     ),
     // 2.22.0: controller-only recovery endpoints, also absent from the public client IDL.
     reconcileSession: IDL.Func([IDL.Text], [IDL.Variant({ ok: IDL.Text, err: IDL.Text })], []),
+    // Controller-only: the limits on opening EVM sessions, and the hold after a restored snapshot.
+    setEvmSessionLimits: IDL.Func(
+      [IDL.Record({ reopenDelaySeconds: IDL.Nat, maxPerHour: IDL.Opt(IDL.Nat) })],
+      [IDL.Variant({ ok: IDL.Null, err: IDL.Text })],
+      [],
+    ),
+    listUnfinishedSessions: IDL.Func(
+      [],
+      [IDL.Vec(IDL.Record({ id: IDL.Text, payerEvmAddress: IDL.Opt(IDL.Text) }))],
+      ['query'],
+    ),
+    checkPayouts: IDL.Func(
+      [],
+      [IDL.Record({ sessions: IDL.Opt(IDL.Text), jobs: IDL.Opt(IDL.Text) })],
+      [],
+    ),
+    forceResolveSession: IDL.Func([IDL.Text], [IDL.Variant({ ok: IDL.Null, err: IDL.Text })], []),
+    resumePayouts: IDL.Func([], [IDL.Record({ sessions: IDL.Bool, jobs: IDL.Bool })], []),
     setGatewayDerivationPath: IDL.Func(
       [IDL.Vec(IDL.Vec(IDL.Nat8))],
       [IDL.Variant({ ok: IDL.Null, err: IDL.Text })],
@@ -154,6 +173,7 @@ const ReceiptMode = IDL.Variant({
 const FeeMode = IDL.Variant({
   consistent: IDL.Null,
   inconsistentOutlier: IDL.Null,
+  inconsistentApart: IDL.Null,
   unavailable: IDL.Null,
 });
 const SendMode = IDL.Variant({
@@ -276,6 +296,7 @@ const CHAIN_ID = 8453n;
 const USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const TO = '0x0000000000000000000000000000000000000001';
 const AMOUNT = 1000n;
+const NO_LIMITS = { reopenDelaySeconds: 0n, maxPerHour: [] as [] | [bigint] };
 
 describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
   let agent: HttpAgent;
@@ -322,6 +343,8 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     if (skip) return;
     await example.clearEvmPayerCooldowns();
     await example.liftEvmGasStop(CHAIN_ID); // 2.23.2: an InsufficientFunds test stops the chain
+    // Most sessions here come from one wallet, one after another: no limits, except in their own tests.
+    await example.setEvmSessionLimits(NO_LIMITS);
   });
 
   const sweep = () => example.sweepEvm(CHAIN_ID, USDC, TO, AMOUNT);
@@ -379,16 +402,29 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     expect(await mock.getReceiptPolls()).toBe(3n);
   });
 
+  it('providers that report base fees far apart stop the send before it is signed', async () => {
+    if (skip) return;
+    await mock.reset();
+    // Before, the lower of the two was used: a tx signed with it never mines, and every later send
+    // waits behind it. The sent-nothing answer is safe to retry.
+    await mock.setFeeMode({ inconsistentApart: null });
+    const res = await sweep();
+    expect(res.err).toContain('fee data unavailable');
+    expect(await mock.sentTxCount()).toBe(0n);
+    await mock.setFeeMode({ consistent: null });
+    expect(await sweep()).toHaveProperty('confirmed');
+  });
+
   it('inconsistent fee response (providers disagree, one outlier) → fee arm decodes + folds, no grief-park', async () => {
     if (skip) return;
     await mock.reset();
     // Providers return DIFFERENT fee histories (#Inconsistent), one a 9000-gwei outlier. This exercises
     // getFeeData's #Inconsistent arm end-to-end in the real canister: the Candid decode (the same arm
-    // family that originally TRAPPED on RpcError), the per-provider base-fee fold, robustBaseFee, and
+    // family that originally TRAPPED on RpcError), the per-provider base-fee fold, agreedBaseFee, and
     // feeFromBase — all without trapping or parking the send. A clean #confirmed proves that path is
     // wired and survivable. NOTE: this end-to-end check can't distinguish robust-median from the
     // outlier (the mock's send always succeeds and feeFromBase clamps any base to 10_000 gwei), so the
-    // SEC-2 property itself — robustBaseFee picks the LOWER MEDIAN, not the outlier — is asserted on
+    // SEC-2 property itself — agreedBaseFee picks the LOWER MEDIAN, not the outlier — is asserted on
     // exact values in test/evmsender.test.mo.
     await mock.setFeeMode({ inconsistentOutlier: null });
     await mock.setReceiptMode({ confirmed: null });
@@ -796,6 +832,155 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
       await example.liftEvmGasStop(CHAIN_ID);
       await full.endSession(opened.ok.id); // refused once parked or closed
     }
+  });
+
+  // ── Limits on opening EVM sessions, and the hold after a restored snapshot ──
+
+  it('a wallet that closed a session waits before its next one; the refusal checks, signs and sends nothing', async () => {
+    if (skip) return;
+    await mock.reset();
+    // Opened before the wait is on: the tests above closed sessions of this same wallet.
+    const opened = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+    expect(opened).toHaveProperty('ok');
+    expect(
+      await example.setEvmSessionLimits({ reopenDelaySeconds: 600n, maxPerHour: [] }),
+    ).toHaveProperty('ok');
+    expect(await full.endSession(opened.ok.id)).toHaveProperty('ok');
+    const sent = await mock.sentTxCount();
+    const simulated = await mock.getSimulations();
+    const again = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+    expect(again.err).toContain('closed a session a short while ago');
+    expect(again.err).toContain('Nothing was charged');
+    expect(await mock.sentTxCount()).toBe(sent);
+    expect(await mock.getSimulations()).toBe(simulated);
+    // The operator can lift it; the wallet then opens and closes as before.
+    await example.setEvmSessionLimits(NO_LIMITS);
+    const next = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+    expect(next).toHaveProperty('ok');
+    expect(await full.endSession(next.ok.id)).toHaveProperty('ok');
+  });
+
+  it('the hourly total: an open that sent its deposit counts, one refused in simulation does not', async () => {
+    if (skip) return;
+    await mock.reset();
+    // The count starts here: beforeEach took the limit off.
+    await example.setEvmSessionLimits({ reopenDelaySeconds: 0n, maxPerHour: [1n] });
+    await mock.setSimulationMode({ reverted: null });
+    for (let i = 0; i < 3; i++) {
+      const refused = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+      expect(refused.err).toContain('simulation before signing reverted');
+    }
+    await mock.setSimulationMode({ ok: null });
+    const opened = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+    expect(opened).toHaveProperty('ok');
+    const sent = await mock.sentTxCount();
+    expect(await full.endSession(opened.ok.id)).toHaveProperty('ok');
+    const over = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+    expect(over.err).toContain('as many EVM sessions as it does in an hour');
+    expect(await mock.sentTxCount()).toBe(sent + 1n); // the refund only
+  });
+
+  it('after a snapshot of the canister is loaded, a session it already paid out is not paid again', async () => {
+    if (skip) return;
+    const icp = (args: string) =>
+      execSync(`icp canister ${args} -e local --identity local-dev`, { encoding: 'utf-8' });
+    await mock.reset();
+    const opened = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+    expect(opened).toHaveProperty('ok');
+    expect(await example.checkPayouts()).toEqual({ sessions: [], jobs: [] });
+    icp('stop example');
+    const id = /[0-9a-f]{20,}/.exec(icp('snapshot create example'))![0];
+    icp('start example');
+    try {
+      expect(await full.endSession(opened.ok.id)).toHaveProperty('ok');
+      const sent = await mock.sentTxCount(); // the deposit and its refund
+      icp('stop example');
+      icp(`snapshot restore example ${id}`);
+      icp('start example');
+      // The session reads as open again. Before, this close sent the refund a second time.
+      const again = await full.endSession(opened.ok.id);
+      expect(again.settlementFailed).toContain('a snapshot of this canister was loaded');
+      expect(await mock.sentTxCount()).toBe(sent);
+      const held = await example.checkPayouts();
+      expect(held.sessions[0]).toContain('Payouts are on hold');
+      expect(held.jobs[0]).toContain('Payouts are on hold');
+      // The operator finds it, closes it without a payment and resumes; the next session pays out as usual.
+      const listed = () =>
+        example
+          .listUnfinishedSessions()
+          .then((l: { id: string; payerEvmAddress: string[] }[]) =>
+            l.find((s) => s.id === opened.ok.id),
+          );
+      expect((await listed()).payerEvmAddress[0]).toMatch(/^0x[0-9a-fA-F]{40}$/);
+      expect(await example.forceResolveSession(opened.ok.id)).toHaveProperty('ok');
+      expect(await listed()).toBeUndefined();
+      expect(await example.resumePayouts()).toEqual({ sessions: true, jobs: true });
+      expect(await example.checkPayouts()).toEqual({ sessions: [], jobs: [] });
+      expect(await mock.sentTxCount()).toBe(sent);
+      await example.setEvmSessionLimits(NO_LIMITS);
+      const next = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+      expect(next).toHaveProperty('ok');
+      expect(await full.endSession(next.ok.id)).toHaveProperty('ok');
+      expect(await mock.sentTxCount()).toBe(sent + 2n);
+    } finally {
+      icp(`snapshot delete example ${id}`);
+    }
+  });
+
+  it('only a controller can set the session limits, or see or lift the payout hold', async () => {
+    if (skip) return;
+    const stranger = Actor.createActor(exampleIdl, {
+      agent: await HttpAgent.create({
+        identity: Secp256k1KeyIdentity.generate(),
+        host: 'http://localhost:4944',
+        shouldFetchRootKey: true,
+      }),
+      canisterId: exampleId,
+    });
+    await expect(stranger.setEvmSessionLimits(NO_LIMITS)).rejects.toThrow();
+    await expect(stranger.checkPayouts()).rejects.toThrow();
+    await expect(stranger.resumePayouts()).rejects.toThrow();
+    await expect(stranger.listUnfinishedSessions()).rejects.toThrow();
+  });
+
+  it('a job is checked before its payment: an EVM payer cannot buy a buyer-confirmed service, nor send oversized parameters', async () => {
+    if (skip) return;
+    await mock.reset();
+    const register = async (verification: string) => {
+      const r = await full.registerService(
+        `evm-outbound ${verification} ${Date.now()}`,
+        'evm-outbound suite',
+        { Async: null },
+        { Exact: 1_000n },
+        verification,
+        [],
+        [],
+        { Poll: null },
+        3_600n,
+      );
+      expect(await full.enableService(r.ok)).toHaveProperty('ok');
+      return r.ok as string;
+    };
+    const confirmed = await register('BuyerConfirm:3600');
+    const auto = await register('AutoSettle');
+    const networks = async (id: string) =>
+      (await full.submitServiceRequest(id, [], [])).paymentRequired.map(
+        (r: { network: string }) => r.network.split(':')[0],
+      );
+    expect(new Set(await networks(confirmed))).toEqual(new Set(['icp']));
+    expect(new Set(await networks(auto))).toEqual(new Set(['icp', 'eip155']));
+    const http = (id: string) => fetch(`${raw()}/service/${id}`);
+    expect((await http(confirmed)).status).toBe(400);
+    expect((await http(auto)).status).toBe(402);
+
+    const sig = await evmSessionSig(50_000n);
+    const buy = (id: string, params: Uint8Array) => full.submitServiceRequest(id, params, [sig]);
+    expect((await buy(confirmed, randomBytes(8))).error).toContain('cannot dispute');
+    expect((await buy(auto, randomBytes(262_145))).error).toContain('Request too large');
+    // Within the limits it goes on to the payment, which was signed for another amount.
+    expect((await buy(auto, randomBytes(8))).error).not.toMatch(/cannot dispute|too large/);
+    expect(await mock.sentTxCount()).toBe(0n);
+    for (const id of [confirmed, auto]) await full.disableService(id);
   });
 
   // ── Split payees (2.24.0) ──

@@ -414,7 +414,7 @@ if [ "$SELF_TEST" -eq 1 ]; then
     's/await sender.executeTransferWithAuthorization(/await async { await sender.executeTransferWithAuthorization(/' \
     "async block in 'openEvmSession'"
   mutate "an async block around the sender's reserve check" "$ES" \
-    's/if (Cycles.balance() < MIN_INBOUND_CYCLES)/await async { if (Cycles.balance() < MIN_INBOUND_CYCLES)/' \
+    's/if (Cycles.balance() < MIN_INBOUND_CYCLES/await async { if (Cycles.balance() < MIN_INBOUND_CYCLES/' \
     "async block in 'executeTransferWithAuthorization'"
   # A harmless edit: a record-typed parameter must not be misread as the return type.
   harmless "a record-typed parameter on openEvmSession" "$SS" \

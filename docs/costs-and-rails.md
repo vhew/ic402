@@ -44,6 +44,8 @@ The EVM‑RPC canister requires generous cycle margins attached to each outcall 
 Consequences:
 
 - `EvmSender` refuses to broadcast below `MIN_BROADCAST_CYCLES = 120B`. That is a **floor**, not the cost.
+- **The freezing threshold is on top of every floor (2.33.0).** The canister cannot spend the cycles its freezing threshold reserves, but its balance includes them. Pass that reserve to `gate.setFreezingReserve(cycles)`: idle cycles burned per day × freezing threshold in seconds ÷ 86,400, both from `icp canister status`. Without it a balance can be above a floor and still be too low for the call. Set it at init, since an upgrade forgets it.
+- Before each EVM session payout and each job payout the library reads the canister's change history (2.33.0): about 6M cycles.
 - **Keep the canister funded well above the in‑flight peak of your heaviest EVM op** (hundreds of billions of cycles), plus headroom — not just above the net cost.
 - Budget **top‑ups** against *net* consumption (~17–64B per EVM settle, ~8M per session voucher as the session key or ~420M on the signed path, plus ~11B/day idle burn for the example), but size the **minimum balance** against the *in‑flight peak*.
 

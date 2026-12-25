@@ -17,6 +17,17 @@ type VerificationMethod =
       verifierCanister: principal;
     };
  };
+type UnfinishedSession = 
+ record {
+   consumed: nat;
+   deposited: nat;
+   escrowSubaccount: blob;
+   id: text;
+   network: text;
+   payer: principal;
+   payerEvmAddress: opt text;
+   status: SessionStatus;
+ };
 type SpendingPolicy = 
  record {
    allowedCallers: opt vec principal;
@@ -368,6 +379,10 @@ type AccessGrant =
 ///   5. OPTIONAL: ERC-8004 identity metadata
 service : {
   buyerActionMessage: (action: text, jobId: text) -> (text) query;
+  checkPayouts: () -> (record {
+                         jobs: opt text;
+                         sessions: opt text;
+                       });
   claimJob: (jobId: text) -> (variant {
                                 err: text;
                                 ok;
@@ -529,6 +544,7 @@ service : {
        txHash: text;
      }) query;
   listServices: () -> (vec ServiceDefinition) query;
+  listUnfinishedSessions: () -> (vec UnfinishedSession) query;
   openSession: (config: SessionConfig, sig: PaymentSignature) ->
    (variant {
       err: text;
@@ -593,6 +609,10 @@ service : {
                                                        err: text;
                                                        ok;
                                                      });
+  resumePayouts: () -> (record {
+                          jobs: bool;
+                          sessions: bool;
+                        });
   /// Derive a threshold Schnorr public key. Costs no cycles.
   /// 
   /// Returns the 32-byte RFC8032 key for `#ed25519`, or the 33-byte SEC1-compressed
@@ -649,6 +669,14 @@ service : {
                                       err: text;
                                       ok;
                                     });
+  setEvmSessionLimits: (limits:
+   record {
+     maxPerHour: opt nat;
+     reopenDelaySeconds: nat;
+   }) -> (variant {
+            err: text;
+            ok;
+          });
   /// 2.24.0: the split-payee ceiling, in basis points, or null for off (see
   /// Gateway.setEvmSplitCeiling). Controller-only.
   setEvmSplitCeiling: (bps: opt nat) -> (variant {

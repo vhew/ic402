@@ -126,6 +126,12 @@ Once a canister has paid anything out, do not:
 - **reinstall** it and load an old copy of the state, or upgrade it with `skip_pre_upgrade`, which skips
   the code that saves the state: the canister then starts from what it saved last time.
 
+Since 2.33.0 the first of these is caught: the canister finds the loaded snapshot in its own change
+history and holds the payouts that could go out twice until a controller resumes them
+([recovery runbook §8](recovery-runbook.md)). That needs 2.33.0 or later in the snapshot itself. Finish
+those steps before the next upgrade, which forgets the hold (the new code finds the load again only
+within 30 days of it). The second is not caught.
+
 A plain reinstall pays nothing twice, but it forgets every open session, deposit and owed refund. If you
 have no other way, stop the canister first, list from the ledger and the chain every transfer it made
 since the state you are bringing back, and settle or remove those records before you start it again.

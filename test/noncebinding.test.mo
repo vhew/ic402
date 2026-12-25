@@ -543,19 +543,19 @@ await suite("2.26.0: the nonce store", func() : async () {
     // Mutations: evict a locked nonce (its settlement's replay protection is gone); or evict
     // anything but the oldest unlocked one. Ten locks sit at the front, more than the front
     // collection moves aside per issue (4), so the eviction itself meets six of them.
-    let m = Nonce.NonceManager(principal);
+    let m = Nonce.NonceManagerWith(principal, 100, 0);
     let now = Time.now();
     let lockAt = func(i : Nat) : Blob { Blob.fromArray([1, Nat8.fromNat(i)]) };
     let freeAt = func(i : Nat) : Blob { Blob.fromArray([2, Nat8.fromNat(i / 256), Nat8.fromNat(i % 256)]) };
     let locks = Array.tabulate<(Blob, (Int, Nat, Text, Text))>(10, func(i : Nat) : (Blob, (Int, Nat, Text, Text)) { (lockAt(i), (now + 600 * SEC, 7, network, tokenA)) });
-    let free = Array.tabulate<(Blob, (Int, Nat, Text, Text))>(9_990, func(i : Nat) : (Blob, (Int, Nat, Text, Text)) { (freeAt(i), (now + 900 * SEC + i, 7, network, tokenA)) });
+    let free = Array.tabulate<(Blob, (Int, Nat, Text, Text))>(90, func(i : Nat) : (Blob, (Int, Nat, Text, Text)) { (freeAt(i), (now + 900 * SEC + i, 7, network, tokenA)) });
     m.loadStable({
       nonces = Array.append(free, locks); // saved in any order; rebuilt by expiry, locks first
-      counter = 10_000;
+      counter = 100;
       lockedNonces = ?Array.map<(Blob, (Int, Nat, Text, Text)), Blob>(locks, func((n, _)) { n });
     });
     ignore m.generate(now + 1_200 * SEC, 7, network, tokenA); // at the cap: one eviction
-    assert m.toStable().nonces.size() == 10_000;
+    assert m.toStable().nonces.size() == 100;
     for ((n, _) in locks.vals()) { assert m.peek(n, network, tokenA) == #locked(7) };
     assert m.peek(freeAt(0), network, tokenA) == #invalid; // the oldest unlocked: evicted
     assert m.peek(freeAt(1), network, tokenA) == #free(7);

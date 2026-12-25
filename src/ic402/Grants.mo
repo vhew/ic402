@@ -180,7 +180,7 @@ module {
     public func gcRevokedGrants() { ignore gcRevokedGrantsUpTo(revokedGrants.size()) };
 
     /// gcRevokedGrants, removing at most `limit` stale entries. `more` is true when stale entries
-    /// remain because the limit stopped it. No trap path (2.19.0, for Gateway.runMaintenance).
+    /// remain because the limit stopped it (2.19.0, for Gateway.runMaintenance).
     public func gcRevokedGrantsUpTo(limit : Nat) : { removed : Nat; more : Bool } {
       let cutoff = Time.now() - MAX_GRANT_TTL_NS; // 7 days
       // Collect first, then delete: a HashMap must not change while it is being iterated.

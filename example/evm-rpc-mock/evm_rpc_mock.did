@@ -280,6 +280,7 @@ type GetLogsArgs =
 type FeeMode = 
  variant {
    consistent;
+   inconsistentApart;
    inconsistentOutlier;
    unavailable;
  };
@@ -386,7 +387,7 @@ type AccessListEntry =
 ///                                            answer (2.22.0 round 2)
 ///   setReceiptMode(#error)                   every provider errors — no answer
 ///   setFeeMode(#consistent)                  one agreed base fee
-///   setFeeMode(#inconsistentOutlier)         two providers disagree, one a wild outlier,
+///   setFeeMode(#inconsistentOutlier)         three providers disagree, one a wild outlier,
 ///                                            so the caller's robust-median fee logic runs
 ///   setFeeMode(#unavailable)                 every provider errors → the send refuses
 ///                                            BEFORE broadcasting (2.22.0)

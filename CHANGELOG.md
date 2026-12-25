@@ -1,5 +1,92 @@
 # Changelog
 
+## v2.33.0 — 2026-12-25
+
+**Security release. Upgrade the canister and the MCP server, in any order.** It fixes the problems from
+our audit of 2.30.0 that needed a design decision: an EVM session could be opened and closed for free at
+the canister's expense, an EVM buyer could not dispute a delivered job, and a canister restored from a
+snapshot paid people twice. No loss is known. Two advisories, one for the library and one for the npm
+packages, list the affected versions.
+
+**These changes are the most likely to be noticed:**
+
+| Who | What now happens | What to do |
+|---|---|---|
+| Canisters that take EVM session deposits | An address that closed a session waits 10 minutes before it can open another, and the canister opens at most 30 EVM sessions in any hour. A refused open charges nothing. ICP sessions are not limited | Set your own limits at init with `gate.setEvmSessionLimits`. The hourly total is shared by all payers, so raise it if you expect more |
+| Services with `#BuyerConfirm` | A buyer paying from an EVM address is refused before the payment | Those buyers pay with ICP. If you call `validateSubmittable` yourself, pass it the payer of the payment, not `msg.caller` |
+| Service operators | A job past its expiry can no longer be claimed or delivered (its buyer is refunded). A result and proof of more than 1 MiB together are refused | Deliver a large result elsewhere and submit its hash or address |
+| Anyone who loads a canister snapshot | EVM session payouts, job payouts and refunds stop until a controller resumes them | Expose `checkPayouts` and `resumePayouts` to controllers, and follow `docs/recovery-runbook.md` §8 |
+| Users of the MCP tool `register_agent` | It is off by default, like the other admin tools | Set `IC402_MCP_ALLOW_ADMIN_TOOLS=1` |
+
+In the library: no stored-state change (`STABLE_SCHEMA_VERSION` stays 1) and no change to a public
+function's signature. It upgrades in place from 2.32.0. The module function
+`Sessions.reopenAfterUnsentLeg` is gone. A canister that only uses ICP sessions and `settle` needs no
+change.
+
+### Security: the library
+
+- **Opening and closing EVM sessions could spend the canister's money at will.** An unused session costs
+  its payer nothing, while the canister signs and sends the deposit and the refund (about 43B cycles each
+  with `key_1`, plus gas). Two limits now bound it, both adjustable with `Gateway.setEvmSessionLimits`:
+  the wait after a close, and the hourly total. At the defaults the most it can cost is about 60T cycles a
+  day (~$80) plus gas. Someone willing to leave 30 small deposits open can use up the hour's total for the
+  others, who can still pay per request.
+- **A buyer paying from an EVM address could not dispute.** The dispute needs a signature that wallets do
+  not make, so the window ran out and paid the operator whatever was delivered. `validateSubmittable`
+  refuses such a buyer for a `#BuyerConfirm` service, before anything is charged. EVM jobs that already
+  exist are not affected.
+- **After a snapshot of the canister was loaded, it paid again what it had already paid.** Its records go
+  back with the memory; the ledger and the chain do not. Before each EVM session payout, deposit refund,
+  job payout and job refund, the library now reads the canister's own change history from the management
+  canister (about 6M cycles). When that shows a loaded snapshot, those payouts stop until a controller has
+  closed what was already paid and calls `resumePayouts`. ICP session closes go on, since each pays only
+  from its own escrow account. It needs 2.33.0 or later in the snapshot itself, and does not cover a
+  reinstall with an old copy of the state.
+- **An operator could deliver a job after its expiry,** while its buyer was already due a refund.
+- **One provider could price a transaction.** When the EVM RPC providers disagree on the base fee, the
+  lower median is used only if a second answer is within a factor of two of it. Otherwise the send is
+  refused before it is signed, and retried. Before, a fee far too low could be signed, and every later
+  send of the canister on that chain waited behind it.
+- **Flooding quotes pushed out unpaid ones sooner.** The canister keeps 100,000 quotes (10,000 before),
+  and nonces kept because their settlement's outcome is unknown no longer take room from them.
+- **The clean-up of spending records could run out of memory** when callers chose keys that collide. The
+  maps are now ordered instead of hashed.
+- **Job sizes are bounded.** `ServiceRegistry.validatePayload` refuses parameters over 256 KiB: call it
+  before settling.
+
+### Security: `@ic402/mcp` and `@ic402/client`
+
+- `register_agent` has the canister sign a transaction and pay its gas, which no spend cap counts. It now
+  needs the operator's opt-in, and `registerAgent` in the client refuses to offer more than 500 gwei per
+  gas.
+- Content read in chunks stops at 10 MiB in total.
+- A payment recipient that is not an EVM address is refused, and its text is not repeated to the model.
+
+### Fixed
+
+- **An EVM session close that sent nothing always reopens the session,** whoever asked for it. A timer
+  close that failed before sending used to leave it `#closing` until a controller stepped in, and so did
+  a close without an `ecdsaKeyName`. The sweep tries again at its next 5 ticks, then once an hour. A send
+  call the system rejected before it ran counts as not sent.
+- A zk verifier that never answers no longer holds the job, or the canister's next upgrade: the wait ends
+  after 300 seconds and the operator can submit again.
+
+### Added
+
+- `Gateway`: `setEvmSessionLimits`, `evmSessionLimits`, `setFreezingReserve` (cycles the freezing threshold
+  keeps the canister from spending, added to every cycle floor), `checkPayouts`, `resumePayouts`.
+- `ServiceRegistry`: `validatePayload`, `checkPayouts`, `resumePayouts`. The registry's first argument must
+  be the canister's own principal: it now also selects whose change history is read.
+- Example (controller-only): `setEvmSessionLimits`, `checkPayouts`, `resumePayouts`,
+  `listUnfinishedSessions`. The example no longer offers `#BuyerConfirm` services over HTTP, where only
+  EVM payments are taken.
+
+### Documentation
+
+- `docs/recovery-runbook.md` §8: what to do after loading a snapshot.
+- The README's sample for selling a job passes the payer of the payment to `validateSubmittable`. It
+  passed `msg.caller`, which an EVM payment does not name.
+
 ## v2.32.0 — 2026-12-25
 
 Minor. Dependency and toolchain refresh. No API, type, `PaymentResult`, stored-state or `example.did`

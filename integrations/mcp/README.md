@@ -149,7 +149,7 @@ in `guards.ts`).
 | `IC402_MCP_AUTO_PAYMENT` | `autoPayment` | Allow paid endpoints to auto-approve/pay. Default `false`. |
 | `IC402_MCP_ALLOW_SECURITY_CHANGES` | `allowSecurityChanges` | If set, the LLM may retune caps / `localDev` / `autoPayment` and change the canister / host / identity / ledger via the `configure` tool (and a per-call `canisterId`). Default `false`. |
 | `IC402_MCP_ALLOW_DANGEROUS_TOOLS` | `allowDangerousTools` | If set, enables the default-denied dangerous tools `sign_typed_data` and `delete_content`. Default `false`. |
-| `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | If set, enables the default-denied state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `upload_content`). Default `false` (SEC-3). |
+| `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | If set, enables the default-denied state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `upload_content`, `register_agent`). Default `false` (SEC-3). |
 
 Booleans are true when the value is exactly `"1"` or `"true"`. Amounts are parsed as
 non-negative integer **strings** (a JS number that has already lost precision is rejected — see
@@ -229,8 +229,9 @@ amount / recipient / asset / chain; for an ICP payment `asset` is the ledger it 
   session-billed services (total `0`) submit with `maxAmount: 0` — refused if the canister then
   demands payment.
 - **`register_agent`** — register the canister as an ERC-8004 agent on Base: get nonce + gas →
-  canister signs → broadcast → poll receipt. Broadcasting spends native gas, so it is
-  confirm-gated (no USDC amount, hence no spend cap); a custom `rpcUrl` is SSRF-validated.
+  canister signs → broadcast → poll receipt. Broadcasting spends native gas, which no spend cap
+  counts, so it is off unless the operator sets `IC402_MCP_ALLOW_ADMIN_TOOLS=1`, and confirm-gated.
+  A custom `rpcUrl` is SSRF-validated, and a registration never offers more than 500 gwei per gas.
 
 ### State-changing / signing tools (the 7 operator tools)
 
@@ -254,7 +255,8 @@ enables them at startup — a prompt-injected LLM must not reach them via an in-
   arbitrary-value transfer and *bypasses the spend caps*) and `delete_content` (irreversible delete).
   Enable with `IC402_MCP_ALLOW_DANGEROUS_TOOLS=1`.
 - **State-changing admin tools (SEC-3)** — `register_service`, `enable_service`, `claim_job`,
-  `submit_job_result`, `upload_content` mutate the canister and drive the value-moving job lifecycle.
+  `submit_job_result`, `upload_content` mutate the canister and drive the value-moving job lifecycle;
+  `register_agent` has the canister sign a transaction and pay its gas.
   Enable with `IC402_MCP_ALLOW_ADMIN_TOOLS=1`.
 
 (`isToolAllowed` / `DANGEROUS_TOOLS` / `ADMIN_TOOLS` in `guards.ts`.)

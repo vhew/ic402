@@ -16,6 +16,7 @@ import Buffer "mo:base/Buffer";
 import Iter "mo:base/Iter";
 import Nat "mo:base/Nat";
 import Utils "Utils";
+import RestoreGuard "RestoreGuard";
 import Text "mo:base/Text";
 import Time "mo:base/Time";
 import Debug "mo:base/Debug";
@@ -55,7 +56,7 @@ module {
   /// Service marketplace: register services, claim/settle/refund jobs, and reconcile parked
   /// EVM settlements. ICP-only unless the consuming canister wires the EVM transfer/confirm hooks.
   public class ServiceRegistry(
-    _canisterPrincipal : Principal,
+    canisterPrincipal : Principal,
     config : ServiceConfig,
   ) {
     var services = HashMap.HashMap<Text, Types.ServiceDefinition>(16, Text.equal, Text.hash);
@@ -83,6 +84,15 @@ module {
       #err : Text;
     };
     var evmTransfer : ?EvmTransferFn = null;
+
+    /// Asked before each payout and refund (RestoreGuard): they leave an account all jobs share.
+    /// Its own, not the Gateway's: resume both.
+    public let restoreGuard = RestoreGuard.RestoreGuard(canisterPrincipal);
+
+    /// As Gateway.checkPayouts and Gateway.resumePayouts, for job payouts and refunds.
+    /// Controller-gate them at the consumer.
+    public func checkPayouts() : async ?Text { await* restoreGuard.refusal() };
+    public func resumePayouts() : Bool { restoreGuard.resume() };
 
     /// Wire the on-chain ERC-20 transfer used to settle/refund EVM-paid jobs. Call once at init.
     public func setEvmTransfer(fn : EvmTransferFn) {
@@ -192,6 +202,7 @@ module {
     /// operator principal from the pool; EVM jobs pay the operator's registered EVM payout
     /// address on-chain — fixing the settle half of the cross-rail flaw (C3).
     func settleToOperator(jobId : Text, job : Types.Job, cost : Nat) : async Payout {
+      switch (await* restoreGuard.refusal()) { case (?why) { return #busy(why) }; case (null) {} };
       switch (evmJobRail.get(jobId)) {
         case (?rail) {
           let payout = switch (job.operator) { case (?op) { operatorEvmPayout.get(op) }; case (null) { null } };
@@ -238,7 +249,11 @@ module {
     /// cross-rail flaw (C3). 2.22.0: a job on the EVM rail (its receipt's network is eip155:)
     /// whose buyer is not a 20-byte address — a consumer that recorded a principal — cannot be
     /// refunded on-chain: #unavailable, without calling the hook.
-    func refundOnRail(jobId : Text, job : Types.Job, amount : Nat) : async Payout {
+    /// `checked`: the restore guard was asked already, for the operator's payment of this settle.
+    func refundOnRail(jobId : Text, job : Types.Job, amount : Nat, checked : Bool) : async Payout {
+      if (not checked) {
+        switch (await* restoreGuard.refusal()) { case (?why) { return #busy(why) }; case (null) {} };
+      };
       switch (evmJobRail.get(jobId)) {
         case (?rail) {
           if (EvmUtils.hexToBytes(job.buyer).size() != 20) {
@@ -395,8 +410,7 @@ module {
     // 2.18.1: `async*` — runs inline in refundOnRail's / settleToOperator's own message (no self-call, one
     // outstanding call fewer). Its only trap source is Candid-decoding a non-ICRC-1 ledger reply, and both
     // callers are separate messages themselves, so their callers see a reject either way. refundOnRail itself stays a separate message: it parses
-    // the buyer principal before its first await, and that isolation keeps one malformed job from wedging
-    // the job sweep.
+    // the buyer principal, and that isolation keeps one malformed job from wedging the job sweep.
     // A REJECT of the ledger call is deliberately NOT caught: it propagates, leaving the job in
     // #Settling for a controller to check on the ledger and resolveJob. A reject does not prove the
     // transfer failed. The DFINITY ICP and ICRC-1 ledgers commit the transfer and then await
@@ -449,6 +463,31 @@ module {
       ?{ owner = Principal.fromText(buyer); subaccount = null };
     };
 
+    let EVM_BUYER_CONFIRM : Text = "This service pays out when the buyer confirms, and a buyer paying from an EVM address cannot dispute the result: pay with ICP instead. Nothing was charged.";
+
+    /// The largest `params` validatePayload accepts, and the largest result and proof together that
+    /// submitResult accepts. Jobs are kept in the canister's memory and saved on every upgrade.
+    public let MAX_PARAMS_BYTES : Nat = 262_144;
+    public let MAX_RESULT_BYTES : Nat = 1_048_576;
+
+    /// Whether `params` is small enough to store with a job. Call it next to validateSubmittable,
+    /// BEFORE settling: createJobFromReceipt and submitRequest store whatever they are given, since
+    /// by then the buyer has paid. (Their `callback` too: if you take one from the buyer, limit it.)
+    public func validatePayload(params : Blob) : { #ok; #err : Text } {
+      if (params.size() > MAX_PARAMS_BYTES) {
+        return #err("Request too large: " # Nat.toText(params.size()) # " bytes (max " # Nat.toText(MAX_PARAMS_BYTES) # "). Nothing was charged.");
+      };
+      #ok;
+    };
+
+    // The answer to an operator acting on a job past its expiry. The buyer is due a refund from then
+    // on; one that cannot be sent yet leaves the job in its old status until the next try.
+    func expiredForOperator(job : Types.Job) : ?Text {
+      if (Time.now() > job.expiresAt) {
+        ?"Job has expired: its buyer is refunded, so it can no longer be claimed or delivered";
+      } else { null };
+    };
+
     /// Pre-settle validation for a service request. Runs every guard submitRequest can reject on
     /// (invalid buyer, unknown/disabled service, underpayment) against `expectedAmount` — the amount
     /// that WILL settle — so a caller can validate BEFORE moving funds. A caller that then settles and
@@ -456,7 +495,20 @@ module {
     /// settled-then-no-job strand (docs/decisions/settled-then-job-failed.md, Option A / S1). Uses
     /// config.ledgerFee (the fee the settle economics assume), so validating `price + <caller fee>`
     /// here also catches a caller-vs-registry fee skew before any funds move.
+    /// For an EVM payment pass the payer's EVM address as `buyer` (the one createJobFromReceipt gets):
+    /// a #BuyerConfirm service refuses it, since an EVM buyer cannot dispute.
     public func validateSubmittable(buyer : Text, serviceId : Text, expectedAmount : Nat) : { #ok; #err : Text } {
+      switch (submittable(buyer, serviceId, expectedAmount)) { case (#err(e)) { return #err(e) }; case (#ok) {} };
+      // A buyer paying from an EVM address has no way to sign a dispute that works in a wallet, so
+      // the dispute window would run out and pay the operator whatever they delivered.
+      switch (services.get(serviceId)) {
+        case (?{ verification = #BuyerConfirm(_) }) { if (Text.startsWith(buyer, #text "0x")) return #err(EVM_BUYER_CONFIRM) };
+        case (_) {};
+      };
+      #ok;
+    };
+
+    func submittable(buyer : Text, serviceId : Text, expectedAmount : Nat) : { #ok; #err : Text } {
       // Reject a malformed buyer up front (returnable error) rather than storing
       // a string that would later TRAP Principal.fromText in the refund timer.
       if (not Text.startsWith(buyer, #text "0x") and not looksLikePrincipal(buyer)) {
@@ -555,7 +607,8 @@ module {
     /// disabled while the settle was in flight returns #err with the payment in the recipient
     /// account, no job and no in-band refund. Use validateSubmittable, then settle, then
     /// createJobFromReceipt. createJobFromReceipt's receipt rule (your own settle's receipt, in the
-    /// same message, once) applies here too.
+    /// same message, once) applies here too. It takes an EVM buyer for a #BuyerConfirm service, whom
+    /// validateSubmittable refuses: that payment has moved, and a job is better than none.
     public func submitRequest(
       buyer : Text,
       serviceId : Text,
@@ -563,7 +616,7 @@ module {
       receipt : Types.PaymentReceipt,
       callback : ?Text,
     ) : { #ok : Text; #err : Text } {
-      switch (validateSubmittable(buyer, serviceId, receipt.amount)) {
+      switch (submittable(buyer, serviceId, receipt.amount)) {
         case (#err(e)) { #err(e) };
         case (#ok) { #ok(createJobFromReceipt(buyer, serviceId, params, receipt, callback)) };
       };
@@ -589,6 +642,7 @@ module {
         case (?s) { s };
       };
       if (svc.operatorId != caller) return #err("Not the operator for this service");
+      switch (expiredForOperator(job)) { case (?e) { return #err(e) }; case (null) {} };
 
       jobs.put(jobId, { job with operator = ?caller; status = #Assigned });
       #ok;
@@ -616,6 +670,11 @@ module {
       switch (job.operator) {
         case (?op) { if (op != caller) return #err("Not the assigned operator") };
         case (null) { return #err("Job not assigned") };
+      };
+      switch (expiredForOperator(job)) { case (?e) { return #err(e) }; case (null) {} };
+      let delivered = result.size() + (switch (proof) { case (?p) { p.size() }; case (null) { 0 } });
+      if (delivered > MAX_RESULT_BYTES) {
+        return #err("Result and proof too large: " # Nat.toText(delivered) # " bytes (max " # Nat.toText(MAX_RESULT_BYTES) # ")");
       };
 
       // Validate actualCost for Upto pricing. A1: the buyer paid `price + ledgerFee`, but the
@@ -645,6 +704,9 @@ module {
       // Verify and settle based on the service's verification method
       await verifyAndSettle(jobId);
     };
+
+    // How long a verifier may take to answer (the longest the IC allows a bounded wait).
+    let VERIFIER_WAIT_SECONDS : Nat32 = 300;
 
     /// Internal: verify result and settle payment.
     func verifyAndSettle(jobId : Text) : async { #ok; #err : Text } {
@@ -736,8 +798,9 @@ module {
           let verifier : Types.ZkVerifierActor = actor (Principal.toText(verifierCanister));
           // 2.22.0: a verifier call that throws decides nothing and moved no funds, so the job goes
           // back to #Assigned (if still ours) for the operator to resubmit. Before, it stayed
-          // #Computing until the expiry sweep refunded it.
-          let verdict = try { await verifier.verify_groth16(proof, publicInputs, verificationKey) } catch (e) {
+          // #Computing until the expiry sweep refunded it. The wait is bounded, so a verifier that
+          // never answers cannot hold the job (or this canister's upgrade).
+          let verdict = try { await (with timeout = VERIFIER_WAIT_SECONDS) verifier.verify_groth16(proof, publicInputs, verificationKey) } catch (e) {
             switch (jobs.get(jobId)) {
               case (?j2) {
                 if (j2.status == #Computing) {
@@ -846,7 +909,7 @@ module {
     /// replayed across actions, jobs, or canisters. Single-use is enforced by the job status
     /// (each transition requires #Submitted, which the action leaves).
     public func buyerActionMessage(action : Text, jobId : Text) : Text {
-      "ic402-buyer-action:v1:" # action # ":" # jobId # ":" # Principal.toText(_canisterPrincipal);
+      "ic402-buyer-action:v1:" # action # ":" # jobId # ":" # Principal.toText(canisterPrincipal);
     };
 
     /// Recover the EVM address that signed buyerActionMessage(action, jobId). `signature` is
@@ -961,7 +1024,7 @@ module {
         // refund's ledger fee (buyer paid price+fee; the fee is consumed by the transfer).
         let fee = config.ledgerFee;
         let refundAmt = Utils.satSub(job.amount, fee);
-        switch (await refundOnRail(jobId, job, refundAmt)) {
+        switch (await refundOnRail(jobId, job, refundAmt, false)) {
           case (#ok) {
             if (not stillSettling(jobId)) return resolvedMeanwhile(jobId, "The buyer WAS refunded");
             jobs.put(jobId, { fresh with status = #Refunded; completedAt = ?Time.now() });
@@ -1124,7 +1187,7 @@ module {
       // job 24h after completedAt, so a job confirmed a day after its result was GC'd at once.
       let refundAmount = Utils.satSub(serviceAmount, cost + fee);
       if (refundAmount > 0) {
-        switch (await refundOnRail(jobId, job, refundAmount)) {
+        switch (await refundOnRail(jobId, job, refundAmount, true)) {
           case (#err(e) or #busy(e) or #unavailable(e) or #reverted(e, _)) {
             if (not stillSettling(jobId)) return resolvedMeanwhile(jobId, "The operator was paid; the buyer's Upto remainder (" # Nat.toText(refundAmount) # ") was NOT refunded: " # e);
             jobs.put(jobId, { job with status = #Settled; completedAt = ?Time.now() });
@@ -1328,6 +1391,7 @@ module {
 
     // Whether the sweep may try this job's refund or payment now.
     func sweepMayTry(id : Text, job : Types.Job, now : Int) : Bool {
+      if (restoreGuard.heldSince() != null) return false; // it would be refused, and logged, every tick
       switch (payoutFailures.get(id)) {
         case (null) { true };
         case (?r) { r.failures < MAX_AUTO_ATTEMPTS or ageHour(job, now) > r.hour };
@@ -1404,7 +1468,7 @@ module {
           // payFromMainAccount): park the job #Settling for a controller to check and resolveJob,
           // and go on with the sweep. Before, the reject ended the whole tick and left the job
           // #Expired, where nothing could refund it and GC dropped it after 24h.
-          let outcome = try { await refundOnRail(id, job, refundAmt) } catch (e) {
+          let outcome = try { await refundOnRail(id, job, refundAmt, false) } catch (e) {
             switch (jobs.get(id)) { case (?j2) { if (j2.status == #Expired) jobs.put(id, { j2 with status = #Settling }) }; case (null) {} };
             Debug.print("ic402 job " # id # ": expiry refund rejected, outcome unknown (job parked #Settling for resolveJob): " # Error.message(e));
             continue sweep;
@@ -1485,7 +1549,11 @@ module {
         case (null) { return #err("Job not found") };
         case (?j) { j };
       };
-      if (job.status != #Settling and job.parkedTx == null) {
+      // While payouts are held after a restored snapshot (restoreGuard), also a job that reads as
+      // unfinished: this is how one already paid out is closed without paying it again.
+      let finished = switch (job.status) { case (#Settled or #Refunded or #Expired) { true }; case (_) { false } };
+      let restored = restoreGuard.heldSince() != null and not finished;
+      if (job.status != #Settling and job.parkedTx == null and not restored) {
         return #err("Job is not stuck in #Settling (status: " # debug_show (job.status) # ")");
       };
       switch (terminal) {

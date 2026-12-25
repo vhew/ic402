@@ -18,7 +18,15 @@ import Utils "Utils";
 
 module {
 
-  let MAX_NONCES : Nat = 10_000;
+  /// The most quotes held at once (10_000 before). Quotes are free to ask for, so whoever asks for
+  /// more than this within one quote's lifetime (5 minutes by default) pushes out the oldest unpaid
+  /// ones, whose payers then have to ask again.
+  public let MAX_QUOTES : Nat = 100_000;
+
+  /// The most locks of settlements that ended with an unknown outcome held on top of MAX_QUOTES.
+  /// They are kept for a day, so counted with the quotes they would leave ever less room for them.
+  /// Beyond this many they do count with the quotes; none is ever dropped to make room.
+  public let MAX_KEPT_LOCKS : Nat = 10_000;
 
   // 2.26.0: ring entries generate() collects from the front per nonce issued (gcStepAt). More than
   // one, so the backlog of consumed and expired entries shrinks while nonces keep being issued.
@@ -39,7 +47,13 @@ module {
   };
 
   /// Deterministic nonce generator with lock/consume/unlock replay protection.
-  public class NonceManager(canisterPrincipal : Principal) {
+  public type NonceManager = NonceManagerWith;
+  public func NonceManager(canisterPrincipal : Principal) : NonceManager {
+    NonceManagerWith(canisterPrincipal, MAX_QUOTES, MAX_KEPT_LOCKS);
+  };
+
+  /// NonceManager with caps of the caller's choosing.
+  public class NonceManagerWith(canisterPrincipal : Principal, maxQuotes : Nat, maxKeptLocks : Nat) {
 
     var counter : Nat = 0;
     // nonce -> (expiry, bound amount, network, token)
@@ -80,11 +94,12 @@ module {
       // M-5: Enforce a HARD cap. If at capacity, evict the OLDEST unlocked nonce. Locked
       // (in-flight settlement) nonces are never evicted, so replay protection on
       // active settlements is preserved. Under sustained 402-challenge spam this
-      // bounds memory at ~MAX_NONCES instead of growing without limit.
-      while (nonces.size() >= MAX_NONCES and evictOldestUnlocked()) {};
+      // bounds memory at ~maxQuotes instead of growing without limit. Locks whose outcome is
+      // unknown have room of their own (maxKeptLocks), so they do not crowd out quotes.
+      while (nonces.size() >= maxQuotes + Nat.min(outcomeUnknown.size(), maxKeptLocks) and evictOldestUnlocked()) {};
       // A ring that still grew past twice the cap (issue order not monotone in expiry, e.g. a
       // caller passing varying expiries) is compacted by a full collection, as before.
-      if (liveRingSize() >= 2 * MAX_NONCES) { gcExpired() };
+      if (liveRingSize() >= 2 * (maxQuotes + maxKeptLocks)) { gcExpired() };
 
       nonces.put(nonce, (expiry, amount, network, token));
       insertionOrder.add(nonce);

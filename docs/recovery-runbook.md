@@ -43,6 +43,8 @@ incident.
 | Session status `#closing` and not resolving (`sessions.closing` non-decreasing) | Deposit (or its remainder) parked mid-close in the shared EVM pool | §2 |
 | ICP close returned `#settlementFailed("Refund leg failed (session marked #closed): …")` or `"Refund leg rejected (…)"`, or `sessionCounts().refundOwed` / `health().sessions.refundOwed` > 0 | Remainder sits in the session's **ICP escrow subaccount** | §3 |
 | `openSession` returned `#err(#settlementPending("EVM deposit broadcast but not yet confirmed (tx …) — no session was created…"))` | Deposit may or may not have landed in the shared pool; **no session exists** | §4 |
+| A close or a job payout returned "Payouts are on hold: a snapshot of this canister was loaded at …" (2.33.0) | Nothing was sent. The canister's records are older than what it may already have paid | §8 |
+| EVM close or job payout returned "Payouts wait: the canister's history could not be read …" (2.33.0) | Nothing was sent | Not stuck — the sweeps try again at their next tick, or retry it |
 | You are about to upgrade the canister | Transient recovery state (parked txs, pending-deposit tracker) would be wiped | §5 |
 | A marketplace job returned `"Settlement failed: …"` and rests in `#Verified` | Nothing moved; the buyer's payment is still in the pool | §6 |
 | EVM charge or `openSession` returned `#settlementPending("This EIP-3009 authorization was already broadcast by this canister …")` (2.22.0) | Nothing new was sent; the earlier broadcast named in the text may have paid, and may have been refunded or delivered since | §4 if the earlier tx was a session deposit (the answer does not say; §1, step 1 tells how to see it), else §1 |
@@ -196,7 +198,8 @@ challenge to the same payer for the same purchase while the original tx can stil
 the remainder → payer — and one leg broadcast without confirming (parked, tx hash recorded
 in-heap), had its send call rejected after it may have broadcast (parked with no hash, since the
 2.25.0), reverted, or failed pre-broadcast on a path that couldn't safely reopen. The session is
-deliberately parked in `#closing`: `closeSession`/`forceCloseSession` reject it (re-closing risks
+deliberately parked in `#closing` (since 2.33.0 a close that sent nothing at all always reopens
+the session, whoever asked for it): `closeSession`/`forceCloseSession` reject it (re-closing risks
 a double-pay from the shared pool), and `#closing` sessions are never GC'd.
 
 **Decision tree:**
@@ -252,7 +255,7 @@ a double-pay from the shared pool), and `#closing` sessions are never GC'd.
      a close still in flight gets the answer above instead, so no close is running. No leg is
      parked, which does **not** prove that nothing was broadcast: the close ended on a path that
      records no tx (a settle that reverted, a refund that failed before broadcast after a
-     confirmed settle, a timer close whose leg failed before broadcast), or the parked hash was
+     confirmed settle, or before 2.33.0 a timer close whose leg failed before broadcast), or the parked hash was
      lost across an upgrade (§5), or, before 2.25.0, a leg's send call was
      rejected after it may have broadcast. Determine on-chain what DID happen (the deposit tx and
      any confirmed settle tx are in the session record / prior receipts; look for transfers from
@@ -774,21 +777,77 @@ was kept.
    and then the charge is complete. With no receipt, deliver or refund the payer out of band, not
    both. If it did not land, the payer pays again with a fresh 402 challenge.
 
+## §8 A snapshot of the canister was loaded (2.33.0)
+
+**What happened:** loading a snapshot puts the canister's memory back to the moment the snapshot was
+taken. Everything it paid since is still paid, but its records say otherwise: a session closed since
+then reads as open, a refunded job as waiting. Closing or refunding them again would pay a second time
+out of money that belongs to others, and the sweeps do that by themselves.
+
+**What the library does:** before each EVM session payout, deposit refund, job payout and job refund it
+reads the canister's change history from the management canister, which does not go back with the
+memory. When that shows a loaded snapshot, those payouts stop until a controller resumes them. ICP
+session closes go on: each pays only from that session's own escrow account, which the first close
+emptied.
+
+**What to do:**
+
+1. Call `checkPayouts` on the `Gateway` and on the `ServiceRegistry` (the example's `checkPayouts` does
+   both). It looks now, and steps 3 and 4 need the hold it sets. An answer that starts with "Payouts
+   wait" means the history could not be read: nothing is held yet, so call it again. Then
+   `setEvmDrainMode(true)`: only payouts are held, and a payer who opened an EVM session now could not
+   close it.
+2. List every transfer the canister made since the snapshot was taken: from its EVM address on a block
+   explorer, and from the registry's `recipient` account (with its subaccount) on the ledger.
+3. Sessions (the example lists them: `listUnfinishedSessions`):
+   - *EVM, with its refund (or settle) on that list:* `forceResolveSession(sessionId)`. While payouts are
+     held it also takes a session that reads as open. It moves no funds: if only one of the two was
+     paid, send the other with `sweepEvm`.
+   - *ICP, with an empty escrow account:* it was closed already. `forceResolveSession(sessionId)`, then
+     `clearRefundOwed(sessionId)`, because forcing an ICP session records its remainder as owed. Do it
+     before step 6: afterwards an open session cannot be forced, and this one fails to close at every
+     sweep and keeps its payer's place.
+4. For each unfinished job that was already paid out or refunded, `resolveJob(jobId, #Settled)` or
+   `resolveJob(jobId, #Refunded)`.
+5. Look for money that arrived since the snapshot. Its records are gone, so nothing below happens by
+   itself:
+   - *An EVM session deposit:* return it with `sweepEvm`. The other way round, `listPendingEvmDeposits`
+     may again show a deposit that was refunded since: do not call `reconcileEvmDeposit` for that one.
+   - *An ICP session deposit:* it is in the escrow account of a session id the canister will use again,
+     and no library method can send it back. Repay the payer from other funds, write the id down, and
+     do not reconcile a session of that id by its balance.
+   - *A payment for a job:* the job is gone, whether or not it was delivered. Pay the operator or repay
+     the buyer: `sweepEvm`, or a transfer of your own on the ledger. New jobs use the same ids again,
+     so tell buyers to forget the old one.
+6. `resumePayouts` on both, and `setEvmDrainMode(false)`. The sweeps then pay what is still owed. A job
+   that reads `#Settling` still waits for `resolveJob` (§6).
+
+**Do not upgrade in between.** An upgrade forgets the hold. For 30 days after the load the new code finds
+the load again and holds again (after an upgrade in that time, call `resumePayouts` once more); later
+than that it does not.
+
+**Not covered:** what a session buys (one that was closed since can be spent again until step 3 closes
+it; grants and receipts issued since are gone); a canister that ran an older ic402 when the snapshot was
+taken (the code comes back with the memory); a reinstall that loads an old copy of the state; and an
+upgrade with `skip_pre_upgrade`.
+See [`upgrade-safety.md`](upgrade-safety.md), "Never bring back old state once anything was paid out".
+
 ## Method reference
 
 | Method | Gate | Broadcasts / moves funds? | Use for |
 |---|---|---|---|
 | `reconcileSession(sessionId)` | controller (consumer-gated) | **No** — confirm-only; finalize releases allocation + daily reservation | EVM session parked in `#closing` with a recorded tx (§2); ICP session resting in `#closing` — reads the escrow balance (§7, 2.20.0), including a session parked at open (2.21.0) |
 | `setLedgerDedup(on)` | init-time setting (transient) | No | Lets the payer's `settleFrom` with the same payment resolve a pending ICP charge through the ledger's deduplication (§7, 2.21.0). Only for deduplicating ledgers |
-| `forceResolveSession(sessionId)` | controller | **No** — moves no on-chain funds; releases the pool allocation + daily reservation (v2.5.5) | `#closing` with no parked tx / after out-of-band verification (§2). 2.22.0: refused while a close is in flight; on an ICP session it records `deposited − consumed` as owed (§3) |
+| `forceResolveSession(sessionId)` | controller | **No** — moves no on-chain funds; releases the pool allocation + daily reservation (v2.5.5) | `#closing` with no parked tx / after out-of-band verification (§2). 2.22.0: refused while a close is in flight; on an ICP session it records `deposited − consumed` as owed (§3). 2.33.0: also an open session while payouts are held (§8) |
 | `reconcileEvmDeposit(txHash)` | controller | **Yes** — refunds on confirmed deposit | Broadcast-but-unconfirmed inbound deposit, no session (§4) |
 | `pendingEvmDepositCount()` / `listPendingEvmDeposits()` | controller | No | Drain / triage (§4, §5) |
 | `setEvmDrainMode(on)` / `getEvmDrainMode()` | controller | No | Pre-upgrade drain (§5) |
 | `confirmEvmTransaction(chainId, txHash)` | library method — consumer must expose (controller-gated) | **No** — read-only receipt poll | Re-polling a charge's `#settlementPending` tx (§1) |
 | `recoverEscrow(ledger, sessionId, amount)` / `recoverEscrowReceipt` (2.23.0: also returns the amount paid, the fee and what is still owed) | payer-only (library-enforced); consumer must expose (the example does since 2.22.0) | Yes — ICP escrow subaccount → payer only; 2.22.0: only against the refund-owed entry, never more than it in total, from the session's own ledger | ICP refund-leg failure, or a forced / reconciled ICP session with a remainder (§3). **ICP only** |
+| `checkPayouts()` / `resumePayouts()`, on `Gateway` and on `ServiceRegistry` | controller; consumer must expose (the example does) | No — but resuming lets the sweeps pay | 2.33.0: payouts held after a snapshot was loaded (§8) |
 | `clearRefundOwed(sessionId)` | controller; consumer must expose (the example does since 2.22.0) | No | 2.22.0: drop the refund-owed entry of a session whose escrow you have checked is empty (§3) |
 | `resolveDispute(jobId, refundBuyer)` | controller; consumer must expose (the example does since 2.22.0) | **Yes** — settles to the operator or refunds the buyer | Marketplace job stuck in `#Verified` (§6), or a `#Submitted`/`#Disputed` job needing a decision; 2.22.0: also refunds (only) a `#Pending`/`#Assigned`/`#Computing` job past its expiry |
-| `resolveJob(jobId, terminal)` | controller | No — state assertion | A job parked `#Settling`, or (2.22.0) any job carrying a parked tx, after you have checked the transfer's outcome (§6) |
+| `resolveJob(jobId, terminal)` | controller | No — state assertion | A job parked `#Settling`, or (2.22.0) any job carrying a parked tx, after you have checked the transfer's outcome (§6); 2.33.0: any unfinished job while payouts are held (§8) |
 | `forceCloseSession(sessionId)` | controller | **Yes** — runs the full close (settle + refund) | Admin-closing an `#open`/`#expired` session. **Rejected on `#closing`** — not a recovery tool |
 | `sweepEvm(chainId, token, to, amount)` | controller | **Yes** — arbitrary transfer from the shared pool | Last resort, manual amounts only, after on-chain verification (never sweep funds backing open sessions — [`security-model.md`](security-model.md) §6) |
 

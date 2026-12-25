@@ -3,7 +3,7 @@ import Types "Types";
 import EvmUtils "EvmUtils";
 import Time "mo:base/Time";
 import HashMap "mo:base/HashMap";
-import Buffer "mo:base/Buffer";
+import OrderedMap "mo:base/OrderedMap";
 import Principal "mo:base/Principal";
 import Text "mo:base/Text";
 import Nat "mo:base/Nat";
@@ -48,6 +48,8 @@ module {
   /// Policy engine enforcing spending limits, rate limiting, and access control.
   public class Engine() {
 
+    let textMap = OrderedMap.Make<Text>(Text.compare);
+
     var globalPolicy : SpendingPolicy = {
       maxPerTransaction = null;
       maxPerDay = null;
@@ -64,10 +66,12 @@ module {
     var callerPolicies = HashMap.HashMap<Principal, SpendingPolicy>(8, Principal.equal, Principal.hash);
 
     // Daily spend tracking: key = "dayNumber:principalText", value = amount
-    var dailySpend = HashMap.HashMap<Text, Nat>(64, Text.equal, Text.hash);
+    // Ordered, not hashed, as is rateLimitLog: callers choose the keys, and keys that share a hash
+    // bucket make every delete copy the bucket (the clean-up could then run out of memory and trap).
+    var dailySpend : OrderedMap.Map<Text, Nat> = textMap.empty();
 
     // Rate limit tracking: key = "principalText", value = array of timestamps in current window
-    var rateLimitLog = HashMap.HashMap<Text, [Int]>(64, Text.equal, Text.hash);
+    var rateLimitLog : OrderedMap.Map<Text, [Int]> = textMap.empty();
 
     // ── Policy getters/setters ──
 
@@ -142,7 +146,7 @@ module {
     // settles run them apart (precheckCharge / recordRateHit). `caller`'s hits inside the window:
     func rateWindow(caller : Principal) : [Int] {
       let windowStart = Time.now() - 60_000_000_000; // 60 seconds in nanoseconds
-      switch (rateLimitLog.get(Principal.toText(caller))) {
+      switch (textMap.get(rateLimitLog, Principal.toText(caller))) {
         case (null) { [] };
         case (?timestamps) { Array.filter<Int>(timestamps, func(t) { t > windowStart }) };
       };
@@ -168,7 +172,7 @@ module {
       // gcRateLimit(), which the maintenance timer must call alongside gcDailySpend().
       // NOTE: Array.append is O(n) per call. Acceptable for typical rate limits
       // (≤120/min) but would need a ring buffer for very high throughput.
-      rateLimitLog.put(Principal.toText(caller), Array.append(rateWindow(caller), [Time.now()]));
+      rateLimitLog := textMap.put(rateLimitLog, Principal.toText(caller), Array.append(rateWindow(caller), [Time.now()]));
     };
 
     func checkRateLimit(policy : SpendingPolicy, caller : Principal) : { #ok; #denied : Text } {
@@ -191,7 +195,7 @@ module {
     func getDailySpend(caller : Principal) : Nat {
       let day = dayNumber(Time.now());
       let key = dailyKey(caller, day);
-      switch (dailySpend.get(key)) {
+      switch (textMap.get(dailySpend, key)) {
         case (null) { 0 };
         case (?amount) { amount };
       };
@@ -201,11 +205,11 @@ module {
     public func recordSpend(caller : Principal, amount : Nat) {
       let day = dayNumber(Time.now());
       let key = dailyKey(caller, day);
-      let current = switch (dailySpend.get(key)) {
+      let current = switch (textMap.get(dailySpend, key)) {
         case (null) { 0 };
         case (?a) { a };
       };
-      dailySpend.put(key, current + amount);
+      dailySpend := textMap.put(dailySpend, key, current + amount);
     };
 
     /// The current daily-bucket day number. Capture this at reserve time and pass
@@ -220,9 +224,9 @@ module {
     /// Never underflows.
     public func releaseDaily(caller : Principal, day : Int, amount : Nat) {
       let key = dailyKey(caller, day);
-      let current = switch (dailySpend.get(key)) { case (null) { 0 }; case (?a) { a } };
+      let current = switch (textMap.get(dailySpend, key)) { case (null) { 0 }; case (?a) { a } };
       let next : Nat = if (current >= amount) { current - amount } else { 0 };
-      if (next == 0) { dailySpend.delete(key) } else { dailySpend.put(key, next) };
+      dailySpend := if (next == 0) { textMap.delete(dailySpend, key) } else { textMap.put(dailySpend, key, next) };
     };
 
     /// H-4 (v2): Atomically check all charge limits AND reserve the daily spend
@@ -265,13 +269,13 @@ module {
     };
 
     /// Clean up old daily entries (keep only today's data).
-    public func gcDailySpend() { ignore gcDailySpendUpTo(dailySpend.size()) };
+    public func gcDailySpend() { ignore gcDailySpendUpTo(textMap.size(dailySpend)) };
 
     /// gcDailySpend, removing at most `limit` stale entries. `more` is true when stale entries
-    /// remain because the limit stopped it. No trap path (2.19.0, for Gateway.runMaintenance).
+    /// remain because the limit stopped it (2.19.0, for Gateway.runMaintenance).
     public func gcDailySpendUpTo(limit : Nat) : { removed : Nat; more : Bool } {
       let today = dayNumber(Time.now());
-      removeUpTo<Nat>(
+      let r = removeUpTo<Nat>(
         dailySpend,
         func(key, _) {
           // key format: "dayNumber:principalText"
@@ -282,6 +286,8 @@ module {
         },
         limit,
       );
+      dailySpend := r.kept;
+      { removed = r.removed; more = r.more };
     };
 
     /// S-11: Reclaim rate-limit entries whose timestamps have all aged out of the
@@ -289,21 +295,42 @@ module {
     /// entry per distinct (attacker-controllable) principal — an unbounded state DoS
     /// reachable through unauthenticated settle attempts. Call from the maintenance
     /// timer alongside gcDailySpend().
-    public func gcRateLimit() { ignore gcRateLimitUpTo(rateLimitLog.size()) };
+    public func gcRateLimit() { ignore gcRateLimitUpTo(textMap.size(rateLimitLog)) };
 
     /// gcRateLimit, removing at most `limit` stale entries; `more` as in gcDailySpendUpTo.
     public func gcRateLimitUpTo(limit : Nat) : { removed : Nat; more : Bool } {
       let windowStart = Time.now() - 60_000_000_000;
-      removeUpTo<[Int]>(
+      let r = removeUpTo<[Int]>(
         rateLimitLog,
         func(_, timestamps) { Array.find<Int>(timestamps, func(t) { t > windowStart }) == null },
         limit,
       );
+      rateLimitLog := r.kept;
+      { removed = r.removed; more = r.more };
     };
 
     /// Number of distinct principals currently tracked by the rate limiter.
     /// Exposed for the maintenance timer and observability/tests (see gcRateLimit).
-    public func rateLimitEntryCount() : Nat { rateLimitLog.size() };
+    public func rateLimitEntryCount() : Nat { textMap.size(rateLimitLog) };
+
+    // `map` without up to `limit` of the entries matching `stale`; `more` when a further one matched.
+    // The map is immutable, so deleting while walking the one passed in is safe.
+    func removeUpTo<V>(map : OrderedMap.Map<Text, V>, stale : (Text, V) -> Bool, limit : Nat) : {
+      kept : OrderedMap.Map<Text, V>;
+      removed : Nat;
+      more : Bool;
+    } {
+      var kept = map;
+      var removed = 0;
+      for ((k, v) in textMap.entries(map)) {
+        if (stale(k, v)) {
+          if (removed == limit) { return { kept; removed; more = true } };
+          kept := textMap.delete(kept, k);
+          removed += 1;
+        };
+      };
+      { kept; removed; more = false };
+    };
 
     // ── Charge checks ──
 
@@ -454,8 +481,8 @@ module {
       {
         globalPolicy;
         callerPolicies = Iter.toArray(callerPolicies.entries());
-        dailySpendEntries = Iter.toArray(dailySpend.entries());
-        rateLimitEntries = Iter.toArray(rateLimitLog.entries());
+        dailySpendEntries = Iter.toArray(textMap.entries(dailySpend));
+        rateLimitEntries = Iter.toArray(textMap.entries(rateLimitLog));
       };
     };
 
@@ -466,14 +493,8 @@ module {
         data.callerPolicies.values(), data.callerPolicies.size(),
         Principal.equal, Principal.hash,
       );
-      dailySpend := HashMap.fromIter<Text, Nat>(
-        data.dailySpendEntries.values(), data.dailySpendEntries.size(),
-        Text.equal, Text.hash,
-      );
-      rateLimitLog := HashMap.fromIter<Text, [Int]>(
-        data.rateLimitEntries.values(), data.rateLimitEntries.size(),
-        Text.equal, Text.hash,
-      );
+      dailySpend := textMap.fromIter<Nat>(data.dailySpendEntries.values());
+      rateLimitLog := textMap.fromIter<[Int]>(data.rateLimitEntries.values());
 
       // Validate restored policies (warn but don't trap — bricking the canister is worse)
       warnIfInvalid(globalPolicy, "global");
@@ -506,24 +527,6 @@ module {
   };
 
   // ── Helpers ──
-
-  // Delete up to `limit` entries of `map` matching `stale`; `more` when a further one matched.
-  // Collects first, then deletes: a HashMap must not change while it is being iterated.
-  func removeUpTo<V>(map : HashMap.HashMap<Text, V>, stale : (Text, V) -> Bool, limit : Nat) : {
-    removed : Nat;
-    more : Bool;
-  } {
-    let keys = Buffer.Buffer<Text>(0);
-    var more = false;
-    label scan for ((k, v) in map.entries()) {
-      if (stale(k, v)) {
-        if (keys.size() == limit) { more := true; break scan };
-        keys.add(k);
-      };
-    };
-    for (k in keys.vals()) { map.delete(k) };
-    { removed = keys.size(); more };
-  };
 
   // Extract the day number prefix from a key like "12345:principalText".
   func extractDayPrefix(key : Text) : Text {

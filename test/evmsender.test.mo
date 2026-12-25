@@ -72,6 +72,20 @@ suite("EvmSender fee helpers", func() {
     switch (EvmSender.robustBaseFee([100, 999_999_999])) { case (?b) { assert(b == 100) }; case null { assert(false) } };
     switch (EvmSender.robustBaseFee([999_999_999, 100])) { case (?b) { assert(b == 100) }; case null { assert(false) } };
   });
+  test("agreedBaseFee: the lower median, only when another answer is within a factor of two of it", func() {
+    // Mutations: return it without a second answer; compare in one direction only; count it as its
+    // own support.
+    assert EvmSender.agreedBaseFee([]) == null;
+    assert EvmSender.agreedBaseFee([100]) == null; // nobody confirms it
+    assert EvmSender.agreedBaseFee([100, 199]) == ?100;
+    assert EvmSender.agreedBaseFee([100, 200]) == ?100;
+    assert EvmSender.agreedBaseFee([100, 201]) == null;
+    assert EvmSender.agreedBaseFee([0, 100]) == null; // one provider reporting no fee
+    assert EvmSender.agreedBaseFee([0, 0]) == ?0; // a chain without one
+    assert EvmSender.agreedBaseFee([0, 100, 110]) == ?100; // an outlier on either side
+    assert EvmSender.agreedBaseFee([90, 100, 1_000_000_000_000]) == ?100;
+    assert EvmSender.agreedBaseFee([1, 100, 10_000]) == null; // three answers, no two alike
+  });
   test("robustBaseFee: 3 providers take the MIDDLE (ignore one high AND one low outlier)", func() {
     switch (EvmSender.robustBaseFee([100, 200, 300])) { case (?b) { assert(b == 200) }; case null { assert(false) } };
     // a hostile huge fee + a near-zero fee are both ignored

@@ -343,4 +343,33 @@ suite("NonceManager", func() {
     assert(mgr.takePending(a) == null);
     assert(mgr.takePending(b) == null);
   });
+
+  test("locks whose outcome is unknown do not take up the room for quotes, up to a bound of their own", func() {
+    // Mutations: count them with the quotes (the first quote below is evicted at once); or give
+    // them room without a bound (the third lock then adds a place, and `second` is not evicted).
+    let m = Nonce.NonceManagerWith(testPrincipal, 3, 2);
+    let at = func(i : Nat) : Blob { m.generate(Time.now() + 600_000_000_000 + i, testAmount, testNetwork, testToken) };
+    let kept = func(i : Nat) : Blob {
+      let n = at(i);
+      ignore m.lock(n, testNetwork, testToken);
+      m.markOutcomeUnknown(n);
+      n;
+    };
+    let a = kept(0);
+    let b = kept(1);
+    let first = at(2);
+    let second = at(3);
+    ignore at(4); // three quotes and two kept locks: full, nobody evicted
+    assert m.peek(first, testNetwork, testToken) == #free(testAmount);
+    ignore at(5);
+    assert m.peek(first, testNetwork, testToken) == #invalid; // a fourth quote evicts the oldest one
+    assert m.peek(second, testNetwork, testToken) == #free(testAmount);
+    // The room for kept locks is used up, so this one counts with the quotes from now on.
+    let c = kept(6); // evicts `second`
+    assert m.peek(second, testNetwork, testToken) == #invalid;
+    ignore at(7);
+    ignore at(8);
+    for (n in [a, b, c].vals()) { assert m.isLocked(n) };
+    assert m.toStable().nonces.size() == 5; // never above maxQuotes + maxKeptLocks
+  });
 });

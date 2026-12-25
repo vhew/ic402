@@ -233,6 +233,9 @@ The replica-backed suites return early (green) when their fixture isn't reachabl
 | `startTimers<system>()` | Start background timers (session expiry is **self-arming**: it runs only while a session is not yet `#closed` and disarms itself, so an idle canister burns no per-tick cycles — see [costs §5](docs/costs-and-rails.md#5-fixed-idle-cost-recurring-timers)) |
 | `startTimersWith<system>({ hourlyGc })` | 2.19.0: `startTimers` with the hourly policy/grant clean-up optional. With `hourlyGc = false` the host **must** call `runMaintenance()` at least daily |
 | `runMaintenance()` | 2.19.0: the hourly clean-up, run by the host — synchronous, at most 10,000 removals per map per call, `more = true` to call again |
+| `setEvmSessionLimits({ reopenDelaySeconds; maxPerHour })` / `evmSessionLimits()` | 2.33.0: how long an address waits after closing an EVM session before it can open another (default 600 seconds, up to a day; 0 for no wait), and how many EVM sessions the canister opens in any hour (default `?30`; `null` for no limit, `?0` for no EVM sessions). A refused open charges nothing. Transient: set it at init. Restrict to controllers |
+| `setFreezingReserve(cycles)` | 2.33.0: cycles the freezing threshold keeps the canister from spending, added to every cycle floor ([costs §2](docs/costs-and-rails.md)). Transient: set it at init. Restrict to controllers |
+| `checkPayouts()` / `resumePayouts()` | 2.33.0, operator: whether EVM session payouts are held because a snapshot of the canister was loaded, and let them go out again ([recovery runbook §8](docs/recovery-runbook.md)). `ServiceRegistry` has its own pair. Restrict to controllers |
 | `setReadWaits({ evmSecs; ledgerSecs })` | 2.27.0: bound how long the library's EVM‑RPC reads and ledger fee/balance reads wait (1–300 s, 30 s or more for EVM‑RPC; `null`, the default, waits). A timed‑out read is handled as a rejected one; sends, transfers and signatures are never bounded. Transient: set it at init |
 | `setSignatureCheckRate({ burst; perMinute })` | 2.27.0: the global rate limit on EVM signature checks (defaults 60 and 120). A forged flood costs up to about perMinute × 1,440 × 0.1B cycles a day (2.29.0; about 0.24B in 2.28 and 0.4B before), plus the parse of each payment header, which comes first and is not metered ([costs](docs/costs-and-rails.md)); honest EVM payers share the same rate. Transient: set it at init |
 | `setIcpOverHttp(on)` | Default off. On: `settle` (the caller‑less path HTTP handlers use) accepts ICP payments, authenticated only by the payer's allowance, so anyone can spend any approval to this canister by naming the approver. Off: ICP is refused there with `#networkNotSupported`; `settleFrom` is unaffected. Controller‑only. Transient: set it at init |
@@ -256,14 +259,16 @@ The replica-backed suites return early (green) when their fixture isn't reachabl
 | `enableService(caller, id)` | Activate for purchases |
 | `listServices(enabledOnly)` | Service discovery |
 | `ledgerFee()` | The ledger fee every job payment must cover on top of the price (the registry's `config.ledgerFee`) |
-| `validateSubmittable(buyer, serviceId, expectedAmount)` | **Before settling:** every check job creation can fail on (buyer form, service exists and is enabled, amount). `expectedAmount` is what the settle will charge: `price + ledgerFee()`. A rejection moves nothing |
+| `validateSubmittable(buyer, serviceId, expectedAmount)` | **Before settling:** every check job creation can fail on (buyer form, service exists and is enabled, amount; since 2.33.0 also an EVM payer for a `#BuyerConfirm` service, who could not dispute the result). `expectedAmount` is what the settle will charge: `price + ledgerFee()`. A rejection moves nothing |
+| `validatePayload(params)` | 2.33.0, **before settling:** refuses job parameters over 256 KiB. A job is stored with whatever it is given |
+| `checkPayouts()` / `resumePayouts()` | 2.33.0, operator: as on the Gateway, for job payouts and refunds. Restrict to controllers |
 | `createJobFromReceipt(buyer, serviceId, params, receipt, callback?)` | **After a `#ok` settle:** create the job. Infallible, so money moved ⇒ job exists. Pass only the receipt your own settle returned in the same message, and only once (`buyer : Text` — principal for ICP, the payer's 0x address, `receipt.sender`, for EVM) |
-| `submitRequest(buyer, serviceId, params, receipt, callback?)` | **Not recommended** for settle-first use: it validates only after the funds have moved, so an underpayment or a service disabled during the settle leaves the payment with no job and no in-band refund. Use `validateSubmittable` → settle → `createJobFromReceipt` |
+| `submitRequest(buyer, serviceId, params, receipt, callback?)` | **Not recommended** for settle-first use: it validates only after the funds have moved, so an underpayment or a service disabled during the settle leaves the payment with no job and no in-band refund. Use `validateSubmittable` → settle → `createJobFromReceipt`. It takes an EVM payer for a `#BuyerConfirm` service, which `validateSubmittable` refuses |
 | `setEvmTransfer(fn)` | Wire the confirmed on-chain ERC-20 transfer that pays out and refunds EVM-paid jobs (the example passes `gate.sendErc20TransferConfirmed`). Call once at init |
 | `setEvmConfirm(fn)` | Wire the read-only receipt check `reconcileJob` uses on a parked EVM transfer (the example passes `gate.confirmEvmTransaction`). Call once at init |
 | `setOperatorEvmPayout(caller, address)` | Record an operator's 0x payout address for EVM-paid jobs (pass `msg.caller`). Refused unless `caller` operates a registered service |
-| `claimJob(caller, jobId)` | Operator claims work |
-| `submitResult(caller, jobId, result, proof?, actualCost?)` | Submit + auto-verify |
+| `claimJob(caller, jobId)` | Operator claims work. 2.33.0: refused once the job has expired, as is `submitResult` (its buyer is then refunded) |
+| `submitResult(caller, jobId, result, proof?, actualCost?)` | Submit + auto-verify. 2.33.0: refuses a result and proof of more than 1 MiB together; deliver a larger result elsewhere and submit its hash or address |
 | `confirmJob(buyer, jobId)` | Buyer confirms (BuyerConfirm) |
 | `disputeJob(buyer, jobId, reason)` | Buyer disputes |
 | `resolveDispute(jobId, refundBuyer)` | Admin: settle to operator or refund buyer (gate access). Also retries a job left `#Verified` by a failed operator payment (2.17.6) |
@@ -283,8 +288,17 @@ Funds are custodied at the platform recipient account; the registry pays the ope
 
 ```motoko
 // Candid route; `charge` = price + registry.ledgerFee(), the amount the 402 asked for.
-switch (registry.validateSubmittable(Principal.toText(msg.caller), serviceId, charge)) {
+// The payer as the job will record it: for an EVM payment the paying address, not msg.caller.
+let payer = switch (Text.startsWith(sig.network, #text "eip155:"), sig.authorization) {
+  case (true, ?a) { a.from };
+  case (_, _) { Principal.toText(msg.caller) };
+};
+switch (registry.validateSubmittable(payer, serviceId, charge)) {
   case (#err(e)) { return #error(e) }; // nothing has moved
+  case (#ok) {};
+};
+switch (registry.validatePayload(params)) {
+  case (#err(e)) { return #error(e) };
   case (#ok) {};
 };
 registry.armExpiryTimer<system>();

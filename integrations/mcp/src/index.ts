@@ -32,6 +32,7 @@ import {
   probeChallenge,
   sendPaidRequest,
   readTextCapped,
+  readChunksCapped,
   shouldFetchRootKey,
 } from './security.js';
 import {
@@ -45,6 +46,8 @@ import {
   reservationReleasable,
   icrc2PaymentCost,
   isToolAllowed,
+  toolDisabledText,
+  recipientProblem,
   isCallMethodAllowed,
   resolveOperatorConfig,
   DEFAULT_HOST,
@@ -359,9 +362,9 @@ const server = new McpServer(
       'are operator-set at startup; "configure" (and a per-call canisterId) cannot change them ' +
       'unless the operator enabled security changes out-of-band.\n' +
       '7. Admin tools (upload_content, register_service, enable_service, claim_job, ' +
-      'submit_job_result) and dangerous primitives (sign_typed_data, delete_content) are ' +
-      'DISABLED by default and fail unless the operator enabled them at startup. If one reports ' +
-      'disabled, tell the human — do not retry.',
+      'submit_job_result, register_agent) and dangerous primitives (sign_typed_data, ' +
+      'delete_content) are DISABLED by default and fail unless the operator enabled them at ' +
+      'startup. If one reports disabled, tell the human — do not retry.',
   },
 );
 
@@ -1127,8 +1130,8 @@ server.tool(
       }
       // M17: `chunkCount` comes from the caller-supplied (attacker-influenceable) delivery JSON.
       // Cap it before looping — an unbounded value would spin ~N sequential canister queries and
-      // grow an unbounded buffer, hanging/OOM-ing the MCP process. 10_000 chunks is far above any
-      // real content (a chunk is ~1-2 MB) yet bounds the work.
+      // hang the MCP process. 10_000 chunks is far above any real content yet bounds the work;
+      // readChunksCapped bounds the bytes.
       const MAX_FETCH_CHUNKS = 10_000;
       const count = Number(chunkCount);
       if (!Number.isFinite(count) || count < 0) {
@@ -1137,22 +1140,7 @@ server.tool(
       if (count > MAX_FETCH_CHUNKS) {
         throw new Error(`chunkCount ${count} exceeds the ${MAX_FETCH_CHUNKS}-chunk fetch limit.`);
       }
-      const chunks: Buffer[] = [];
-      for (let i = 0; i < count; i++) {
-        const raw = await actor[method as string](grant, i);
-        // H6: getChunk/getContent are declared `opt blob`, so agent-js decodes them as
-        // [] (None) | [Uint8Array] (Some). Buffer.from([Uint8Array]) treats the opt array as
-        // array-like-of-numbers → the element coerces to NaN → a 1-byte [0] per chunk, silently
-        // returning garbage for paid content. Unwrap the opt, then normalize the blob to bytes.
-        const some = Array.isArray(raw) ? raw[0] : raw;
-        if (some === undefined || some === null) {
-          throw new Error(`Content chunk ${i} unavailable (grant expired or index out of range)`);
-        }
-        chunks.push(Buffer.from(some instanceof Uint8Array ? some : (some as ArrayLike<number>)));
-      }
-      // Decode the concatenated bytes once so a multi-byte char split across a chunk boundary
-      // is not corrupted by per-chunk utf-8 decoding.
-      resultText = Buffer.concat(chunks).toString('utf-8');
+      resultText = await readChunksCapped((i) => actor[method as string](grant, i), count);
     } else {
       throw new Error('Unknown delivery method in ContentDelivery');
     }
@@ -1326,6 +1314,8 @@ server.tool(
           ),
         );
       }
+      const badRecipient = recipientProblem(opt.recipient);
+      if (badRecipient) return errorResult(new Ic402Error('no_match', badRecipient));
       const optionChainId = parseInt(opt.network.replace('eip155:', ''), 10) || chainId;
 
       const terms = {
@@ -1442,7 +1432,8 @@ server.tool(
   'Register the canister as an ERC-8004 agent on an EVM chain: fetch nonce+gas, canister signs ' +
     'the registration tx with its tECDSA key, broadcast, poll for the receipt. BROADCASTS A ' +
     "TRANSACTION that spends native gas from the canister's EVM address; no token amount is " +
-    'involved, so the spend caps do NOT apply — the confirm gate is the only control. ' +
+    'involved, so the spend caps do NOT apply. Disabled unless the operator started the server ' +
+    'with IC402_MCP_ALLOW_ADMIN_TOOLS=1. ' +
     'confirm:false (default) returns a proposal without signing anything. Returns {tokenId, ' +
     'txHash} on success.',
   {
@@ -1468,6 +1459,9 @@ server.tool(
       ),
   },
   async ({ chainId, canisterId, rpcUrl, confirm }) => {
+    if (!isToolAllowed('register_agent', allowDangerousTools, allowAdminTools)) {
+      return errorResult(new Error(toolDisabledText('register_agent')));
+    }
     const c = requireClient();
     targetCanister(canisterId); // I8/D3: refuses a canister other than the configured one
 
@@ -1891,14 +1885,7 @@ function adminTool(
       // spend caps or mutate the canister, so a prompt-injected LLM must not be able to reach
       // them via an in-band confirm alone.
       if (!isToolAllowed(toolName, allowDangerousTools, allowAdminTools)) {
-        return errorResult(
-          new Error(
-            `Tool "${toolName}" is disabled by default: it is a dangerous primitive (raw EIP-712 ` +
-              `signing / destructive deletion) or a state-changing admin tool. An operator must ` +
-              `enable it explicitly at startup — IC402_MCP_ALLOW_DANGEROUS_TOOLS=1 (signing/delete) ` +
-              `or IC402_MCP_ALLOW_ADMIN_TOOLS=1 (service/job/upload admin).`,
-          ),
-        );
+        return errorResult(new Error(toolDisabledText(toolName)));
       }
       const cid = targetCanister(canisterId);
       requireAgent();

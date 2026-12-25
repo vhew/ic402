@@ -27,7 +27,7 @@
 ///                                            answer (2.22.0 round 2)
 ///   setReceiptMode(#error)                   every provider errors — no answer
 ///   setFeeMode(#consistent)                  one agreed base fee
-///   setFeeMode(#inconsistentOutlier)         two providers disagree, one a wild outlier,
+///   setFeeMode(#inconsistentOutlier)         three providers disagree, one a wild outlier,
 ///                                            so the caller's robust-median fee logic runs
 ///   setFeeMode(#unavailable)                 every provider errors → the send refuses
 ///                                            BEFORE broadcasting (2.22.0)
@@ -128,6 +128,7 @@ persistent actor EvmRpcMock {
   public type FeeMode = {
     #consistent;
     #inconsistentOutlier;
+    #inconsistentApart;
     // 2.22.0: no provider has fee data — the library refuses to broadcast (a pre-broadcast #err).
     #unavailable;
   };
@@ -386,12 +387,20 @@ persistent actor EvmRpcMock {
     switch (feeMode) {
       case (#consistent) { #Consistent(#Ok(normal)) };
       case (#inconsistentOutlier) {
-        // Two providers disagree; one returns a 9000-gwei outlier. The caller's
-        // robust-median logic must NOT pick the outlier as the base fee.
+        // Three providers differ; one returns a 9000-gwei outlier. The caller must NOT pick the
+        // outlier as the base fee, and may go by the two that are close.
         let outlier : EvmRpc.FeeHistory = feeHistory(9_000_000_000_000);
         #Inconsistent([
           (#EthSepolia(#Sepolia), #Ok(normal)),
           (#EthSepolia(#Ankr), #Ok(outlier)),
+          (#EthSepolia(#BlockPi), #Ok(feeHistory(1_100_000_000))),
+        ]);
+      };
+      case (#inconsistentApart) {
+        // Two answers far apart: nothing says which one is right.
+        #Inconsistent([
+          (#EthSepolia(#Sepolia), #Ok(feeHistory(1))),
+          (#EthSepolia(#Ankr), #Ok(normal)),
         ]);
       };
       case (#unavailable) { #Consistent(#Err(#ProviderError(#NoPermission))) };

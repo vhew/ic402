@@ -281,6 +281,36 @@ export async function readTextCapped(
 }
 
 /**
+ * Read `count` content chunks one after another as UTF-8 text, refusing more than `maxBytes` in all.
+ * `read` answers a chunk as agent-js decodes `opt blob`: [] or [bytes].
+ */
+export async function readChunksCapped(
+  read: (index: number) => Promise<unknown>,
+  count: number,
+  maxBytes: number = MAX_FETCH_BODY_BYTES,
+): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    const raw = await read(i);
+    // H6: Buffer.from([Uint8Array]) would take the opt array for an array of numbers and return a
+    // 1-byte [0] per chunk, silently garbling paid content. Unwrap the opt first.
+    const some = Array.isArray(raw) ? raw[0] : raw;
+    if (some === undefined || some === null) {
+      throw new Error(`Content chunk ${i} unavailable (grant expired or index out of range)`);
+    }
+    const chunk = Buffer.from(some instanceof Uint8Array ? some : (some as ArrayLike<number>));
+    total += chunk.byteLength;
+    if (total > maxBytes) {
+      throw new Error(`Refusing content over the ${maxBytes}-byte limit (at chunk ${i}).`);
+    }
+    chunks.push(chunk);
+  }
+  // Decoded once, so a character split across two chunks is not garbled.
+  return Buffer.concat(chunks).toString('utf-8');
+}
+
+/**
  * 2.22.0 (I11): the HTTP half of the fetch_x402 probe. Goes through safeFetch, so the URL and
  * EVERY redirect hop get the literal-host and the DNS check, and reads at most
  * MAX_FETCH_BODY_BYTES. A 402 returns its payment JSON (the base64 `payment-required` header, else

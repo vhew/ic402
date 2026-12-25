@@ -5,6 +5,7 @@ import Escrow "Escrow";
 import EvmEscrow "EvmEscrow";
 import EvmSender "EvmSender";
 import Utils "Utils";
+import RestoreGuard "RestoreGuard";
 import LedgerReads "LedgerReads";
 import EvmUtils "EvmUtils";
 import Eip712 "Eip712";
@@ -127,19 +128,99 @@ module {
     };
   };
 
-  /// 2.22.0: whether an EVM close whose leg failed BEFORE anything was broadcast reopens the
-  /// session (#open) — only when no leg of this close moved funds (`nothingMoved`), and either
-  /// the payer asked for the close or the failure was refused before signing and clears without
-  /// the caller (EvmSender.sendCanWait): the busy single-flight send lock, or (2.23.2) a gas stop.
-  /// A timer-initiated close that fails for another reason stays #closing, so the 60 s sweep does
-  /// not re-drive a persistent failure every tick (S16/C1); before 2.22.0 that included the busy
-  /// lock, which parked an expired session with no tx to reconcile. The send that set a gas stop
-  /// never reaches this rule: it was signed, and a provider may have accepted it, so the close
-  /// parks that leg with its hash (EvmSender.gasRefusedTxHash). A gas-stopped chain is re-driven
-  /// with no outcall or signature (the stop refuses first), and the session closes by itself once
-  /// the stop ends or is lifted.
-  public func reopenAfterUnsentLeg(wasExpired : Bool, nothingMoved : Bool, err : Text) : Bool {
-    nothingMoved and (not wasExpired or EvmSender.sendCanWait(err));
+  /// How often the expiry sweep tries an EVM close that keeps failing with nothing sent (a nonce or
+  /// fee read, a rejected signature, too few cycles): at its next CLOSE_ATTEMPTS ticks, then once an
+  /// hour. Every try that gets as far as signing costs a threshold signature.
+  public let CLOSE_ATTEMPTS : Nat = 5;
+  public let CLOSE_RETRY_NANOS : Int = 3_600_000_000_000;
+
+  /// Whether the sweep tries such a close at `now`, after `failures` tries, the last one at `last`.
+  public func closeRetryDue(failures : Nat, last : Int, now : Int) : Bool {
+    failures < CLOSE_ATTEMPTS or now - last >= CLOSE_RETRY_NANOS;
+  };
+
+  /// Limits on opening EVM sessions; see Gateway.setEvmSessionLimits.
+  public type EvmOpenLimits = { reopenDelaySeconds : Nat; maxPerHour : ?Nat };
+  public let DEFAULT_EVM_OPEN_LIMITS : EvmOpenLimits = { reopenDelaySeconds = 600; maxPerHour = ?30 };
+  public let MAX_REOPEN_DELAY_SECONDS : Nat = 86_400;
+  public let MAX_EVM_OPENS_PER_HOUR : Nat = 10_000;
+
+  /// The state behind EvmOpenLimits: when sessions were opened in the last hour, and which paying
+  /// addresses closed one within the delay. Times are Unix seconds. Transient: an upgrade forgets it.
+  public class EvmOpenLimiter() {
+    var limits : EvmOpenLimits = DEFAULT_EVM_OPEN_LIMITS;
+    var opens : [Nat] = []; // oldest first
+    var closes : [(Text, Nat)] = []; // (address, when its close began), oldest first
+    let MAX_CLOSES : Nat = 10_000; // the oldest goes first
+
+    public func get() : EvmOpenLimits { limits };
+
+    public func set(l : EvmOpenLimits) : { #ok; #err : Text } {
+      if (l.reopenDelaySeconds > MAX_REOPEN_DELAY_SECONDS) {
+        return #err("reopenDelaySeconds must be at most " # Nat.toText(MAX_REOPEN_DELAY_SECONDS) # "; got " # Nat.toText(l.reopenDelaySeconds));
+      };
+      switch (l.maxPerHour) {
+        case (?n) {
+          if (n > MAX_EVM_OPENS_PER_HOUR) {
+            return #err("maxPerHour must be null or at most " # Nat.toText(MAX_EVM_OPENS_PER_HOUR) # "; got " # Nat.toText(n));
+          };
+        };
+        case (null) { opens := [] }; // nothing is counted without a limit, so a later one starts anew
+      };
+      limits := l;
+      #ok;
+    };
+
+    /// An address on its decoded bytes, so its spelling does not matter.
+    func key(address : Text) : Text { EvmUtils.bytesToHex(EvmUtils.hexToBytes(address)) };
+
+    /// Note that a session paid by `address` is being closed.
+    public func closing(address : Text, now : Nat) {
+      let k = key(address);
+      let recent = Array.filter<(Text, Nat)>(closes, func((a, at)) { a != k and at + limits.reopenDelaySeconds > now });
+      let kept = if (recent.size() < MAX_CLOSES) { recent } else { Array.subArray(recent, 1, recent.size() - 1 : Nat) };
+      closes := Array.append(kept, [(k, now)]);
+    };
+
+    /// When `address` may open again, if it still has to wait at `now`.
+    public func waitUntil(address : Text, now : Nat) : ?Nat {
+      let k = key(address);
+      for ((a, at) in closes.values()) {
+        if (a == k and at + limits.reopenDelaySeconds > now) { return ?(at + limits.reopenDelaySeconds) };
+      };
+      null;
+    };
+
+    /// Count one opening at `now`. #full(when the next place frees) when the hour's total is used up.
+    public func take(now : Nat) : { #ok; #full : ?Nat } {
+      let max = switch (limits.maxPerHour) { case (null) { return #ok }; case (?n) { n } };
+      opens := Array.filter<Nat>(opens, func(at) { at + 3_600 > now });
+      if (opens.size() >= max) {
+        // `max` may have been lowered since: a place frees when all but max - 1 have aged out.
+        return #full(if (max == 0) { null } else { ?(opens[opens.size() - max : Nat] + 3_600) });
+      };
+      opens := Array.append(opens, [now]);
+      #ok;
+    };
+
+    /// Give back a place taken at `at`: the deposit was not sent.
+    public func giveBack(at : Nat) {
+      var given = false;
+      opens := Array.filter<Nat>(opens, func(t) { if (t == at and not given) { given := true; false } else { true } });
+    };
+  };
+
+  /// The refusal while an address waits after a close.
+  public func reopenDelayText(until : Nat) : Text {
+    "This address closed a session a short while ago and can open its next one from " # Nat.toText(until) # " (Unix seconds). Nothing was charged; pay per request until then. The operator sets this wait (Gateway.setEvmSessionLimits).";
+  };
+
+  /// The refusal once the hour's total is used up.
+  public func opensFullText(from : ?Nat) : Text {
+    (switch (from) {
+      case (?t) { "This canister has opened as many EVM sessions as it does in an hour; the next can be opened from " # Nat.toText(t) # " (Unix seconds). Nothing was charged; pay per request until then." };
+      case (null) { "This canister opens no EVM sessions. Nothing was charged; pay per request." };
+    }) # " The operator sets this limit (Gateway.setEvmSessionLimits).";
   };
 
   /// The refusal when the anonymous principal opens a session. Every caller without an identity is
@@ -227,6 +308,15 @@ module {
     var admitRateFn : () -> { #ok; #throttled } = func() : { #ok; #throttled } { #ok };
     /// Wire the global rate-limit gate for openEvmSession's signature check (injected by the Gateway).
     public func setAdmitRate(f : () -> { #ok; #throttled }) { admitRateFn := f };
+
+    /// Asked before money leaves the shared EVM balance (RestoreGuard). ICP closes and recoverEscrow
+    /// pay from the session's own escrow account, which cannot pay twice, so they do not ask.
+    public let restoreGuard = RestoreGuard.RestoreGuard(canisterPrincipal);
+
+    let evmOpenLimiter : EvmOpenLimiter = EvmOpenLimiter();
+    /// Set the limits on opening EVM sessions (Gateway.setEvmSessionLimits).
+    public func setEvmOpenLimits(l : EvmOpenLimits) : { #ok; #err : Text } { evmOpenLimiter.set(l) };
+    public func evmOpenLimits() : EvmOpenLimits { evmOpenLimiter.get() };
 
     // 2.27.0 (Gateway.setReadWaits): how long each ledger READ here (icrc1_fee, icrc1_balance_of)
     // may wait, in seconds; null waits for the answer. Transfers are never bounded. The fee read in
@@ -705,6 +795,17 @@ module {
         return #err(#policyDenied("The paying EVM address is blocked"));
       };
 
+      // One already broadcast skips this too: it opens nothing, and hears pending from the claim below.
+      switch (evmOpenLimiter.waitUntil(authz.from, nowSeconds)) {
+        case (?until) {
+          if (remembered == null) {
+            sessionOpenLocks.delete(caller);
+            return #err(#policyDenied(reopenDelayText(until)));
+          };
+        };
+        case (null) {};
+      };
+
       // Extract chain ID
       let chainId = switch (extractChainId(intent.network)) {
         case (?id) { id };
@@ -884,6 +985,18 @@ module {
         };
       };
 
+      // The hour's total (EvmOpenLimits), last of all, so that only an open about to be sent counts.
+      switch (evmOpenLimiter.take(nowSeconds)) {
+        case (#ok) {};
+        case (#full(from)) {
+          sender.inFlightPayers.release(payerKey);
+          sender.broadcastAuthorizations.release(authKey);
+          ignore evmEscrowManager.deallocate(sessionId);
+          sessionOpenLocks.delete(caller);
+          return #err(#policyDenied(opensFullText(from)));
+        };
+      };
+
       try {
         // 2.30.0: the fourth local `async` level below the caller's update
         // (Gateway.SESSION_OPEN_RESERVE_DEPTH).
@@ -910,6 +1023,7 @@ module {
           case (#ok(hash)) { hash };
           case (#err(msg)) {
             sender.broadcastAuthorizations.release(authKey); // nothing was broadcast
+            evmOpenLimiter.giveBack(nowSeconds);
             ignore evmEscrowManager.deallocate(sessionId); // H3: pre-broadcast failure — release reservation.
             sessionOpenLocks.delete(caller);
             return #err(#settlementFailed("EIP-3009 execution failed: " # msg));
@@ -1516,6 +1630,11 @@ module {
           sessions.entries(),
           func((_, s)) {
             if (s.status != #open) return false;
+            if (s.evmDeposit != null and restoreGuard.heldSince() != null) return false;
+            switch (unsentCloses.get(s.id)) {
+              case (?u) { if (not closeRetryDue(u.failures, u.last, now)) return false };
+              case (null) {};
+            };
 
             // Check max duration
             switch (s.maxDuration) {
@@ -1623,6 +1742,7 @@ module {
       s.status := #closed;
       s.lastActivityAt := Time.now(); // G1: funds may still be owed — a full GC window to recover them
       closeParkedTxs.delete(s.id);
+      unsentCloses.delete(s.id);
       if (s.deposited > s.consumed) { policy.releaseDaily(s.payer, s.spendDay, s.deposited - s.consumed) };
     };
 
@@ -1643,7 +1763,10 @@ module {
       switch (sessions.get(sessionId)) {
         case (null) { #err("Session not found") };
         case (?s) {
-          if (s.status != #closing) {
+          // While payouts are held after a restored snapshot (restoreGuard), also one that reads as
+          // unfinished: this is how a session already paid out is closed without paying it again.
+          let restored = restoreGuard.heldSince() != null and s.status != #closed;
+          if (s.status != #closing and not restored) {
             return #err("Session is not stuck in #closing (status: " # debug_show (s.status) # ")");
           };
           if (icpClosesInFlight.get(sessionId) != null or evmClosesInFlight.get(sessionId) != null) {
@@ -1828,6 +1951,10 @@ module {
       };
       switch (receipt) {
         case (#confirmed) {
+          switch (await* restoreGuard.refusal()) {
+            case (?why) { pendingEvmDeposits.put(txHash, dep); return #err(why) };
+            case (null) {};
+          };
           // Deposit mined into the shared pool — refund it to the payer's EVM address. A rejected
           // send may have broadcast the refund, so the entry is not restored (a retry could refund
           // twice); the answer and the canister log say so.
@@ -1935,6 +2062,19 @@ module {
 
     // ── EVM session close ──
 
+    // Timer closes that failed with nothing sent, for closeRetryDue: how many times, and when last.
+    // An entry goes with its session's close or record. Transient: an upgrade tries again at once.
+    let unsentCloses = HashMap.HashMap<Text, { failures : Nat; last : Int }>(4, Text.equal, Text.hash);
+
+    // Count such a failure and log it (the timer discards the result). Not one that was refused
+    // before any work and clears by itself (EvmSender.sendCanWait): that is tried every tick.
+    func noteUnsentClose(sessionId : Text, why : Text) {
+      if (EvmSender.sendCanWait(why)) { return };
+      let failures = (switch (unsentCloses.get(sessionId)) { case (?u) { u.failures }; case (null) { 0 } }) + 1;
+      unsentCloses.put(sessionId, { failures; last = Time.now() });
+      Debug.print("ic402 session " # sessionId # ": expiry close failed (" # why # "); nothing was sent and the session is open again. The sweep tries again " # (if (failures < CLOSE_ATTEMPTS) { "at its next tick." } else { "in an hour; a controller can close it sooner." }));
+    };
+
     // A close leg that was signed but refused for lack of gas (EvmSender.gasRefusedTxHash): two
     // providers refused it, but a third may have accepted it, so it is maybe sent. The session stays
     // #closing with the leg parked under its signed hash, for reconcileSession (confirm-only).
@@ -1973,11 +2113,14 @@ module {
       let sender = switch (evmSenderSource()) {
         case (?s) { s };
         case (null) {
-          // S16/C1: leave #closing (set above) — do NOT revert to #open, which the 60s expiry
-          // timer would re-select and retry every tick. Park for recovery instead.
-          return #settlementFailed("EVM sender not configured (ecdsaKeyName missing)");
+          // Nothing was sent: open again, as for a leg that sent nothing, for when the key is back.
+          let why = "EVM sender not configured (ecdsaKeyName missing)";
+          session.status := #open;
+          if (wasExpired) { noteUnsentClose(session.id, why) };
+          return #settlementFailed(why # ": nothing was sent, and the session is open again");
         };
       };
+      evmOpenLimiter.closing(deposit.payerEvmAddress, Int.abs(Time.now() / 1_000_000_000));
 
       // Settle consumed amount to recipient.
       // B2: confirm the transfer mined (status==1) before treating it as settled — a mempool
@@ -1992,13 +2135,26 @@ module {
         case (?self) { EvmUtils.addressesEqual(self, session.recipient) };
         case (null) { false };
       };
+      let refunded = Utils.satSub(session.deposited, session.consumed);
+      if ((session.consumed > 0 and not settlesToSelf) or refunded > 0) {
+        switch (await* restoreGuard.refusal()) {
+          case (?why) {
+            session.status := #open;
+            return #settlementFailed("EVM close: " # why # " The session is open again.");
+          };
+          case (null) {};
+        };
+      };
       if (session.consumed > 0 and not settlesToSelf) {
         // A rejected send call is not "nothing sent": the sender may have broadcast before it.
         let settled = try {
           await sender.sendErc20TransferConfirmed(
             deposit.chainId, deposit.tokenAddress, session.recipient, session.consumed, 4,
           );
-        } catch (e) { return parkRejectedLeg(session.id, #Settle, Error.message(e)) };
+        } catch (e) {
+          if (not Utils.rejectedBeforeExecution(Error.code(e))) { return parkRejectedLeg(session.id, #Settle, Error.message(e)) };
+          #err(EvmSender.notStartedText(Error.message(e)));
+        };
         switch (settled) {
           case (#confirmed(hash)) { settleTxHash := ?hash };
           case (#reverted(hash)) {
@@ -2018,33 +2174,27 @@ module {
               case (null) {};
             };
             // M10: pre-broadcast #err means NOTHING was broadcast for this session (safe to roll
-            // back — no funds moved, consumed unsettled). For a CLIENT-initiated close, restore
-            // #open so the session stays usable and the client can retry; otherwise a transient
-            // reject (e.g. a concurrent tx holding the EvmSender single-flight lock — the M10
-            // race) would strand it permanently in #closing with no retry path. For a
-            // timer-initiated (expired) close, keep #closing to avoid the 60s expiry timer
-            // re-driving a persistent failure every tick (S16/C1). 2.22.0: except the busy send
-            // lock, which clears by itself — reopened, the next tick retries (reopenAfterUnsentLeg);
-            // 2.23.2: and a gas stop's refusal (nothing signed), retried until the stop ends.
-            if (reopenAfterUnsentLeg(wasExpired, true, msg)) {
-              session.status := #open;
-              return #settlementFailed("EVM settle failed — nothing broadcast, session reopened (safe to retry): " # msg);
-            };
-            return #settlementFailed("EVM settle failed (session parked for recovery): " # msg);
+            // back — no funds moved, consumed unsettled): restore #open, so the payer can close
+            // again, and the expiry sweep tries again (at closeRetryDue's pace: noteUnsentClose).
+            session.status := #open;
+            if (wasExpired) { noteUnsentClose(session.id, msg) };
+            return #settlementFailed("EVM settle failed — nothing broadcast, session reopened (safe to retry): " # msg);
           };
         };
       };
 
       // Refund remainder to payer (no ledger fees to subtract for EVM — gas is in ETH)
       var refundTxHash : ?Text = null;
-      let refunded = Utils.satSub(session.deposited, session.consumed);
 
       if (refunded > 0) {
         let refundResult = try {
           await sender.sendErc20TransferConfirmed(
             deposit.chainId, deposit.tokenAddress, deposit.payerEvmAddress, refunded, 4,
           );
-        } catch (e) { return parkRejectedLeg(session.id, #Refund, Error.message(e)) };
+        } catch (e) {
+          if (not Utils.rejectedBeforeExecution(Error.code(e))) { return parkRejectedLeg(session.id, #Refund, Error.message(e)) };
+          #err(EvmSender.notStartedText(Error.message(e)));
+        };
         switch (refundResult) {
           case (#confirmed(hash)) { refundTxHash := ?hash };
           case (#reverted(hash)) {
@@ -2068,13 +2218,13 @@ module {
             };
             // M10: refund failed pre-broadcast (nothing broadcast). If settle ran and confirmed
             // (settleTxHash set), we must NOT reopen — a retry would re-settle consumed; park in
-            // #closing. If settle was SKIPPED (consumed == 0, nothing moved at all), a
-            // client-initiated close can safely reopen to #open and retry (a timer close too, when
-            // the failure clears without it: reopenAfterUnsentLeg).
-            if (reopenAfterUnsentLeg(wasExpired, settleTxHash == null, msg)) {
+            // #closing. If settle was SKIPPED, nothing moved at all: reopen, as on the settle leg.
+            if (settleTxHash == null) {
               session.status := #open;
+              if (wasExpired) { noteUnsentClose(session.id, msg) };
               return #settlementFailed("EVM refund failed — nothing broadcast, session reopened (safe to retry): " # msg);
             };
+            Debug.print("ic402 session " # session.id # ": its settle was paid, its refund was not sent (" # msg # "); left #closing: forceResolveSession, then return the remainder with sweepEvm.");
             return #settlementFailed("EVM refund failed (settle succeeded, session left in #closing): " # msg);
           };
         };
@@ -2091,6 +2241,7 @@ module {
       // (ICP closes end in #closed too since 2.17.2: their failed second settle reopened them.)
       session.status := #closed;
       closeParkedTxs.delete(session.id); // close fully succeeded — clear any prior park
+      unsentCloses.delete(session.id);
 
       // M-9 (v2): Credit the unused deposit back against the daily limit.
       if (session.deposited > session.consumed) {

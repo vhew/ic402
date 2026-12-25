@@ -259,6 +259,20 @@ await suite("2.30.0: cyclesBelowFloorAt, the cycle floor on a balance the caller
   });
 });
 
+await suite("setFreezingReserve", func() : async () {
+  await test("is added to both floors, and can be taken away again", func() : async () {
+    // Mutation: either floor ignores it.
+    let g = gateway();
+    g.setFreezingReserve(1_000);
+    assert g.cyclesBelowFloorAt(500_000_000_999);
+    assert not g.cyclesBelowFloorAt(500_000_001_000);
+    assert g.evmPaymentBelowFloorAt(670_000_000_999, #settle);
+    assert not g.evmPaymentBelowFloorAt(670_000_001_000, #settle);
+    g.setFreezingReserve(0);
+    assert not g.cyclesBelowFloorAt(500_000_000_000);
+  });
+});
+
 await suite("2.30.0: evmPaymentBelowFloorAt, the floor that covers the EVM sender's reserve at its depth", func() : async () {
   await test("settle: 500B + 2 levels x 85B = 670B", func() : async () {
     // Mutations: one level, or the paths swapped; another hold; `<=`; `or` read as `and`.

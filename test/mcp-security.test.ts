@@ -7,6 +7,7 @@ import {
   probeChallenge,
   sendPaidRequest,
   readTextCapped,
+  readChunksCapped,
   shouldFetchRootKey,
 } from '../integrations/mcp/src/security';
 
@@ -262,6 +263,26 @@ describe('MCP SSRF: 2.22.0 gaps (I11)', () => {
         fetchImpl: async () => huge,
       }),
     ).rejects.toThrow(/limit/);
+  });
+});
+
+describe('readChunksCapped', () => {
+  // Fails on: no byte limit; a limit per chunk; reading on after the limit; or not unwrapping the opt.
+  it('joins the chunks and stops at the byte limit, however many chunks are announced', async () => {
+    const text = 'héllo'; // the two bytes of é come in different chunks
+    const bytes = new TextEncoder().encode(text);
+    const parts = [[bytes.slice(0, 2)], [bytes.slice(2)]];
+    expect(await readChunksCapped(async (i) => parts[i], 2)).toBe(text);
+    let reads = 0;
+    const four = async () => {
+      reads++;
+      return [new Uint8Array(4)];
+    };
+    expect((await readChunksCapped(four, 2, 8)).length).toBe(8);
+    reads = 0;
+    await expect(readChunksCapped(four, 10_000, 8)).rejects.toThrow(/limit/);
+    expect(reads).toBe(3);
+    await expect(readChunksCapped(async () => [], 1)).rejects.toThrow(/unavailable/);
   });
 });
 

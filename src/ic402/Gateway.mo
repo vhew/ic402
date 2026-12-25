@@ -291,6 +291,9 @@ module {
     var evmReadWait : ?Nat32 = null;
     var ledgerReadWait : ?Nat32 = null;
 
+    // Cycles the canister cannot spend, added to every cycle floor (setFreezingReserve). Transient.
+    var freezingReserve : Nat = 0;
+
     /// Move every EVM key in this gateway onto `derivationPath` — the outbound sender now,
     /// and the inbound recipient when `deriveEvmRecipient`/`…At` next derives it.
     ///
@@ -340,7 +343,7 @@ module {
       evmSenderInst := switch (config.ecdsaKeyName) {
         case (?keyName) {
           switch (EvmSender.EvmSenderAt(keyName, config.evmRpcCanister, derivationPath)) {
-            case (#ok(snd)) { snd.setReadWait(evmReadWait); ?snd };
+            case (#ok(snd)) { snd.setReadWait(evmReadWait); snd.setFreezingReserve(freezingReserve); ?snd };
             case (#err(e)) { return #err(e) };
           };
         };
@@ -487,7 +490,7 @@ module {
     /// up: then the router refuses a little early, rather than upgrading what the update refuses.
     /// For an EVM payment use evmPaymentBelowFloorAt instead: it also covers the sender's own
     /// reserve, which is read lower down.
-    public func cyclesBelowFloorAt(balance : Nat) : Bool { balance < FACILITATOR_MIN_CYCLES };
+    public func cyclesBelowFloorAt(balance : Nat) : Bool { balance < FACILITATOR_MIN_CYCLES + freezingReserve };
 
     /// 2.30.0: the floor for an EVM payment, judged on a balance you supply (as cyclesBelowFloorAt).
     /// True below the cycle floor, or below evmPaymentFloor(path).
@@ -507,12 +510,28 @@ module {
     ///   leg ties up 340-500B in flight). The refusal still comes before any signature or send.
     ///   Keep headroom above the floor if EVM payments run concurrently near it.
     public func evmPaymentBelowFloorAt(balance : Nat, path : { #settle; #sessionOpen }) : Bool {
-      cyclesBelowFloorAt(balance) or balance < evmPaymentFloor(path);
+      cyclesBelowFloorAt(balance) or balance < evmPaymentFloor(path) + freezingReserve;
     };
 
     /// 2.30.0: evmPaymentBelowFloorAt on this message's own balance: call it in the update.
     public func evmPaymentBelowFloor(path : { #settle; #sessionOpen }) : Bool {
       evmPaymentBelowFloorAt(Cycles.balance(), path);
+    };
+
+    /// Tell the cycle floors how many of the canister's cycles it cannot spend: every floor in this
+    /// gateway and its EVM sender is raised by `cycles`. Default 0.
+    ///
+    /// The IC freezes a canister before its balance reaches zero: it keeps enough to pay for its
+    /// storage over the freezing threshold (30 days by default). `Cycles.balance()` includes that
+    /// part, so without this a canister with much memory, or a long threshold, can pass a floor and
+    /// then fail to make the calls the floor is there for. Set it to `idle_cycles_burned_per_day` x
+    /// `freezing_threshold` / 86_400 (both from `canister_status`), rounded up for growth. At
+    /// 100 MB and 30 days that is about 32B on a 13-node subnet and can be left out; at 1 GB, or a
+    /// 180-day threshold, it is larger than the smaller floors.
+    /// Transient, like setReadWaits: call it at init and after every upgrade.
+    public func setFreezingReserve(cycles : Nat) {
+      freezingReserve := cycles;
+      switch (evmSenderInst) { case (?snd) { snd.setFreezingReserve(cycles) }; case (null) {} };
     };
 
     /// 2.23.1: lift every EVM payer cooldown. A payer whose sent inbound transfer reverted is refused
@@ -2316,7 +2335,7 @@ module {
 
     /// The hourly clean-up, run by the host instead (2.19.0): drops daily-spend entries from
     /// earlier days, rate-limit entries with no hit in the last 60 s, and revoked grants older
-    /// than 7 days. Synchronous, with no trap path. Removes at most 10,000 entries per map per
+    /// than 7 days. Synchronous. Removes at most 10,000 entries per map per
     /// call; `more` is true when that cap stopped it, so call again in a later message. The cap
     /// bounds removals, not the scan: a call can walk each whole map, so its instruction cost
     /// grows with the maps, like the hourly timer's. Run it often enough to keep them small.
@@ -2517,6 +2536,38 @@ module {
       };
     };
 
+    /// Limit how often EVM sessions are opened. Opening one and closing it unused costs the payer
+    /// nothing and the canister two transactions (the deposit and its refund: gas, two threshold
+    /// signatures), so without a limit a payer can spend the canister's money at will.
+    /// - `reopenDelaySeconds` (default 600, at most 86_400): how long a paying address waits after a
+    ///   close before it can open another. 0: no wait.
+    /// - `maxPerHour` (default ?30, at most 10_000): sessions opened in any 60 minutes, all payers
+    ///   together. null: no limit; ?0: no EVM sessions.
+    /// A refused open is #policyDenied and charges nothing; the payer can still pay per request. The
+    /// total is shared, so someone willing to keep that many deposits moving can use it up: raise
+    /// it, or have those payers pay per request. ICP sessions are not limited (their payer pays the
+    /// ledger's fees). Transient, like setReadWaits: call it at init and after every upgrade. On
+    /// #err nothing changes.
+    public func setEvmSessionLimits(l : SessionsMod.EvmOpenLimits) : { #ok; #err : Text } {
+      sessionsMgr.setEvmOpenLimits(l);
+    };
+
+    /// The limits setEvmSessionLimits set.
+    public func evmSessionLimits() : SessionsMod.EvmOpenLimits { sessionsMgr.evmOpenLimits() };
+
+    /// Whether the canister holds back EVM session payouts and deposit refunds, and why; null when
+    /// they go out. It holds them once it finds that a snapshot of it was loaded: its records are then
+    /// older than what it has paid, and paying from them pays twice. It looks before each payout by
+    /// itself (one management canister call, about 6M cycles); call this to look now, right after
+    /// loading one. While they are held, forceResolveSession also closes a session that reads as open.
+    /// docs/recovery-runbook.md has the steps. Controller-gate it at the consumer.
+    public func checkPayouts() : async ?Text { await* sessionsMgr.restoreGuard.refusal() };
+
+    /// Let held payouts go out again (checkPayouts), once the sessions already paid out are closed.
+    /// True when they were held. ServiceRegistry has its own. An upgrade within 30 days of the
+    /// load finds it again and holds again. Controller-gate it at the consumer.
+    public func resumePayouts() : Bool { sessionsMgr.restoreGuard.resume() };
+
     /// Whether setIcpOverHttp is on.
     public func icpOverHttpEnabled() : Bool { icpOverHttp };
 
@@ -2531,7 +2582,7 @@ module {
     /// GC-eligible (state assertion only — moves no funds). Controller-gate at the consumer.
     /// 2.22.0: refused while a close of the session is in flight; an ICP session forced records
     /// deposited − consumed as owed to the payer (see Sessions.forceResolveSession). For ICP, call
-    /// reconcileSession first.
+    /// reconcileSession first. While payouts are held (checkPayouts) it takes an open session too.
     public func forceResolveSession(sessionId : Text) : { #ok; #err : Text } {
       sessionsMgr.forceResolveSession(sessionId);
     };

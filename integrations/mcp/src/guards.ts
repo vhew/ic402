@@ -131,8 +131,9 @@ const DANGEROUS_TOOLS = new Set(['sign_typed_data', 'delete_content']);
 
 /**
  * SEC-3: state-changing ADMIN tools — registering/enabling services, claiming + submitting job
- * results, uploading content. They mutate canister state (and drive the value-moving job lifecycle),
- * so like the dangerous primitives they are now DEFAULT-DENIED and require an explicit operator
+ * results, uploading content, registering the agent on chain (the canister signs a transaction and
+ * pays its gas, which no spend cap counts). They mutate canister state (and drive the value-moving
+ * job lifecycle), so like the dangerous primitives they are now DEFAULT-DENIED and require an explicit operator
  * opt-in at startup. An in-band `confirm` flag alone is NOT sufficient — a prompt-injected LLM can
  * set it. (`delete_content` is already covered by DANGEROUS_TOOLS.)
  */
@@ -142,7 +143,29 @@ const ADMIN_TOOLS = new Set([
   'claim_job',
   'submit_job_result',
   'upload_content',
+  'register_agent',
 ]);
+
+/**
+ * Why a 402's recipient is not payable, or null. The server that asks for the payment writes it, and
+ * the proposal shows it to the model beside the instruction not to confirm: anything but an address
+ * is refused, and not repeated.
+ */
+export function recipientProblem(recipient: string): string | null {
+  return /^0x[0-9a-fA-F]{40}$/.test(recipient)
+    ? null
+    : 'The 402 asks to pay a recipient that is not an EVM address. Nothing was signed.';
+}
+
+/** The refusal for a tool the operator did not enable. */
+export function toolDisabledText(toolName: string): string {
+  return (
+    `Tool "${toolName}" is disabled by default: it is a dangerous primitive (raw EIP-712 ` +
+    `signing / destructive deletion) or a state-changing admin tool. An operator must ` +
+    `enable it explicitly at startup — IC402_MCP_ALLOW_DANGEROUS_TOOLS=1 (signing/delete) ` +
+    `or IC402_MCP_ALLOW_ADMIN_TOOLS=1 (service/job/upload/registration admin).`
+  );
+}
 
 export function isToolAllowed(
   toolName: string,

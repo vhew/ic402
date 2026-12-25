@@ -793,6 +793,9 @@ export function parseAgentRegisteredEvent(receipt: TransactionReceipt): bigint |
 
 // ── High-level workflows ──
 
+/** The most a registration may offer per unit of gas: 500 gwei. */
+const MAX_REGISTRATION_FEE_PER_GAS = 500_000_000_000n;
+
 /**
  * Full agent registration flow: get chain state → sign via canister → broadcast → poll.
  *
@@ -830,6 +833,13 @@ export async function registerAgent(
     ]);
   } catch (e) {
     throw classifyNetworkError(e);
+  }
+  // The RPC decides the fee the canister signs, and the transaction can cost up to it.
+  if (fees.maxFeePerGas > MAX_REGISTRATION_FEE_PER_GAS) {
+    throw new Ic402Error(
+      'config_error',
+      `The RPC reports a gas price that would allow ${fees.maxFeePerGas} wei per gas, over the ${MAX_REGISTRATION_FEE_PER_GAS} wei a registration may pay. Nothing was signed. Check the RPC, or register when gas is cheaper.`,
+    );
   }
 
   // 2. Sign via canister

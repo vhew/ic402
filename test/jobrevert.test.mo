@@ -17,6 +17,7 @@
 /// each icrc1_transfer for `hops` yields, so a test can act while the transfer is in flight, then
 /// answers #Ok or #Err as scripted. Each test names the mutation that turns it red.
 import ServiceRegistry "../src/ic402/ServiceRegistry";
+import RestoreGuard "../src/ic402/RestoreGuard";
 import Types "../src/ic402/Types";
 import Principal "mo:base/Principal";
 import Blob "mo:base/Blob";
@@ -63,6 +64,8 @@ func mk(specs : [(Text, Types.JobStatus, Int)]) : ServiceRegistry.ServiceRegistr
     canisterP,
     { recipient = { owner = canisterP; subaccount = null }; tokens = [{ ledger = Principal.fromActor(ledger); symbol = "TKN"; decimals = 6 }]; ledgerFee = 10 },
   );
+  // The interpreter has no management canister to ask whether a snapshot was loaded.
+  reg.restoreGuard.setHistorySource(func() : async* RestoreGuard.History { { total_num_changes = 0; recent_changes = [] } });
   reg.loadStable({
     services = [("svc-1", {
       id = "svc-1"; name = "s"; description = ""; serviceType = #Async; pricing = #Exact(990);

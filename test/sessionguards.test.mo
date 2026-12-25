@@ -14,6 +14,7 @@ import Policy "../src/ic402/Policy";
 import Escrow "../src/ic402/Escrow";
 import EvmEscrow "../src/ic402/EvmEscrow";
 import EvmSender "../src/ic402/EvmSender";
+import RestoreGuard "../src/ic402/RestoreGuard";
 import Principal "mo:base/Principal";
 import Blob "mo:base/Blob";
 import Text "mo:base/Text";
@@ -25,11 +26,14 @@ let payerP = Principal.fromText("rrkah-fqaaa-aaaaa-aaaaq-cai");
 let ledgerP = Principal.fromText("ryjl3-tyaaa-aaaaa-aaaba-cai"); // configured, never called here
 
 func mk(policy : Policy.Engine, sender : ?EvmSender.EvmSender) : Sessions.Sessions {
-  Sessions.Sessions(
+  let m = Sessions.Sessions(
     canisterP,
     { recipient = { owner = canisterP; subaccount = null }; tokens = [{ ledger = ledgerP; symbol = "TKN"; decimals = 8 }]; evmChains = []; evmRpcCanister = null; ecdsaKeyName = null; nonceExpirySeconds = null },
     policy, Escrow.EscrowManager(canisterP), EvmEscrow.EvmEscrowManager(), sender, { get = func() : ?Text { null } },
   );
+  // The interpreter has no management canister to ask whether a snapshot was loaded.
+  m.restoreGuard.setHistorySource(func() : async* RestoreGuard.History { { total_num_changes = 0; recent_changes = [] } });
+  m;
 };
 
 func stableSession(status : Types.SessionStatus, consumed : Nat, network : Text) : Types.StableSession = {

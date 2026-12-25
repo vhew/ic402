@@ -6,14 +6,16 @@
 ///    funds. Gateway.settleCore and Escrow.depositCore refuse it.
 /// 2. Two closes of one EVM session cannot both pass the re-close guard. The guard and the
 ///    `#closing` write now run in one message (closeEvmSessionInternal is inline), so the second
-///    close is refused. The test uses a session with no EVM sender configured: the close then
-///    stops right after writing `#closing`, which is all the guard needs.
+///    close is refused. In the test the first close waits for the canister's history, read before
+///    any send, and its stopped sender then refuses it.
 ///
 /// Each test names the mutation that turns it red.
 import Gateway "../src/ic402/Gateway";
 import Sessions "../src/ic402/Sessions";
 import Escrow "../src/ic402/Escrow";
 import EvmEscrow "../src/ic402/EvmEscrow";
+import EvmSender "../src/ic402/EvmSender";
+import RestoreGuard "../src/ic402/RestoreGuard";
 import Policy "../src/ic402/Policy";
 import Types "../src/ic402/Types";
 import Principal "mo:base/Principal";
@@ -91,10 +93,16 @@ await suite("2.21.1: two closes of one EVM session", func() : async () {
   await test("the second of two closes queued together is refused by the guard", func() : async () {
     // Mutation: run closeEvmSessionInternal as a self-call again (`async`/`await`) — both closes
     // pass the guard before either writes #closing.
+    let snd = EvmSender.EvmSender("k", null);
+    snd.stopSends("test");
     let m = Sessions.Sessions(
-      canisterP, config, Policy.Engine(), Escrow.EscrowManager(canisterP), EvmEscrow.EvmEscrowManager(), null,
+      canisterP, config, Policy.Engine(), Escrow.EscrowManager(canisterP), EvmEscrow.EvmEscrowManager(), ?snd,
       { get = func() : ?Text { ?"0x1111111111111111111111111111111111111111" } },
     );
+    m.restoreGuard.setHistorySource(func() : async* RestoreGuard.History {
+      await async {};
+      { total_num_changes = 0; recent_changes = [] };
+    });
     m.loadStable([{
       id = "sess-1"; payer = Principal.fromText(payer); payerPublicKey = Blob.fromArray([]); deposited = 50_000;
       consumed = 0; remaining = 50_000; voucherCount = 0; status = #open; openedAt = 0; lastActivityAt = 0;

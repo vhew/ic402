@@ -198,7 +198,7 @@ Booleans are true only for `"1"` or `"true"`; amounts are atomic-unit integer **
 | `IC402_MCP_AUTO_PAYMENT` | `autoPayment` | `false` | Allow paid endpoints to auto-approve/pay (still capped + confirm-gated). |
 | `IC402_MCP_ALLOW_SECURITY_CHANGES` | `allowSecurityChanges` | `false` | Let the LLM retune caps / `localDev` / `autoPayment` and change the canister / host / identity / ledger via `configure` (and a per-call `canisterId`). |
 | `IC402_MCP_ALLOW_DANGEROUS_TOOLS` | `allowDangerousTools` | `false` | Enable `sign_typed_data` and `delete_content`. |
-| `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | `false` | Enable the state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `upload_content`). |
+| `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | `false` | Enable the state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `upload_content`, `register_agent`). |
 | `ICP_IDENTITY_PEM` | `identityPem` | a temporary identity, lost at restart | Path to the signing identity PEM (loaded by `configure`). |
 | `IC402_MCP_LEDGER` | `ledger` | — | ICRC-2 ledger canister ID that ICP payments spend from (ckUSDC on mainnet: `xevnm-gaaaa-aaaar-qafnq-cai`). Required for them. The spend caps count this ledger's atomic units, so they mean dollars only for a 6-decimal dollar token such as ckUSDC. |
 
@@ -245,8 +245,8 @@ operator side (off by default, `IC402_MCP_ALLOW_ADMIN_TOOLS=1`), the same agent 
 just spend.
 
 **Establish an on-chain identity.** `register_agent` registers the canister as an ERC-8004 agent
-on Base (confirm-gated: it broadcasts a gas-spending transaction), making it discoverable to
-other agents. A generic `call` tool rounds things out for allowlisted getters
+on Base, making it discoverable to other agents. It broadcasts a transaction the canister pays gas
+for, so it is one of the admin tools above, and confirm-gated. A generic `call` tool rounds things out for allowlisted getters
 (`listServices`, `getJobStatus`, `getAgentCard`, …) — signing and admin methods are blocked there
 and routed to their dedicated, gated tools. One exception moves funds: `getContent` (and
 `getAssetContent` / `getExternalContent`) called *with* a PaymentSignature settles a payment from

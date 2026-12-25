@@ -17,6 +17,7 @@ import Policy "../src/ic402/Policy";
 import Escrow "../src/ic402/Escrow";
 import EvmEscrow "../src/ic402/EvmEscrow";
 import EvmSender "../src/ic402/EvmSender";
+import RestoreGuard "../src/ic402/RestoreGuard";
 import EvmSplits "../src/ic402/EvmSplits";
 import EvmSigner "../src/ic402/EvmSigner";
 import EvmRpc "../src/ic402/EvmRpc";
@@ -95,10 +96,13 @@ let intent : Types.SessionIntent = {
 let clientCfg : Types.SessionConfig = { maxDeposit = 5000; autoClose = false; idleTimeout = null };
 
 func mkSessions(sender : ?EvmSender.EvmSender) : Sessions.Sessions {
-  Sessions.Sessions(
+  let m = Sessions.Sessions(
     canisterP, config(null, null), Policy.Engine(), Escrow.EscrowManager(canisterP), EvmEscrow.EvmEscrowManager(),
     sender, { get = func() : ?Text { ?canisterEvm } },
   );
+  // The interpreter has no management canister to ask whether a snapshot was loaded.
+  m.restoreGuard.setHistorySource(func() : async* RestoreGuard.History { { total_num_changes = 0; recent_changes = [] } });
+  m;
 };
 
 func evmSession(id : Text, recipient : Text, deposited : Nat, consumed : Nat) : Types.StableSession = {
@@ -451,23 +455,11 @@ await suite("E10a: no settle leg to the canister's own address", func() : async 
   });
 });
 
-await suite("E5: a timer close blocked only by the busy send lock is retried", func() : async () {
+await suite("the failures a timer close and the job sweep wait out", func() : async () {
 
-  await test("reopenAfterUnsentLeg: the busy lock reopens an expired close; other errors park it", func() : async () {
-    // Mutation: reopenAfterUnsentLeg ignores the busy lock (`nothingMoved and not wasExpired`),
-    // or EvmSender.isSendBusy matches nothing.
-    assert Sessions.reopenAfterUnsentLeg(true, true, EvmSender.SEND_BUSY);
-    assert not Sessions.reopenAfterUnsentLeg(true, true, "EVM fee data unavailable — not broadcasting (retry later)");
-    assert Sessions.reopenAfterUnsentLeg(false, true, "anything");
-    assert not Sessions.reopenAfterUnsentLeg(false, false, EvmSender.SEND_BUSY); // a leg already moved funds
-    // 2.23.2: a gas stop's refusal (nothing signed) waits too, so an expired session is retried
-    // instead of parked with no tx. The failure that SET the stop was signed and may have been
-    // accepted by a provider, so it parks, as before, for the operator to check.
-    // Mutation: reopenAfterUnsentLeg or sendCanWait drops the stop, or adds the signed failure; a
-    // moved leg still parks; sendCanWait matches a marker inside caller-controlled text.
-    assert Sessions.reopenAfterUnsentLeg(true, true, EvmSender.gasStopText(8453, 600));
-    assert not Sessions.reopenAfterUnsentLeg(true, true, EvmSender.INSUFFICIENT_GAS # " — the canister's derived EVM address pays gas");
-    assert not Sessions.reopenAfterUnsentLeg(true, false, EvmSender.gasStopText(8453, 600));
+  await test("sendCanWait: the busy lock and a gas stop's refusal, not a failure that was tried", func() : async () {
+    // Mutation: sendCanWait drops the stop, adds a tried failure (those are retried at a slower
+    // pace), or matches a marker inside caller-controlled text.
     assert EvmSender.sendCanWait(EvmSender.SEND_BUSY) and EvmSender.sendCanWait(EvmSender.gasStopText(1, 2));
     assert not EvmSender.sendCanWait(EvmSender.FEE_DATA_UNAVAILABLE # " — not broadcasting (retry later)");
     assert not EvmSender.sendCanWait("Invalid recipient address (expected a 20-byte / 40-hex-char address): 0x" # EvmSender.GAS_STOP_PREFIX);
@@ -1156,8 +1148,6 @@ await suite("a sender stopped because the recipient is not its address", func() 
     // Mutation: sendCanWait drops SENDS_STOPPED_PREFIX, or matches it inside caller text.
     let stopped = EvmSender.SENDS_STOPPED_PREFIX # "why";
     assert EvmSender.sendCanWait(stopped);
-    assert Sessions.reopenAfterUnsentLeg(true, true, stopped);
-    assert not Sessions.reopenAfterUnsentLeg(true, false, stopped); // a leg already moved funds
     assert not EvmSender.sendCanWait("Invalid recipient address: 0x" # EvmSender.SENDS_STOPPED_PREFIX);
   });
 });

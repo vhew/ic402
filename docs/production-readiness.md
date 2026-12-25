@@ -160,7 +160,7 @@ line-by-line state.
   lower). The recovery side (`sweepEvm` / `forceResolveSession` / confirm-only reconcile) landed in
   v2.1.1, so a parked close is also recoverable.
 - [x] **SEC-3 — DONE (v2.2.2).** The state-changing MCP admin tools (`register_service`,
-  `enable_service`, `claim_job`, `submit_job_result`, `upload_content`) are now **DEFAULT-DENIED**,
+  `enable_service`, `claim_job`, `submit_job_result`, `upload_content`; since 2.33.0 `register_agent`) are **DEFAULT-DENIED**,
   gated by an operator startup flag `IC402_MCP_ALLOW_ADMIN_TOOLS` — the same pattern as the dangerous
   `sign_typed_data`/`delete_content` tools. An in-band `confirm` a prompt-injected LLM can set is no
   longer sufficient. (`guards.isToolAllowed` extended + unit-tested; the demo opts in explicitly.)

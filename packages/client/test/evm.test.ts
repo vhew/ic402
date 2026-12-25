@@ -853,7 +853,11 @@ describe('broadcastTransaction: a lost or refused broadcast is possibly sent', (
   let methods: string[] = [];
   const sends = () => methods.filter((m) => m === 'eth_sendRawTransaction').length;
 
-  const node = async (send: string, knowsTx: boolean): Promise<string> => {
+  const node = async (
+    send: string,
+    knowsTx: boolean,
+    baseFeePerGas = '0x3b9aca00',
+  ): Promise<string> => {
     methods = [];
     server = createServer((req, res) => {
       let body = '';
@@ -875,7 +879,7 @@ describe('broadcastTransaction: a lost or refused broadcast is possibly sent', (
           return reply({ result: knowsTx ? { hash: params[0], nonce: '0x1' } : null });
         }
         if (method === 'eth_getTransactionCount') return reply({ result: '0x1' });
-        return reply({ result: { number: '0x1', baseFeePerGas: '0x3b9aca00', transactions: [] } });
+        return reply({ result: { number: '0x1', baseFeePerGas, transactions: [] } });
       });
     });
     await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
@@ -940,6 +944,31 @@ describe('broadcastTransaction: a lost or refused broadcast is possibly sent', (
     const unknown = createEvmClient(8453, await node('other', false));
     const e = await broadcastTransaction(unknown, RAW).catch((x) => x);
     expect([e.kind, e.fundsMoved, e.retryable]).toEqual(['not_confirmed', true, false]);
+  });
+
+  // Fails on: no ceiling, or one checked against the base fee instead of what the canister would sign.
+  it('registerAgent signs nothing when the RPC reports a gas price over 500 gwei', async () => {
+    const register = async (baseFeePerGas: string) => {
+      const sign = vi.fn(async () => ({ ok: { rawTx: RAW, txHash: '0x' } }));
+      const client = new Ic402Client({
+        canisterId: 'aaaaa-aa',
+        actorFactory: () => ({
+          getEvmAddress: async () => '0x' + '22'.repeat(20),
+          signAgentRegistration: sign,
+        }),
+        identity: null,
+        network: 'eip155:8453',
+        evmRpcUrl: await node('lost', false, baseFeePerGas),
+      });
+      const error = await client.registerAgent().catch((x) => x);
+      server!.closeAllConnections();
+      server!.close();
+      return { error, signed: sign.mock.calls.length };
+    };
+    const over = await register('0x3a35294400'); // 250 gwei: 2 x that + the tip is over
+    expect(over.signed).toBe(0);
+    expect(over.error.message).toContain('Nothing was signed');
+    expect((await register('0x37e11d6000')).signed).toBe(1); // 240 gwei
   });
 
   // Fails on: a high-level send that broadcasts any other way than through broadcastTransaction.

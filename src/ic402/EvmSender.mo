@@ -7,6 +7,7 @@ import Types "Types";
 import EvmUtils "EvmUtils";
 import EvmRpc "EvmRpc";
 import EvmAddress "EvmAddress";
+import Utils "Utils";
 import Blob "mo:base/Blob";
 import Array "mo:base/Array";
 import Nat "mo:base/Nat";
@@ -642,6 +643,9 @@ module {
   public let FEE_DATA_UNAVAILABLE : Text = "EVM fee data unavailable";
   public let FAILED_BEFORE_BROADCAST : Text = "EVM tx failed before broadcast";
 
+  /// The #err of a send whose own call could not be started (a full queue, too few cycles to hold it).
+  public func notStartedText(why : Text) : Text { FAILED_BEFORE_BROADCAST # ": the call could not be started (" # why # ")" };
+
   /// 2.23.1: the refusal while the simulation budget is spent (see SimulationBudget). Transient:
   /// it contains "retry this same payment".
   public let SIMULATION_BUSY : Text = "The canister's budget for checking payments against the chain is spent for now (too many checks lately led to no send), so this one was not checked, signed or sent — retry this same payment in a minute.";
@@ -688,7 +692,7 @@ module {
   /// anything was signed and clears without its caller: the busy send lock (seconds), a gas stop
   /// (until the operator funds the address, or 10 minutes), or a stopped sender (SENDS_STOPPED_PREFIX,
   /// until an upgrade). A timer close reopens the session for
-  /// the next tick (Sessions.reopenAfterUnsentLeg), and the job sweep retries the payout uncounted,
+  /// the next tick without counting it (Sessions.noteUnsentClose), and the job sweep retries the payout uncounted,
   /// instead of parking or counting it. Not the failure that set the stop ("Insufficient ETH for
   /// gas"): that tx was signed, and a provider that already saw a top-up may have accepted it, so
   /// a close leg or a job payout parks it with its hash (`gasRefusedTxHash`) for a confirm-only
@@ -935,6 +939,21 @@ module {
     ?sorted[(sorted.size() - 1) / 2];
   };
 
+  /// robustBaseFee of `bases`, or null unless another provider's answer is within a factor of two of
+  /// it. One answer nobody confirms must not price a transaction: too low, and it is never mined, and
+  /// every later send of the account on that chain waits behind it (nothing here can replace it). A
+  /// factor of two is what feeFromBase's 2x covers.
+  public func agreedBaseFee(bases : [Nat]) : ?Nat {
+    switch (robustBaseFee(bases)) {
+      case (null) { null };
+      case (?base) {
+        var near = 0; // `base` itself included
+        for (b in bases.values()) { if (b <= 2 * base and base <= 2 * b) { near += 1 } };
+        if (near >= 2) { ?base } else { null };
+      };
+    };
+  };
+
   /// Build the EIP-3009 `transferWithAuthorization` calldata (selector 0xe3ee160e).
   /// Pure + module-scoped so the on-chain encoding is unit-testable WITHOUT a broadcast
   /// (that opacity is exactly what let the v-form bug reach mainnet).
@@ -1061,6 +1080,14 @@ module {
     /// which also bounds the ledger reads and survives a sender rebuild.
     public func setReadWait(w : ?Nat32) { readWait := w };
 
+    // Cycles this canister holds but cannot spend (Gateway.setFreezingReserve), added to every floor
+    // below. Transient: the Gateway applies it to every sender it builds.
+    var freezingReserve : Nat = 0;
+
+    /// Set the cycles every floor of this sender leaves out of account. Prefer
+    /// Gateway.setFreezingReserve, which also covers the gateway's own floors.
+    public func setFreezingReserve(cycles : Nat) { freezingReserve := cycles };
+
     /// Refuse every send from now on, before signing, with SENDS_STOPPED_PREFIX # `reason`.
     /// Gateway calls it when its recipient is not the address this sender signs from. There is no
     /// undo: an upgrade builds a new sender.
@@ -1164,11 +1191,6 @@ module {
         case (?until) { return #err(gasStopText(chainId, until)) };
         case (null) {};
       };
-      // Cycle floor (see MIN_BROADCAST_CYCLES): never broadcast a tx we can't afford to confirm.
-      // Pre-broadcast #err => no funds move and callers roll back safely.
-      if (Cycles.balance() < MIN_BROADCAST_CYCLES) {
-        return #err(LOW_CYCLES_TEXT);
-      };
       // M9: validate the destination address BEFORE taking the single-flight lock. addressToBytes
       // (used below to build the tx) asserts a 20-byte decode and TRAPS on a malformed address;
       // a trap after `txInProgress := true` (committed at the first await) would leave the lock
@@ -1180,6 +1202,12 @@ module {
       // H-1: Reject concurrent transactions to prevent nonce desync.
       if (txInProgress) {
         return #err(SEND_BUSY);
+      };
+      // Cycle floor (see MIN_BROADCAST_CYCLES): never broadcast a tx we can't afford to confirm.
+      // Pre-broadcast #err => no funds move and callers roll back safely. After the lock: the send
+      // that holds it also holds cycles, so the balance reads low until it is done.
+      if (Cycles.balance() < MIN_BROADCAST_CYCLES + freezingReserve) {
+        return #err(LOW_CYCLES_TEXT);
       };
       txInProgress := true;
       // B2: #err means the tx was definitely NOT broadcast (safe to roll back + retry);
@@ -1267,6 +1295,8 @@ module {
           await (with cycles = EvmRpc.RPC_CYCLES) evmRpc.eth_sendRawTransaction(services, rpcConfig(services), rawTxHex);
         } catch (e) {
           txInProgress := false;
+          // The call never ran (see Utils.rejectedBeforeExecution), so no provider saw the tx.
+          if (Utils.rejectedBeforeExecution(Error.code(e))) { return #err(notStartedText(Error.message(e))) };
           return #maybeSent({ txHash = broadcastTxHash; reason = "EVM send failed after dispatch (may have broadcast): " # Error.message(e) });
         };
         let outcome = classifySend(sendResult, broadcastTxHash);
@@ -1322,6 +1352,14 @@ module {
       result;
     };
 
+    // sendTransaction, with a call that could not be started told apart from one that failed: it
+    // never ran, so nothing was signed or sent.
+    func startSend(chainId : Nat, toAddress : Text, calldata : [Nat8], gasLimit : Nat) : async* { #ok : Text; #err : Text; #maybeSent : { txHash : Text; reason : Text } } {
+      try { await sendTransaction(chainId, toAddress, calldata, gasLimit) } catch (e) {
+        if (Utils.rejectedBeforeExecution(Error.code(e))) { #err(notStartedText(Error.message(e))) } else { throw e };
+      };
+    };
+
     /// Send an ERC-20 `transfer(address,uint256)` transaction.
     public func sendErc20Transfer(
       chainId : Nat,
@@ -1351,7 +1389,7 @@ module {
         ],
       );
       // 2.22.0: 100_000, was 65_000 — see EvmUtils.ERC20_TRANSFER_GAS.
-      await sendTransaction(chainId, tokenAddress, calldata, EvmUtils.ERC20_TRANSFER_GAS);
+      await* startSend(chainId, tokenAddress, calldata, EvmUtils.ERC20_TRANSFER_GAS);
     };
 
     /// Send an ERC-20 transfer AND confirm it mined (status==1) before returning a
@@ -1375,7 +1413,10 @@ module {
       amount : Nat,
       maxPolls : Nat,
     ) : async { #confirmed : Text; #reverted : Text; #pending : Text; #err : Text } {
-      switch (await sendErc20Transfer(chainId, tokenAddress, recipientAddress, amount)) {
+      let sent = try { await sendErc20Transfer(chainId, tokenAddress, recipientAddress, amount) } catch (e) {
+        if (Utils.rejectedBeforeExecution(Error.code(e))) { #err(notStartedText(Error.message(e))) } else { throw e };
+      };
+      switch (sent) {
         case (#err(msg)) { #err(msg) }; // definitely not broadcast — safe to roll back
         // H2: may have broadcast — never re-send. 2.22.0 (F1): poll the locally derived hash with
         // the same budget before parking, so a tx that did land (a NonceTooLow for this very tx,
@@ -1454,7 +1495,7 @@ module {
         case (null) {};
       };
       if (txInProgress) { return #err(INBOUND_SEND_BUSY) };
-      if (Cycles.balance() < MIN_INBOUND_CYCLES) { return #err(LOW_INBOUND_CYCLES) };
+      if (Cycles.balance() < MIN_INBOUND_CYCLES + freezingReserve) { return #err(LOW_INBOUND_CYCLES) };
       if (not simulationBudget.take(nowSeconds)) { return #err(SIMULATION_BUSY) };
       switch (simulationRefusal(await* simulate(chainId, tokenAddress, calldata), validAfter, nowSeconds)) {
         case (null) {};
@@ -1466,7 +1507,7 @@ module {
       // so an ambiguous broadcast cannot double-pay — but it MAY still mine, so the caller must keep
       // the tx hash to poll/reconcile it rather than stranding a hash-less #settlementFailed. Callers
       // (Gateway.settle, Sessions.openEvmSession) route the hash into confirmTransaction.
-      switch (await sendTransaction(chainId, tokenAddress, calldata, TRANSFER_WITH_AUTHORIZATION_GAS)) {
+      switch (await* startSend(chainId, tokenAddress, calldata, TRANSFER_WITH_AUTHORIZATION_GAS)) {
         case (#ok(h)) { simulationBudget.giveBack(); #ok(h) };
         // Not sent: the budget token stays spent. A failure that clears by itself asks the payer
         // to retry the same payment (2.23.1).
@@ -1498,8 +1539,8 @@ module {
     // different chain tips routinely disagree → #Inconsistent. Rather than park the
     // CLOSE on that (the prior behaviour), take the ROBUST (lower-median) base fee across providers
     // that returned data (SEC-2: NOT the max — one hostile/outlier provider reporting an extreme fee
-    // would otherwise make the gas reservation unpayable and grief-park every close). Still return
-    // null only when NO provider produced a base fee — preserving the genuine-unavailable retry path.
+    // would otherwise make the gas reservation unpayable and grief-park every close). Null when no
+    // two answers support each other (agreedBaseFee): the send is refused before signing, and retried.
     func getFeeData(evmRpc : EvmRpc.EvmRpcCanister, services : EvmRpc.RpcServices) : async ?(Nat, Nat) {
       try {
         let result = await* readFeeHistory(
@@ -1530,9 +1571,9 @@ module {
                 case (#Err(_)) {}; // this provider errored — skip
               };
             };
-            switch (robustBaseFee(Buffer.toArray(buf))) {
+            switch (agreedBaseFee(Buffer.toArray(buf))) {
               case (?b) { ?feeFromBase(b) };
-              case null { null }; // every provider errored / had no data
+              case null { null }; // fewer than two providers answered, or they are far apart
             };
           };
           // #Consistent(#Err _): all providers agree fee data is unavailable.
@@ -1567,7 +1608,7 @@ module {
       var last : { #confirmed; #reverted; #pending; #err : Text } = #pending;
       label poll while (attempts < maxPolls) {
         attempts += 1;
-        if (Cycles.balance() < MIN_CONFIRM_CYCLES) {
+        if (Cycles.balance() < MIN_CONFIRM_CYCLES + freezingReserve) {
           return #err("Insufficient cycles to poll the receipt — transaction status unknown (it may still mine). Top up the canister, then re-poll with the same tx hash; never re-broadcast on this outcome.");
         };
         let result = try {

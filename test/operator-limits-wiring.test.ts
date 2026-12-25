@@ -63,9 +63,9 @@ describe('2.27.0: read waits reach every read site', () => {
     expect(src('EvmRpc.mo')).not.toMatch(/\bawait\b/);
   });
 
-  it('a sender rebuilt by setEvmDerivationPath gets the EVM wait', () => {
+  it('a sender rebuilt by setEvmDerivationPath gets the EVM wait and the freezing reserve', () => {
     expect(src('Gateway.mo')).toMatch(
-      /case \(#ok\(snd\)\) \{ snd\.setReadWait\(evmReadWait\); \?snd \}/,
+      /case \(#ok\(snd\)\) \{ snd\.setReadWait\(evmReadWait\); snd\.setFreezingReserve\(freezingReserve\); \?snd \}/,
     );
   });
 
@@ -89,8 +89,19 @@ describe('2.27.0: read waits reach every read site', () => {
 
   it('transfers are never bounded', () => {
     for (const f of ['Gateway.mo', 'Sessions.mo', 'Escrow.mo', 'ServiceRegistry.mo']) {
-      expect(src(f)).not.toMatch(BOUNDED_CALL);
+      // The one bounded call that is not a read: the proof verifier, which moves nothing.
+      const s = src(f).replace(
+        'await (with timeout = VERIFIER_WAIT_SECONDS) verifier.verify_groth16(',
+        '',
+      );
+      expect(s).not.toMatch(BOUNDED_CALL);
     }
+  });
+
+  it('the proof verifier is waited for at most 300 seconds', () => {
+    const s = src('ServiceRegistry.mo');
+    expect(s).toMatch(/let VERIFIER_WAIT_SECONDS\b[^=]*= 300;/);
+    expect(s).toMatch(/await \(with timeout = VERIFIER_WAIT_SECONDS\) verifier\.verify_groth16\(/);
   });
 });
 

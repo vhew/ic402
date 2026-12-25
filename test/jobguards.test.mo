@@ -21,6 +21,7 @@
 /// ended is a submit time ten seconds in the past, an expired job has expiresAt = -1.
 /// Each test names the mutation that turns it red.
 import ServiceRegistry "../src/ic402/ServiceRegistry";
+import RestoreGuard "../src/ic402/RestoreGuard";
 import Types "../src/ic402/Types";
 import Principal "mo:base/Principal";
 import Blob "mo:base/Blob";
@@ -102,6 +103,8 @@ func mk(services : [(Text, Types.ServiceDefinition)], jobs : [(Text, Types.Job)]
     canisterP,
     { recipient = { owner = canisterP; subaccount = null }; tokens = [{ ledger = Principal.fromActor(ledger); symbol = "TKN"; decimals = 6 }]; ledgerFee = 10 },
   );
+  // The interpreter has no management canister to ask whether a snapshot was loaded.
+  reg.restoreGuard.setHistorySource(func() : async* RestoreGuard.History { { total_num_changes = 0; recent_changes = [] } });
   reg.loadStable({ services; jobs; serviceCounter = 0; jobCounter = jobs.size(); evmRails = null; operatorPayouts = null });
   reg;
 };
