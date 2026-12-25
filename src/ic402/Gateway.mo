@@ -2419,8 +2419,8 @@ module {
 
     /// Start recurring timers: close expired/idle sessions every 60s (then GC closed sessions
     /// older than 24h), and hourly GC of daily-spend, rate-limit, and revoked-grant state.
-    /// Also one-shot: auto-initializes the HMAC seed from raw_rand (2.22.0: retried a few times
-    /// on failure; grantsReady() says when it is set), and derives the canister's EVM address via
+    /// Also one-shot: auto-initializes the HMAC seed from raw_rand (tried
+    /// until it works; grantsReady() says when it is set), and derives the canister's EVM address via
     /// tECDSA when config.ecdsaKeyName is set.
     /// Must be called from actor context (requires <system> capability). A consumer that does
     /// not call this must schedule closeExpiredSessions()/GC itself, or sessions never expire
@@ -2879,7 +2879,7 @@ module {
     };
 
     /// 2.22.0: whether issueGrant can issue (the HMAC seed is set). startTimers seeds it from
-    /// raw_rand shortly after install, retrying a failed call a few times; loadStable restores it.
+    /// raw_rand shortly after install, trying until it works; loadStable restores it.
     /// Check it BEFORE settling a payment you will answer with a grant: issueGrant traps while it
     /// is false, and a trap after the settle leaves the payer charged with nothing delivered.
     public func grantsReady() : Bool { grants.grantsReady() };

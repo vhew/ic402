@@ -414,6 +414,10 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     }
     // A freshly installed example derives its EVM address by a timer; until then it takes no payment.
     await until(async () => (await full.gatewayRecipient()).length === 1);
+    // The snapshot test of an earlier run stays in the canister's history, and a reinstall holds
+    // payouts for it, as it should.
+    await example.checkPayouts();
+    await example.resumePayouts();
   });
 
   // Skip-enforcement: this suite needs the example RE-POINTED at the mock (a plain
