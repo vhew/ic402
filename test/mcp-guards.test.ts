@@ -475,7 +475,8 @@ describe('MCP server (index.ts over an in-memory transport)', () => {
   const paidService = (answer: unknown, price = 10_100n) =>
     vi.fn(async (_id: string, _params: number[], sig: unknown[]) => {
       if (sig.length === 0) {
-        return { paymentRequired: [{ amount: price, nonce: new Uint8Array(32).fill(1) }] };
+        const nonce = new Uint8Array(32).fill(1);
+        return { paymentRequired: [{ network: 'icp:1', token: CKUSDC, amount: price, nonce }] };
       }
       if (answer instanceof Error) throw answer;
       return answer;

@@ -99,11 +99,22 @@ export interface Ic402ClientConfig {
 export interface SessionHandle {
   id: string;
   deposited: bigint;
+  /** What the canister is known to have counted. After a call that threw it may be one call behind,
+   *  until the next call finds out. */
   consumed: bigint;
   remaining: bigint;
+  /** Each call pays costPerCall once. One that throws (a lost reply) may have been paid. */
   call(method: string, args: unknown[]): Promise<unknown>;
   callForContent(method: string, args: unknown[]): Promise<ContentDelivery>;
+  /** Settle what was consumed and refund the rest. A refusal is an Ic402Error with the canister's
+   *  answer as `detail`. */
   close(): Promise<PaymentReceipt>;
+  /**
+   * After a close whose refund failed (the canister then says the remainder is recoverable via
+   * recoverEscrow): move it from the session's escrow back to the payer. Answers the ledger block.
+   * The canister pays at most what it recorded as owed; `amount` asks for less. ICP sessions only.
+   */
+  recoverEscrow(amount?: bigint): Promise<bigint>;
 }
 
 /**
@@ -172,6 +183,78 @@ function requireIcpNetwork(network: string): void {
       `Automatic payment is ICP only, but the network is ${network} — refused before approving; nothing was paid. Set config.network to an ICP network, or attach an EVM PaymentSignature yourself.`,
     );
   }
+}
+
+/** `text` as a principal, or null: a session's token may also be a symbol. */
+function principalOrNull(text: unknown): Principal | null {
+  try {
+    return Principal.fromText(String(text));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The paymentRequired entry that automatic payment pays: the one on `network` in the token of
+ * `ledger`. A canister lists one entry per rail in its own order, so the first may be in another
+ * token, whose amount approved on `ledger` is another sum of money.
+ */
+function requirementToPay(
+  raw: unknown,
+  network: string,
+  ledger: string,
+): { amount: bigint; nonce: unknown } {
+  type Requirement = { network?: unknown; token?: unknown; amount: bigint; nonce: unknown };
+  // Candid `vec PaymentRequirement` decodes to an array; a bare record is tolerated.
+  const offered = (Array.isArray(raw) ? raw : [raw]) as Array<Requirement | null | undefined>;
+  if (offered.length === 0 || offered.some((o) => typeof o?.amount !== 'bigint')) {
+    throw notSentError('unknown', `Malformed paymentRequired response: ${safeStringify(raw)}`);
+  }
+  const match = offered.find((o) => o!.network === network && o!.token === ledger);
+  if (!match) {
+    const offers = offered.map((o) => `${o!.network} in ${o!.token}`).join(', ');
+    throw notSentError(
+      'no_match',
+      `The canister asks for no payment on ${network} in ledger ${ledger} — refused before approving; nothing was paid. It takes: ${offers.slice(0, 500)}. Set config.network and config.ledger to one it takes.`,
+    );
+  }
+  return match;
+}
+
+/** Answers that say a voucher is not newer than the last one the canister took. */
+const STALE_VOUCHER = /invalidSequence|not strictly increasing/i;
+
+/** A recovery amount above any deposit: the canister pays what it recorded as owed and no more. */
+const ALL_OWED = 2n ** 64n - 1n;
+
+/** Close a session as the payer whose actor this is. */
+async function closeSessionOn(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  actor: any,
+  sessionId: string,
+): Promise<PaymentReceipt> {
+  const result = await actor.endSession(sessionId);
+  if ('ok' in result) return result.ok;
+  const text = safeStringify(result);
+  throw new Ic402Error(
+    'settlement_failed',
+    `Failed to close session: ${text}`,
+    result,
+    // The recipient may have been paid, or was and only the refund failed (recoverEscrow).
+    'settlementPending' in result || text.includes('session marked #closed'),
+  );
+}
+
+/** Recover a closed session's escrow as the payer whose actor this is. */
+async function recoverEscrowOn(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  actor: any,
+  sessionId: string,
+  amount: bigint = ALL_OWED,
+): Promise<bigint> {
+  const result = await actor.recoverEscrow(sessionId, amount);
+  if ('ok' in result) return result.ok;
+  throw new Ic402Error('settlement_failed', `Failed to recover escrow: ${result.err}`, result);
 }
 
 /** The most chunks fetchContent reads for one delivery: a count over it is refused before any call. */
@@ -281,28 +364,19 @@ export class Ic402Client {
         );
       }
 
-      // H5: every ic402 402 endpoint returns `vec PaymentRequirement` (Candid → a JS array),
-      // NOT a bare record. Reading `.amount` off the array yields `undefined`, and
-      // `undefined + 100_000n` throws "Cannot mix BigInt and other types" — crashing the
-      // documented auto-pay flow before any approve. Normalize to a single requirement,
-      // tolerating a bare record for older/mocked callers (matches submitServiceRequest).
-      const requirementRaw = result.paymentRequired;
-      const requirement = unwrapOpt<{ amount: bigint; nonce: unknown }>(requirementRaw);
-      if (!requirement || typeof requirement.amount !== 'bigint') {
-        throw notSentError(
-          'unknown',
-          `Malformed paymentRequired response: ${safeStringify(requirementRaw)}`,
-        );
-      }
       requireIcpNetwork(this.config.network);
-      checkCeiling(requirement.amount, options?.maxAmount);
-
       if (!this.config.ledger || !this.config.ledgerActorFactory) {
         throw notSentError(
           'config_error',
           'Auto-approval requires ledger and ledgerActorFactory in config',
         );
       }
+      const requirement = requirementToPay(
+        result.paymentRequired,
+        this.config.network,
+        this.config.ledger,
+      );
+      checkCeiling(requirement.amount, options?.maxAmount);
 
       // ICRC-2 approve: allow the target canister to spend exactly amount + fee (approvalFor)
       const ledgerActor = this.config.ledgerActorFactory(this.config.ledger);
@@ -437,6 +511,14 @@ export class Ic402Client {
     // ICRC-2 approve deposit amount (ICP sessions only: beside an EVM deposit it would stand as a
     // second one)
     if (!isEvm && this.config.autoPayment && this.config.ledger && this.config.ledgerActorFactory) {
+      // As requirementToPay: the deposit counts units of the token the session names.
+      const token = principalOrNull(intent.token);
+      if (token && token.toText() !== this.config.ledger) {
+        throw notSentError(
+          'no_match',
+          `The canister takes the deposit in ledger ${token.toText()}, not in ${this.config.ledger} (config.ledger) — refused before approving or opening; nothing was paid.`,
+        );
+      }
       const ledgerActor = this.config.ledgerActorFactory(this.config.ledger);
       // Approve what the canister pulls, min(suggestedDeposit, maxDeposit) (Sessions.openSession),
       // not the cap: any excess would stand as an allowance an HTTP settle could spend.
@@ -518,11 +600,67 @@ export class Ic402Client {
     const state: SessionState = result.ok;
     let sequence = 0n;
     let consumed = 0n;
+    // The newest voucher sent without an answer (the call threw): the canister may have taken it.
+    let unansweredSequence = 0n;
     // M-7: bind the verifying canister's principal into every voucher signature.
     // M-7: bind to the canister the session was actually opened on (the resolved
     // `cid`, which honors the per-call canisterId override) — not config.canisterId,
     // or vouchers would bind to the wrong canister and be rejected on the override path.
     const canisterIdText = cid;
+
+    const paidCall = async (method: string, callArgs: unknown[]): Promise<unknown> => {
+      // costPerCall is a Candid `opt nat`, decoded as [bigint] or []; without one, 1 unit.
+      const cost = unwrapOptNat(intent.costPerCall, 1n);
+      for (;;) {
+        // C8: compute the next cumulative/sequence locally and COMMIT them only after the
+        // canister accepts the voucher. Previously these were incremented before the await,
+        // so a transient failure (throw) or an error variant left consumed/sequence advanced,
+        // desyncing every subsequent voucher (cumulative too high, sequence gap) and bricking
+        // the session — the canister rejects all further vouchers as #invalidSequence.
+        const nextConsumed = consumed + cost;
+        const nextSequence = sequence + 1n;
+        const accepted = () => {
+          if (nextSequence <= sequence) return; // an overlapping call got here first
+          consumed = nextConsumed;
+          sequence = nextSequence;
+        };
+
+        const voucher: Voucher = {
+          sessionId: state.id,
+          cumulativeAmount: nextConsumed,
+          sequence: nextSequence,
+          signature: new Uint8Array(
+            await signVoucher(signer, canisterIdText, state.id, nextConsumed, nextSequence),
+          ),
+        };
+
+        let callResult;
+        try {
+          callResult = await sessionActor[method](voucher, ...callArgs);
+        } catch (e) {
+          // Not advanced: the canister takes one voucher per sequence number, so the next call sends
+          // this number again and pays once, whether or not this one arrived.
+          if (nextSequence > unansweredSequence) unansweredSequence = nextSequence;
+          throw e;
+        }
+        if (callResult && typeof callResult === 'object' && 'error' in callResult) {
+          const refusal = callResult.error;
+          const text = typeof refusal === 'string' ? refusal : safeStringify(refusal);
+          if (nextSequence <= unansweredSequence && STALE_VOUCHER.test(text)) {
+            // The unanswered voucher did arrive, and paid for its own call. This one was refused, so
+            // it paid nothing: count the earlier one and send this call with the next voucher.
+            accepted();
+            continue;
+          }
+          throw new Error(text);
+        }
+        accepted();
+        if (callResult && typeof callResult === 'object' && 'ok' in callResult) {
+          return callResult.ok;
+        }
+        return callResult;
+      }
+    };
 
     const handle: SessionHandle = {
       id: state.id,
@@ -533,93 +671,33 @@ export class Ic402Client {
       get remaining() {
         return state.deposited - consumed;
       },
-
-      async call(method: string, callArgs: unknown[]): Promise<unknown> {
-        // Calculate new cumulative amount (costPerCall from intent, or 1 unit)
-        // costPerCall is opt nat — Candid decodes as [bigint] or []
-        const cost = unwrapOptNat(intent.costPerCall, 1n);
-        // C8: compute the next cumulative/sequence locally and COMMIT them only after the
-        // canister accepts the voucher. Previously these were incremented before the await,
-        // so a transient failure (throw) or an error variant left consumed/sequence advanced,
-        // desyncing every subsequent voucher (cumulative too high, sequence gap) and bricking
-        // the session — the canister rejects all further vouchers as #invalidSequence.
-        const nextConsumed = consumed + cost;
-        const nextSequence = sequence + 1n;
-
-        // Sign voucher
-        let signature: Uint8Array = new Uint8Array(64);
-        if (signer) {
-          signature = new Uint8Array(
-            await signVoucher(signer, canisterIdText, state.id, nextConsumed, nextSequence),
-          );
-        }
-
-        const voucher: Voucher = {
-          sessionId: state.id,
-          cumulativeAmount: nextConsumed,
-          sequence: nextSequence,
-          signature,
-        };
-
-        const callResult = await sessionActor[method](voucher, ...callArgs);
-        if (callResult && typeof callResult === 'object' && 'error' in callResult) {
-          throw new Error(callResult.error);
-        }
-        // Success — advance local accounting only now.
-        consumed = nextConsumed;
-        sequence = nextSequence;
-        if (callResult && typeof callResult === 'object' && 'ok' in callResult) {
-          return callResult.ok;
-        }
-        return callResult;
-      },
-
-      async callForContent(method: string, callArgs: unknown[]): Promise<ContentDelivery> {
-        // costPerCall is a Candid `opt nat` → decodes to [bigint] (Some) or [] (None),
-        // ALWAYS an array, so `?? 1n` never fires and `consumed += array` would throw
-        // "Cannot mix BigInt and other types". Mirror the guard in call().
-        const cost = unwrapOptNat(intent.costPerCall, 1n);
-        // C8: commit cumulative/sequence only after the canister accepts the voucher
-        // (see call() above) so a failed content fetch does not brick the session.
-        const nextConsumed = consumed + cost;
-        const nextSequence = sequence + 1n;
-
-        let sig: Uint8Array = new Uint8Array(64);
-        if (signer) {
-          sig = new Uint8Array(
-            await signVoucher(signer, canisterIdText, state.id, nextConsumed, nextSequence),
-          );
-        }
-
-        const v: Voucher = {
-          sessionId: state.id,
-          cumulativeAmount: nextConsumed,
-          sequence: nextSequence,
-          signature: sig,
-        };
-
-        const callResult = await sessionActor[method](v, ...callArgs);
-        if (callResult && typeof callResult === 'object' && 'error' in callResult) {
-          throw new Error(callResult.error as string);
-        }
-        consumed = nextConsumed;
-        sequence = nextSequence;
-        if (callResult && typeof callResult === 'object' && 'ok' in callResult) {
-          return callResult.ok as ContentDelivery;
-        }
-        return callResult as ContentDelivery;
-      },
-
-      async close(): Promise<PaymentReceipt> {
-        const closeResult = await actor.endSession(state.id);
-        if ('ok' in closeResult) {
-          return closeResult.ok;
-        }
-        throw new Error(`Failed to close session: ${safeStringify(closeResult)}`);
-      },
+      call: paidCall,
+      callForContent: (method, callArgs) => paidCall(method, callArgs) as Promise<ContentDelivery>,
+      close: () => closeSessionOn(actor, state.id),
+      recoverEscrow: (amount) => recoverEscrowOn(actor, state.id, amount),
     };
 
     return handle;
+  }
+
+  /**
+   * Close a session by its id, without its SessionHandle (after a restart, for example): settles what
+   * was consumed and refunds the rest. The canister accepts it only from the session's payer.
+   */
+  async closeSession(sessionId: string, canisterId?: string): Promise<PaymentReceipt> {
+    return closeSessionOn(
+      this.config.actorFactory(canisterId ?? this.config.canisterId),
+      sessionId,
+    );
+  }
+
+  /** SessionHandle.recoverEscrow by session id, without the handle. */
+  async recoverEscrow(sessionId: string, amount?: bigint, canisterId?: string): Promise<bigint> {
+    return recoverEscrowOn(
+      this.config.actorFactory(canisterId ?? this.config.canisterId),
+      sessionId,
+      amount,
+    );
   }
 
   /**
@@ -939,15 +1017,13 @@ export class Ic402Client {
         throw notSentError('config_error', 'Auto-approval requires ledger and ledgerActorFactory');
       }
 
-      const req0 = unwrapOpt<{ amount: bigint; nonce: unknown }>(result.paymentRequired);
-      if (!req0 || typeof req0.amount !== 'bigint') {
-        throw notSentError(
-          'unknown',
-          `Malformed paymentRequired response: ${safeStringify(result.paymentRequired)}`,
-        );
-      }
-      const amount = req0.amount;
       requireIcpNetwork(this.config.network);
+      const requirement = requirementToPay(
+        result.paymentRequired,
+        this.config.network,
+        this.config.ledger,
+      );
+      const amount = requirement.amount;
       checkCeiling(amount, options?.maxAmount);
 
       // Approve exactly amount + fee (ICRC-2 transfer_from deducts the fee from the allowance)
@@ -970,7 +1046,7 @@ export class Ic402Client {
         );
       }
 
-      const nonce = toByteArray(req0.nonce ?? new Uint8Array(32));
+      const nonce = toByteArray(requirement.nonce ?? new Uint8Array(32));
       // Sender must be the caller's principal — derive from identity if available
       const sender = this.config.identity?.getPrincipal().toText() ?? '';
       const sig = {
