@@ -103,15 +103,19 @@ Notes:
   seconds on a 13-node subnet and have not measured it on mainnet. The public HTTP gateway gives up
   after 60 seconds (its default since December 2026) and answers 503, **while the canister carries on
   and charges the payer**. So:
-  - **Clients** allow more than 60 seconds (`@ic402/mcp` allows 120 to 300), and after a 503 or a
-    timeout send the **same request with the same payment header** again, never a new payment. The
-    library does not charge twice for it.
+  - **Clients** allow more than 60 seconds, and after a 503 or a timeout send the **same request with
+    the same payment header** again, never a new payment. The library does not charge twice for it. A
+    repeat that arrives while the first is still settling hears a 402 with `settlement_pending`: send
+    it again a little later. `@ic402/client` (`fetchX402`) and `@ic402/mcp` (`fetch_x402`) do this
+    after 5, 15 and 30 seconds. If there is still no answer, `fetchX402` returns the payment for
+    `resendX402`, and the next `fetch_x402` call for the same URL and chain sends it again.
   - **Your routes** must answer that repeat with what was bought. `gate.settledReceipt(sig)` returns
     the receipt when a repeat carries a payment this canister settled, with the server nonce it
     settled under. The example's `/content`, `/search` and `/service` use it (2.34.0) and bind it to the
-    URL that was paid for. It works while the canister remembers the payment: until an upgrade, or
-    until 10,000 later ones. A client that sent no server nonce hears `settlement_pending` with the
-    transaction instead, because everything else in its payment is public on chain.
+    URL that was paid for. It works for an hour after the payment settled, or until an upgrade or
+    10,000 later payments if that comes first. A client that sent no server nonce hears
+    `settlement_pending` with the transaction instead, because everything else in its payment is
+    public on chain.
   - Routes that take long payments seriously should offer the Candid method too, which has no such limit.
 - **Client generation matters:** ic402 speaks x402 **v2 only**. The stock npm client of the
   v1 generation (`x402-fetch@1.x` / `x402@1.x`) validates 402 bodies against the v1 schema

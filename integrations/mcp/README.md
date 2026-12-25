@@ -198,8 +198,14 @@ amount / recipient / asset / chain; for an ICP payment `asset` is the ledger it 
   requested chain, whatever else the server offers there. SSRF-guarded on the URL and every
   redirect hop (literal host + DNS), with a capped body read. The paid request waits as long as the
   requirement's `maxTimeoutSeconds` says, between 2 and 5 minutes, because a seller may settle on
-  chain before it answers. **Set your MCP client's own tool timeout above 5 minutes** (many default
-  to 60 s): a client that gives up first loses the answer to a payment that was made. A failure
+  chain before it answers. Within that time it sends the same payment again after 5, 15 and 30 s
+  while there is no verdict on it (no answer, HTTP 502/503/504, `settlement_pending` or
+  `settlement_retry`). **Set your MCP client's own tool timeout above 5 minutes** (many default
+  to 60 s). After a failure, or when the client gave up first, **call `fetch_x402` again with the same
+  `url` and `chainId`**: it sends the same payment again, with or without `confirm`, and nothing new is
+  signed, counted or confirmed. The server remembers a payment until its content was handed over, until
+  the seller refused it after it expired, or for an hour, and only in memory: a restart forgets it, and
+  the next call then proposes a new payment. With 100 such payments open it signs no more. A failure
   after the paid request is sent (network error, the time limit, an oversized body, a non-402
   status) is reported with `fundsMoved`: the payment may have settled, so do not pay again. A 402
   answer to the paid request is never retryable, and the error says until when the signed payment

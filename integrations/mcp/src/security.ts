@@ -11,6 +11,7 @@
  */
 
 import { lookup as dnsLookup } from 'node:dns/promises';
+import { sendX402Payment, type X402Payment, type X402PaymentResult } from '@ic402/client';
 
 export interface SsrfOptions {
   /** Allow http://localhost / 127.0.0.1 targets (local development only). */
@@ -338,16 +339,6 @@ export async function probeChallenge(
   return { status: 402, ok: false, body: '', paymentJson };
 }
 
-/**
- * 2.22.0: the outcome of the PAID x402 request. `possiblyPaid` is any failure once the request
- * carrying the signed payment header was attempted — a network error, the timeout, a refused
- * redirect hop, an oversized or unreadable body: the server may have settled the authorization, so
- * the caller must not offer a retry (that would sign a second one).
- */
-export type PaidRequestOutcome =
-  | { kind: 'response'; status: number; ok: boolean; body: string }
-  | { kind: 'possiblyPaid'; error: unknown };
-
 const MIN_PAID_TIMEOUT_S = 120;
 const MAX_PAID_TIMEOUT_S = 300;
 
@@ -369,24 +360,28 @@ export function paidRequestTimeoutMs(rawRequirement: string | undefined): number
   return Math.min(Math.max(seconds, MIN_PAID_TIMEOUT_S), MAX_PAID_TIMEOUT_S) * 1000;
 }
 
-/** Send the paid request through safeFetch (time limit, capped body); never throws. */
+/**
+ * Send a signed payment through safeFetch (capped body), again while there is no verdict on it
+ * (sendX402Payment), for at most `timeoutMs` in all. Never throws.
+ */
 export async function sendPaidRequest(
   raw: string,
-  headers: Record<string, string>,
+  payment: X402Payment,
   opts: SafeFetchOptions,
   timeoutMs: number,
-): Promise<PaidRequestOutcome> {
+): Promise<X402PaymentResult> {
   const controller = new AbortController();
   const timeout = setTimeout(
     () => controller.abort(new Error(`no answer within ${timeoutMs / 1000} s`)),
     timeoutMs,
   );
+  const { signal } = controller;
+  const send = async (headers: Record<string, string>) => {
+    const resp = await safeFetch(raw, { headers, signal }, opts);
+    return { status: resp.status, body: await readTextCapped(resp) };
+  };
   try {
-    const resp = await safeFetch(raw, { headers, signal: controller.signal }, opts);
-    const body = await readTextCapped(resp);
-    return { kind: 'response', status: resp.status, ok: resp.ok, body };
-  } catch (error) {
-    return { kind: 'possiblyPaid', error };
+    return await sendX402Payment(payment, send, { signal });
   } finally {
     clearTimeout(timeout);
   }

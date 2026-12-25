@@ -58,6 +58,8 @@ export {
   applyVerbatimAccepted,
   probeX402,
   fetchX402,
+  resendX402,
+  sendX402Payment,
   createEvmClient,
   getEvmNonce,
   getFeeData,
@@ -71,5 +73,8 @@ export type {
   PaymentOption,
   FetchX402Result,
   ProbeResult,
+  X402Payment,
   X402PaymentLimits,
+  X402PaymentResult,
+  X402ResendOptions,
 } from './evm.js';

@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { inspect } from 'node:util';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { keccak256 } from 'viem';
 import { Ic402Client } from '../src/client.js';
@@ -12,11 +13,14 @@ import {
   isSettlementRetryBody,
   settlementError402,
   fetchX402,
+  resendX402,
+  sendX402Payment,
   createEvmClient,
   broadcastTransaction,
   X402_USDC_BY_CHAIN,
   type X402PaymentLimits,
 } from '../src/evm.js';
+import type { SignedAuthorization } from '../src/types.js';
 
 // The default RPC per chain is a third-party endpoint compiled into the published client, and no
 // test or CI job contacts one. Two of them (Ethereum mainnet and Sepolia) were dead for months
@@ -641,7 +645,8 @@ describe('fetchX402 (function form): failures after the paid request is sent', (
       .mockImplementation(async () =>
         ++n === 1 ? new Response(challenge, { status: 402 }) : answer(),
       );
-    return fetchX402('https://example.com/paid', 84532, sign, undefined, { maxAmount: 100n });
+    const limits = { maxAmount: 100n, resendAfterMs: [] };
+    return fetchX402('https://example.com/paid', 84532, sign, undefined, limits);
   };
 
   // Fails on: the paid-request catch classifying the error as a (retryable) network error, the
@@ -708,7 +713,10 @@ describe('fetchX402 signs only within the caller limits', () => {
         signature: '0x',
       },
     }));
-    const result = await fetchX402('https://api.example/x', chainId, sign, undefined, limits);
+    const result = await fetchX402('https://api.example/x', chainId, sign, undefined, {
+      resendAfterMs: [],
+      ...limits,
+    });
     return { result, sign, requests: () => requests };
   };
   const expectRefused = ({ result, sign, requests }: Awaited<ReturnType<typeof pay>>) => {
@@ -840,6 +848,180 @@ describe('fetchX402 signs only within the caller limits', () => {
       }
       expect(signed).toBe(1);
     }
+  });
+});
+
+// The answer to a payment can be lost while the payment goes through: the public HTTP gateway waits 60 s
+// for a canister, and an EVM settle can take longer. The same signed payment is then sent again.
+describe('a payment without a verdict is sent again', () => {
+  type Answer = 'drop' | { status: number; body?: unknown };
+  const pending = { status: 402, body: { errorReason: 'settlement_pending' } };
+  const retry = { status: 402, body: { errorReason: 'settlement_retry' } };
+  const refused = { status: 402, body: { errorReason: 'invalid_transaction_state' } };
+  const content = { status: 200, body: 'content' };
+  const init = { method: 'POST', body: 'question', headers: { 'x-mine': '1' } };
+  let server: Server | undefined;
+  afterEach(async () => {
+    vi.useRealTimers();
+    server?.closeAllConnections();
+    await new Promise((r) => (server ? server.close(r) : r(undefined)));
+    server = undefined;
+  });
+
+  /** A seller on loopback: a request with no payment gets the challenge, each paid one the next answer. */
+  const buy = async (answers: Answer[], resendAfterMs = [1, 1, 1]) => {
+    const requests: Array<{ payment?: string; signature?: string; rest: unknown[] }> = [];
+    server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        const header = (name: string) => req.headers[name] as string | undefined;
+        const payment = header('x-payment');
+        const rest = [req.method, req.url, header('x-mine'), body];
+        requests.push({ payment, signature: header('payment-signature'), rest });
+        const answer = payment ? answers.shift()! : { status: 402, body: challenge };
+        if (answer === 'drop') return void req.socket.destroy();
+        res.statusCode = answer.status;
+        const text = answer.body ?? '';
+        res.end(typeof text === 'string' ? text : JSON.stringify(text));
+      });
+    });
+    const challenge = {
+      accepts: [
+        {
+          network: 'eip155:8453',
+          payTo: '0x' + '11'.repeat(20),
+          amount: '100',
+          asset: X402_USDC_BY_CHAIN[8453],
+          extra: { ic402Nonce: 'ab12' },
+        },
+      ],
+    };
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/item?id=1`;
+    const sign = vi.fn(async () => ({
+      header: btoa(JSON.stringify({ n: sign.mock.calls.length })),
+      paidAmount: 100n,
+      authorization: { validBefore: 1_766_000_000n } as SignedAuthorization['authorization'],
+    }));
+    const limits = { maxAmount: 100n, resendAfterMs };
+    const result = await fetchX402(url, 8453, sign, init, limits);
+    return { url, sign, result, paid: () => requests.filter((r) => r.payment), requests };
+  };
+  const failure = (result: Awaited<ReturnType<typeof fetchX402>>) => {
+    if (result.status !== 'error') throw new Error(`expected an error, got ${result.status}`);
+    expect(result.error.retryable).toBe(false);
+    expect(result.error.paymentNotSent).toBe(false);
+    return result;
+  };
+
+  // Fails on: any of these answers taken as the end, a second signature, or another request than the
+  // one that was paid for (its method, body, headers and payment, byte for byte).
+  it('with the same header, until the content comes', async () => {
+    const cases: Answer[][] = [
+      [{ status: 503 }, content],
+      [{ status: 502 }, { status: 504 }, content],
+      ['drop', content],
+      [pending, content],
+      [retry, pending, 'drop', content],
+    ];
+    for (const answers of cases) {
+      const sends = answers.length;
+      const { result, sign, paid } = await buy(answers);
+      expect(result).toEqual({ status: 'ok', code: 200, body: 'content', paidAmount: 100n });
+      expect(sign).toHaveBeenCalledOnce();
+      expect(paid()).toHaveLength(sends);
+      for (const request of paid()) {
+        expect(request).toEqual(paid()[0]);
+        expect(request.signature).toBe(request.payment);
+        expect(request.rest).toEqual(['POST', '/item?id=1', '1', 'question']);
+      }
+      // What an ic402 canister knows a repeat by.
+      expect(JSON.parse(atob(paid()[0]!.payment!)).ic402Nonce).toBe('ab12');
+      server!.close();
+    }
+  });
+
+  // Fails on: sending for ever, or an error that leaves the caller nothing to go on with but a new
+  // payment.
+  it('then hands the payment to the caller, who can send it again without a signature', async () => {
+    const lost: Answer[] = [{ status: 503 }, pending, 'drop', { status: 503 }];
+    const { url, result, sign, paid } = await buy([...lost, { status: 503 }, content]);
+    const { error, payment } = failure(result);
+    expect(paid()).toHaveLength(4);
+    expect(error.fundsMoved).toBe(true);
+    expect(payment).toEqual({
+      header: paid()[0]!.payment,
+      paidAmount: 100n,
+      validBefore: 1_766_000_000n,
+      possiblyPaid: true,
+    });
+    // The header is a means of payment: not in the error, which callers log.
+    expect(inspect(error, { depth: null })).toContain('503');
+    expect(inspect(error, { depth: null })).not.toContain(payment!.header);
+
+    const again = await resendX402(url, payment!, init, { resendAfterMs: [1] });
+    expect(again).toMatchObject({ status: 'ok', body: 'content', paidAmount: 100n });
+    expect(sign).toHaveBeenCalledOnce();
+    expect(paid()).toHaveLength(6);
+    expect(new Set(paid().map((r) => JSON.stringify(r))).size).toBe(1);
+  });
+
+  // Fails on: fundsMoved taken from the last answer only. A payment an earlier send had charged hears
+  // "already used", or a fresh challenge from a seller that does not know it.
+  it('stays possibly paid when a later send is refused', async () => {
+    for (const refusal of [refused, { status: 402, body: { accepts: [] } }]) {
+      const { url, result, paid } = await buy([{ status: 503 }, refusal, refusal]);
+      const { error, payment } = failure(result);
+      expect(paid()).toHaveLength(2); // a refusal is a verdict: not sent again
+      expect(error).toMatchObject({ kind: 'settlement_failed', fundsMoved: true });
+      expect(error.message).toContain('may have been charged');
+      // And across calls: what the first one could not tell, the next one's refusal does not settle.
+      const next = failure(await resendX402(url, payment!, init));
+      expect(next.error.fundsMoved).toBe(true);
+      expect(next.payment!.possiblyPaid).toBe(true);
+      server!.close();
+    }
+  });
+
+  // Fails on: every failure reported as possibly paid, or other statuses sent again.
+  it('a first refusal and other statuses keep their meaning, and are not sent again', async () => {
+    for (const [answers, fundsMoved, sends] of [
+      [[refused], false, 1],
+      [[retry, refused], false, 2],
+      [[{ status: 500 }], true, 1],
+      [[{ status: 404 }], true, 1],
+    ] as Array<[Answer[], boolean, number]>) {
+      const { result, paid } = await buy(answers);
+      expect(failure(result).error.fundsMoved).toBe(fundsMoved);
+      expect(paid()).toHaveLength(sends);
+      server!.close();
+    }
+  });
+
+  // Fails on: other pauses than documented, or a caller's abort that does not end them.
+  it('after 5, 15 and 30 s, or until the caller gives up', async () => {
+    vi.useFakeTimers();
+    const payment = { header: 'h', paidAmount: 1n, possiblyPaid: false };
+    const start = Date.now();
+    const at: number[] = [];
+    const send = async () => {
+      at.push((Date.now() - start) / 1000);
+      return { status: 503, body: '' };
+    };
+    const all = sendX402Payment(payment, send);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await all).status).toBe('error');
+    expect(at).toEqual([0, 5, 20, 50]);
+
+    at.length = 0;
+    const caller = new AbortController();
+    const stopped = sendX402Payment(payment, send, { signal: caller.signal });
+    await vi.advanceTimersByTimeAsync(1_000);
+    caller.abort();
+    expect((await stopped).status).toBe('error');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(at).toHaveLength(1);
   });
 });
 

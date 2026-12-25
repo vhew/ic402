@@ -39,6 +39,7 @@ import {
   type FetchX402Result,
   type Ic402ErrorKind,
   type X402PaymentLimits,
+  type X402ResendOptions,
 } from './evm.js';
 
 export interface SessionPreferences {
@@ -816,7 +817,11 @@ export class Ic402Client {
    * 1. Client probes the URL → gets 402 with payment requirements
    * 2. Client checks them against `maxAmount`, `asset` and `payTo`
    * 3. Client calls canister signX402Payment → gets signed EIP-3009 header
-   * 4. Client retries the URL with the signed X-Payment header
+   * 4. Client retries the URL with the signed X-Payment header, and sends the same header again
+   *    after 5, 15 and 30 s (`resendAfterMs`) while there is no verdict on the payment
+   *
+   * An error after step 3 carries the signed payment as `payment`. Go on with
+   * `resendX402(url, payment, init)`: calling this again would sign a second payment.
    *
    * The server writes the requirements, so a 402 is refused, with nothing signed, unless the caller
    * gave `maxAmount`. It pays only in the chain's USDC unless `asset` names another token.
@@ -826,7 +831,7 @@ export class Ic402Client {
    */
   async fetchX402(
     url: string,
-    options?: { init?: RequestInit; chainId?: number } & X402PaymentLimits,
+    options?: { init?: RequestInit; chainId?: number } & X402PaymentLimits & X402ResendOptions,
   ): Promise<FetchX402Result> {
     const { init, chainId, ...limits } = options ?? {};
     const cid = chainId ?? this.tryExtractChainId();

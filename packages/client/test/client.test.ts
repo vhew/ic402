@@ -766,7 +766,8 @@ describe('Ic402Client', () => {
           .mockImplementation(async () =>
             ++n === 1 ? new Response(challenge, { status: 402 }) : answer(),
           );
-        const r = await client.fetchX402('https://example.com/paid', { maxAmount: 100n });
+        const options = { maxAmount: 100n, resendAfterMs: [] };
+        const r = await client.fetchX402('https://example.com/paid', options);
         expect(r.status).toBe('error');
         if (r.status === 'error') {
           expect(r.error.fundsMoved).toBe(true);
