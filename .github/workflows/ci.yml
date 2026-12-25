@@ -50,7 +50,10 @@ jobs:
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
           mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
-      - run: mops install
+      # --locked: a plain `mops install` rewrites a mops.lock that disagrees with mops.toml and
+      # exits 0, so a manifest change with a forgotten lock update would pass every gate and the
+      # release job would resolve afresh. With --locked that is a failure. Same in the jobs below.
+      - run: mops install --locked
       - run: mops test
 
   # Guard the library's stable types: a breaking change to any Stable*State (which would brick a
@@ -64,7 +67,7 @@ jobs:
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
           mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
-      - run: mops install
+      - run: mops install --locked
       - run: ./scripts/check-stable-compat.sh
       - run: ./scripts/check-stable-compat.sh --self-test
 
@@ -81,7 +84,7 @@ jobs:
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
           mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
-      - run: mops install
+      - run: mops install --locked
       - run: ./scripts/check-candid-mirrors.sh
       - run: ./scripts/check-candid-mirrors.sh --self-test
 
@@ -174,7 +177,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: mops install
+      - run: mops install --locked
       - run: bash scripts/build-example.sh /tmp/example.wasm
       # The check must still refuse what it exists to refuse on this moc and binaryen: the same
       # module optimized without --disable-compact-imports, and a function over the budget.
@@ -332,7 +335,7 @@ jobs:
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
           mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
-      - run: mops install
+      - run: mops install --locked
       - run: bash scripts/gen-did.sh
       - name: Fail if example.did is stale (run scripts/gen-did.sh and commit)
         run: git diff --exit-code example/example.did
