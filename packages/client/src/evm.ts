@@ -177,12 +177,15 @@ const CHAIN_ALIASES: Record<number, string> = {
   421614: 'arbitrum-sepolia',
 };
 
-// Default public RPCs per chain (free, no API key required)
+// Default public RPCs per chain (free, no API key required). These are unauthenticated
+// third-party endpoints, and nothing in CI contacts them: a production caller should pass its own
+// `evmRpcUrl`. RELEASING.md probes them before each release, and test/evm.test.ts pins the table
+// so that an edit here is deliberate.
 const DEFAULT_RPC: Record<number, string> = {
   8453: 'https://mainnet.base.org',
   84532: 'https://sepolia.base.org',
-  1: 'https://eth.llamarpc.com',
-  11155111: 'https://rpc.sepolia.org',
+  1: 'https://ethereum-rpc.publicnode.com',
+  11155111: 'https://ethereum-sepolia-rpc.publicnode.com',
   43114: 'https://api.avax.network/ext/bc/C/rpc',
   43113: 'https://api.avax-test.network/ext/bc/C/rpc',
   10: 'https://mainnet.optimism.io',

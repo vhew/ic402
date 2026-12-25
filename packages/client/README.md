@@ -100,7 +100,7 @@ Submit the signed authorization either in an x402 `X-PAYMENT` header (HTTP rail)
 | `sessions?` | `SessionPreferences` | Default session preferences. |
 | `ledger?` | `string` | Ledger canister id for ICRC-2 auto-approval. |
 | `ledgerActorFactory?` | `(ledgerCanisterId: string) => any` | Required for ICP auto-payment. |
-| `evmRpcUrl?` | `string` | Custom EVM RPC; defaults to a public RPC per chain. |
+| `evmRpcUrl?` | `string` | Custom EVM RPC. The default is an unauthenticated public endpoint per chain, with no availability promise: set your own in production. |
 | `approvalFeeBuffer?` | `bigint` | When set, used as the ledger fee instead of querying `icrc1_fee()`. ICRC-2 approvals are exactly `amount + fee` and expire after 5 minutes (a ledger actor without `icrc1_fee` uses `100_000n`). |
 
 Approvals replace the allowance, so two payments from one identity in flight at once may fail with `InsufficientAllowance` — never a double payment; retry the one that failed. The payment `sender` must be the principal the `actorFactory`'s agent calls with: Candid paths refuse a mismatch (`Gateway.settleFrom`).

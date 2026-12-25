@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`@ic402/client`: the default RPC for Ethereum mainnet and for Sepolia had stopped answering.**
+  `https://eth.llamarpc.com` returns HTTP 525 and `https://rpc.sepolia.org` returns 404 (probed
+  2026-12-24; upstream has reported both for a long time: dfinity/evm-rpc-canister#660,
+  wevm/viem#2715). With no `evmRpcUrl`, `sendErc20Transfer`, `sendEthTransfer` and
+  `registerAgent` on those two chains failed at their first read, before anything was signed.
+  The defaults are now `https://ethereum-rpc.publicnode.com` and
+  `https://ethereum-sepolia-rpc.publicnode.com`. The other eight defaults answered and are
+  unchanged, and a caller that passes `evmRpcUrl` sees no change. `@ic402/mcp`'s
+  `register_agent` uses the same table when `rpcUrl` is omitted.
+  - The defaults are unauthenticated third-party endpoints with no availability promise. Set
+    your own `evmRpcUrl` in production.
+  - A no-network test now pins the table, and `scripts/probe-default-rpcs.mjs`, in the
+    pre-release checklist, asks each endpoint for its chain id. Nothing contacted them before.
+
 ## v2.30.0 — 2026-12-04
 
 Minor. Two additions, requested by EngramX: the cycle floor can be judged on a balance the caller
