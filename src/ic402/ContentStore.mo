@@ -124,16 +124,32 @@ module {
     /// Call once from actor context (requires <system>). Idempotent: does nothing
     /// if the key was already seeded (incl. restored from stable state on upgrade).
     /// 2.34.0: tried again when raw_rand fails (see contentReady), as the gateway's grant seed is.
+    /// 2.34.1: a start replaces the timer of an earlier one.
     public func startTimers<system>() {
+      stopTimers();
       if (seedInitialized) { return };
-      seedWithRetries<system>(0);
+      seedWithRetries<system>(0, timerRun);
     };
 
-    func seedWithRetries<system>(attempt : Nat) {
-      ignore Timer.setTimer<system>(#seconds (Utils.retryDelaySeconds(attempt)), func() : async () {
-        if (seedInitialized) { return };
+    // As in Gateway: `timerRun` changes at every start and stop, so that a read which was out
+    // meanwhile does not arm its next try.
+    var seedTimer : ?Timer.TimerId = null;
+    var timerRun : Nat = 0;
+
+    /// 2.34.1: cancel the seeding timer, also when its raw_rand is out right now; the store arms none
+    /// until the next startTimers. For a host that stops its timers when it is low on cycles.
+    public func stopTimers() {
+      timerRun += 1;
+      switch (seedTimer) { case (?id) { Timer.cancelTimer(id); seedTimer := null }; case (null) {} };
+    };
+
+    func seedWithRetries<system>(attempt : Nat, run : Nat) {
+      seedTimer := ?Timer.setTimer<system>(#seconds (Utils.retryDelaySeconds(attempt)), func() : async () {
+        if (run != timerRun or seedInitialized) { return };
         let ic : actor { raw_rand : () -> async Blob } = actor "aaaaa-aa";
-        try { ignore initExternalSeed(await ic.raw_rand()) } catch (_) { seedWithRetries<system>(attempt + 1) };
+        try { ignore initExternalSeed(await ic.raw_rand()) } catch (_) {
+          if (run == timerRun) { seedWithRetries<system>(attempt + 1, run) };
+        };
       });
     };
 

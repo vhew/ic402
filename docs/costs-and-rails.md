@@ -108,6 +108,12 @@ synchronous and removes at most 10,000 entries per map per call; `more = true` m
 Each call can scan each whole map, so a longer cadence means a bigger scan. `maintenanceTimerArmed()` reports which mode a gateway
 is in. An EngramX measurement put the hourly tick at 24 wakes and ~0.68B cycles a day per canister.
 
+**Since 2.34.1** a host that stops its timers when it is low on cycles calls `gate.stopTimers()` (and
+`stopTimers()` on a `ContentStore`), and starts them again with `startTimers` or `startTimersWith`.
+Cancelling timer ids yourself is not enough: a read of the random seed or of the EVM address that is out
+at that moment sets a new timer when it fails, and in 2.34.0 it goes on doing so at most an hour apart.
+A `ServiceRegistry` has no such retries; its sweep has no stop.
+
 **Since 2.17.5** "idle" includes finished state. Before, a `#closed` session (kept 24 h so the payer
 can still `recoverEscrow`) or a terminal job (kept 24 h before GC) counted as work, so every close
 kept the 60s sweep ticking for a day: ~1,440 ticks, measured by a consumer at ~3.4B cycles/hour

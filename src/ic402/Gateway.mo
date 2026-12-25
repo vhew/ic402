@@ -311,8 +311,13 @@ module {
     let escrowManager = Escrow.EscrowManager(selfPrincipal);
     let grants = GrantsMod.Grants(selfPrincipal);
     let evmEscrowMgr = EvmEscrow.EvmEscrowManager();
-    // The hourly clean-up's timer, when startTimers armed it (2.19.0: maintenanceTimerArmed).
+    // The timers the last start armed (startTimersWith): the hourly clean-up (2.19.0:
+    // maintenanceTimerArmed) and the two install steps. `timerRun` changes at every start and stop
+    // (2.34.1), so that a step whose management call was out meanwhile does not arm its next try.
     var maintenanceTimer : ?Timer.TimerId = null;
+    var seedTimer : ?Timer.TimerId = null;
+    var deriveTimer : ?Timer.TimerId = null;
+    var timerRun : Nat = 0;
     // The path every EVM key in this gateway derives under: the inbound recipient AND the
     // outbound sender. Transient by necessity — a consumer may not add a field to
     // Types.Config (its Stable*State types are structurally inlined into the consumer's own
@@ -2441,13 +2446,16 @@ module {
     /// the hourly recurring timer, which costs a wake (~28M cycles) every hour whatever it finds.
     /// The host then MUST call runMaintenance() itself: see the Gateway header for why and how
     /// often.
+    /// 2.34.1: a start replaces whatever an earlier one armed, also when the host cancelled those
+    /// timers by their ids.
     public func startTimersWith<system>(opts : { hourlyGc : Bool }) {
+      stopTimers();
       // Close expired sessions every 60 seconds, then GC stale entries. Armed unconditionally:
       // on upgrade a `persistent actor` re-runs its init body (where this call lives) BEFORE
       // postupgrade restores stable sessions, so gating the arm on "are there sessions?" would
       // leave exactly the canisters that DO have live sessions unswept. The first tick disarms
       // if there is nothing to do — at most one wasted tick per install/upgrade.
-      sessionsMgr.armExpiryTimer<system>();
+      sessionsMgr.startExpiryTimer<system>();
       // Garbage-collect stale policy data and revoked grants every hour
       if (opts.hourlyGc) {
         maintenanceTimer := ?Timer.recurringTimer<system>(#seconds 3600, func() : async () {
@@ -2462,15 +2470,31 @@ module {
       };
 
       // Auto-init HMAC seed from randomness on first deployment
-      seedGrants<system>(0);
+      seedGrants<system>(0, timerRun);
 
       // Auto-derive EVM address from tECDSA key if configured
       switch (config.ecdsaKeyName) {
         case (?keyName) {
-          deriveWithRetries<system>(keyName, 0);
+          deriveWithRetries<system>(keyName, 0, timerRun);
         };
         case (null) {};
       };
+    };
+
+    /// 2.34.1: cancel every timer of this gateway: the session sweep, the hourly clean-up and the two
+    /// install steps, also one whose management call is out right now. Until the next startTimers or
+    /// startTimersWith the gateway arms none, whatever is called or finishes meanwhile; open sessions
+    /// do not expire until then. For a host that stops its timers when it is low on cycles. What
+    /// already runs finishes.
+    public func stopTimers() {
+      timerRun += 1;
+      for (timer in [maintenanceTimer, seedTimer, deriveTimer].vals()) {
+        switch (timer) { case (?id) { Timer.cancelTimer(id) }; case (null) {} };
+      };
+      maintenanceTimer := null;
+      seedTimer := null;
+      deriveTimer := null;
+      sessionsMgr.stopExpiryTimer();
     };
 
     // The EVM address derive (or, for a restored address, the check that the path derives it), in a
@@ -2478,24 +2502,26 @@ module {
     // canister without an address, or its path unchecked, until the next upgrade. A path mismatch is
     // an answer, not a failure: deriveCurrent stops the sends and returns.
     // 2.18.1: inline, was two self-calls before the management call.
-    func deriveWithRetries<system>(keyName : Text, attempt : Nat) {
-      ignore Timer.setTimer<system>(#seconds (Utils.retryDelaySeconds(attempt)), func() : async () {
+    func deriveWithRetries<system>(keyName : Text, attempt : Nat, run : Nat) {
+      deriveTimer := ?Timer.setTimer<system>(#seconds (Utils.retryDelaySeconds(attempt)), func() : async () {
+        if (run != timerRun) return;
         try { await* deriveCurrent(keyName) } catch (e) {
+          if (run != timerRun) return;
           Debug.print("ic402: EVM address derive failed (" # Error.message(e) # "); trying again in " # Nat.toText(Utils.retryDelaySeconds(attempt + 1)) # " s");
-          deriveWithRetries<system>(keyName, attempt + 1);
+          deriveWithRetries<system>(keyName, attempt + 1, run);
         };
       });
     };
 
-    // The grant HMAC seed, from raw_rand in a one-shot timer, tried until it works (2.22.0; without
-    // an end since 2.34.0), since issueGrant traps until seeded (grantsReady). Already seeded
-    // (restored by loadStable on upgrade): no call at all.
-    func seedGrants<system>(attempt : Nat) {
-      ignore Timer.setTimer<system>(#seconds (Utils.retryDelaySeconds(attempt)), func() : async () {
-        if (grants.grantsReady()) return;
+    // The grant HMAC seed, from raw_rand in a one-shot timer, tried until it works or stopTimers is
+    // called (2.22.0; before 2.34.0 at most six times), since issueGrant traps until seeded
+    // (grantsReady). Already seeded (restored by loadStable on upgrade): no call at all.
+    func seedGrants<system>(attempt : Nat, run : Nat) {
+      seedTimer := ?Timer.setTimer<system>(#seconds (Utils.retryDelaySeconds(attempt)), func() : async () {
+        if (run != timerRun or grants.grantsReady()) return;
         let ic : actor { raw_rand : () -> async Blob } = actor "aaaaa-aa";
         try { ignore grants.initHmacSeed(await ic.raw_rand()); syncNonceSecret() } catch (_) {
-          seedGrants<system>(attempt + 1);
+          if (run == timerRun) { seedGrants<system>(attempt + 1, run) };
         };
       });
     };
@@ -2549,7 +2575,8 @@ module {
     };
 
     /// Arm the session-expiry sweep (idempotent). startTimers already does this; call it directly
-    /// only if you restore sessions into a Sessions instance you drive yourself.
+    /// only if you restore sessions into a Sessions instance you drive yourself. Does nothing between
+    /// stopTimers and the next start.
     public func armSessionExpiryTimer<system>() { sessionsMgr.armExpiryTimer<system>() };
 
     // ── Policy ──

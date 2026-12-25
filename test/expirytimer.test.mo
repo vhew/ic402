@@ -17,7 +17,8 @@
 /// cadence decision (exhaustive), each module's work predicate against real state, and the fact
 /// that configuration alone never arms anything. Covered elsewhere: the arm SITES by
 /// scripts/check-expiry-arm-sites.sh (source gate, CI) and the live arm/disarm behaviour by the
-/// replica-backed integration suite (health().timers).
+/// replica-backed integration suite (health().timers), and stopping and restarting by
+/// scripts/test-timers.sh.
 import Utils "../src/ic402/Utils";
 import Sessions "../src/ic402/Sessions";
 import ServiceRegistry "../src/ic402/ServiceRegistry";
@@ -189,6 +190,15 @@ await suite("Sessions expiry timer", func() : async () {
     switch (mgr.setExpiryIdlePollSeconds<system>(900)) { case (#ok) {}; case (#err(_)) { assert false } };
     // Configuring a cadence is not a reason to start burning cycles on a canister that has
     // nothing to sweep — the setters only re-arm a timer that is ALREADY running.
+    assert not mgr.expiryTimerArmed();
+  });
+
+  // 2.34.1. Arming a timer traps here (see the top), so that these calls return is the proof that
+  // they arm none. Fails on: armExpiryAt without the check of expiryStopped.
+  await test("after stopExpiryTimer nothing arms the sweep", func() : async () {
+    let mgr = mkSessions();
+    mgr.stopExpiryTimer();
+    mgr.armExpiryTimer<system>(); // what every path that creates a session calls
     assert not mgr.expiryTimerArmed();
   });
 
