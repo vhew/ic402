@@ -8,7 +8,8 @@
 /// This makes it visible without a chain: it builds the actual calldata and recovers the signer
 /// from the ENCODED (v, r, s) exactly as the on-chain contract would (recovery id = v − 27, NOT
 /// re-normalized). A 0/1 calldata value recovers the wrong signer and fails here. Catches the whole
-/// class — wrong v form, swapped r/s, wrong digest — in milliseconds.
+/// class — wrong v form, swapped r/s, wrong digest — in milliseconds. The golden below pins where
+/// every argument goes, against viem's encoding of the same call.
 import { test; suite } "mo:test";
 import EvmSender "../src/ic402/EvmSender";
 import EvmUtils "../src/ic402/EvmUtils";
@@ -67,6 +68,33 @@ suite(
       func() {
         assert encodedV(27) == 27;
         assert encodedV(28) == 28;
+      },
+    );
+
+    test(
+      "the whole calldata equals viem's encoding, each argument in its own word",
+      func() {
+        // viem encodeFunctionData, transferWithAuthorization(from 0x0a…, to 0x0b…, value 0x0c0d0e,
+        // validAfter 0x0f1011, validBefore 0x12131415, nonce 0x16…, v 28, r 0x17…, s 0x18…): nine
+        // different values, so swapping any two words (or dropping the selector) fails here.
+        func rep(n : Nat, b : Nat8) : [Nat8] = Array.tabulate<Nat8>(n, func(_ : Nat) : Nat8 = b);
+        let cd = EvmSender.buildTransferWithAuthorizationCalldata(
+          rep(20, 0x0a), rep(20, 0x0b), 0x0c0d0e, 0x0f1011, 0x12131415, rep(32, 0x16), 1, rep(32, 0x17), rep(32, 0x18),
+        );
+        let golden = EvmUtils.hexToBytes(
+          "e3ee160e"
+          # "0000000000000000000000000a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+          # "0000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+          # "00000000000000000000000000000000000000000000000000000000000c0d0e"
+          # "00000000000000000000000000000000000000000000000000000000000f1011"
+          # "0000000000000000000000000000000000000000000000000000000012131415"
+          # "1616161616161616161616161616161616161616161616161616161616161616"
+          # "000000000000000000000000000000000000000000000000000000000000001c"
+          # "1717171717171717171717171717171717171717171717171717171717171717"
+          # "1818181818181818181818181818181818181818181818181818181818181818"
+        );
+        assert golden.size() == 4 + 9 * 32;
+        assert Array.equal<Nat8>(cd, golden, Nat8.equal);
       },
     );
 

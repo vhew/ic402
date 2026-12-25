@@ -60,7 +60,8 @@ echo ""
 
 # Bump a package.json version via npm (idempotent; works on private packages).
 bump_pkg() { # dir  label
-  ( cd "$1" && npm version "$NEW" --no-git-tag-version --allow-same-version >/dev/null 2>&1 )
+  # stderr stays visible: `set -e` ends the script here if npm fails, with mops.toml already bumped.
+  ( cd "$1" && npm version "$NEW" --no-git-tag-version --allow-same-version >/dev/null )
   printf '  %-36s %s\n' "$2" "$NEW"
 }
 

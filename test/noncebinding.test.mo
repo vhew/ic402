@@ -576,3 +576,27 @@ await suite("2.26.0: the nonce store", func() : async () {
     assert g.toStable().nonces.nonces.size() == 0;
   });
 });
+
+await suite("settle resolves the EIP-712 domain of the token that was paid", func() : async () {
+
+  await test("a payment in a chain's second token settles under that token's own domain", func() : async () {
+    // The authorization of `payment`, signed (viem, same key) over token B's domain: Token B / 2,
+    // verifyingContract 0xbbbb…; v = 28. Mutation: settle takes name and version from tokens[0];
+    // the signature then recovers someone else. test/gateway.test.mo has the same for verifyPayment.
+    let tokenB = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let g = Gateway.Gateway({
+      config with evmChains = [{
+        chainA with tokens = [chainA.tokens[0], { address = tokenB; symbol = "BBB"; decimals = 6 : Nat8; name = ?"Token B"; version = ?"2" }];
+      }];
+    }, canisterP);
+    g.loadStable({ g.toStable() with evmRecipient = ?canisterEvm });
+    let forB = withAuthz({ payment(none, realR) with asset = ?tokenB }, func(a) {
+      {
+        a with v = 28 : Nat8;
+        r = Blob.fromArray(EvmUtils.hexToBytes("62ac779ce31dc4ab2bf4f1a4466ece041d816357bc1f22b10dbb817929a659cb"));
+        s = Blob.fromArray(EvmUtils.hexToBytes("6cbfaf16c36e7491505658e8d77a7f4dc1559fc2f5b5c1565feb377fda2e8c78"));
+      }
+    });
+    assert noSender(await g.settle(forB, ?5000)); // past the signature check
+  });
+});

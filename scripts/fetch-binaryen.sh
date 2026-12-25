@@ -12,7 +12,36 @@ set -euo pipefail
 # Prints the absolute path to `wasm-opt` on stdout (build scripts capture it):
 #   WASM_OPT="$(scripts/fetch-binaryen.sh)"
 # All progress/diagnostics go to stderr so stdout is just the path.
+#
+# --self-test: on every supported platform, a download that is not the pinned archive is refused.
 # =============================================================================
+
+if [ "${1:-}" = "--self-test" ]; then
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
+  mkdir -p "$TMP/bin" "$TMP/tree/scripts"
+  cp "$0" "$TMP/tree/scripts/fetch-binaryen.sh"
+  # Stubs: uname answers $STUB_OS / $STUB_ARCH; curl "downloads" an archive with a wasm-opt in it.
+  printf '#!/bin/sh\n[ "$1" = -s ] && echo "$STUB_OS" || echo "$STUB_ARCH"\n' > "$TMP/bin/uname"
+  printf '#!/bin/sh\nfor out; do :; done\ntar -czf "$out" -C "$TMP/fake" .\n' > "$TMP/bin/curl"
+  chmod +x "$TMP/bin/uname" "$TMP/bin/curl"
+  ver="$(sed -n 's/^BINARYEN_VERSION="\(.*\)"/\1/p' "$0")"
+  mkdir -p "$TMP/fake/binaryen-$ver/bin"
+  printf '#!/bin/sh\n' > "$TMP/fake/binaryen-$ver/bin/wasm-opt"
+  chmod +x "$TMP/fake/binaryen-$ver/bin/wasm-opt"
+  export TMP
+  fail=0
+  for platform in Darwin/arm64 Darwin/x86_64 Linux/x86_64 Linux/aarch64; do
+    if out="$(STUB_OS="${platform%/*}" STUB_ARCH="${platform#*/}" PATH="$TMP/bin:$PATH" \
+      bash "$TMP/tree/scripts/fetch-binaryen.sh" 2>&1)" || [[ "$out" != *"checksum mismatch"* ]]; then
+      echo "SELF-TEST FAILED: $platform took an archive that is not the pinned one, or has no pin: $out" >&2
+      fail=1
+    fi
+  done
+  [ "$fail" -eq 0 ] || exit 1
+  echo "self-test passed: a wrong archive is refused on all four platforms"
+  exit 0
+fi
 
 # From version_132 on, `--all-features` includes the compact-imports encoding, which the IC does
 # not turn on: scripts/build-example.sh passes `--disable-compact-imports` and says why. The two
@@ -52,16 +81,16 @@ tmp="$TOOLS_DIR/$asset"
 echo "Fetching binaryen $BINARYEN_VERSION ($asset)..." >&2
 curl -fsSL "$url" -o "$tmp"
 
-if want="$(pinned_sha "$asset")"; then
-  got="$(shasum -a 256 "$tmp" | awk '{print $1}')"
-  if [ "$got" != "$want" ]; then
-    echo "ERROR: binaryen checksum mismatch for $asset" >&2
-    echo "       got  $got" >&2
-    echo "       want $want" >&2
-    rm -f "$tmp"; exit 1
-  fi
-else
-  echo "WARNING: no pinned SHA for $asset — skipping integrity check (add one to fetch-binaryen.sh)" >&2
+if ! want="$(pinned_sha "$asset")"; then
+  echo "ERROR: no pinned SHA for $asset: add one to fetch-binaryen.sh" >&2
+  rm -f "$tmp"; exit 1
+fi
+got="$(shasum -a 256 "$tmp" | awk '{print $1}')"
+if [ "$got" != "$want" ]; then
+  echo "ERROR: binaryen checksum mismatch for $asset" >&2
+  echo "       got  $got" >&2
+  echo "       want $want" >&2
+  rm -f "$tmp"; exit 1
 fi
 
 tar xzf "$tmp" -C "$TOOLS_DIR"

@@ -4,130 +4,109 @@ name: Release
 #
 # Flow (see RELEASING.md): bump with scripts/version.sh, commit, `git tag -a vX.Y.Z -m ...`,
 # push master, then push the tag — this workflow does the rest. Publishes are IDEMPOTENT: a
-# version already on a registry is skipped, so re-running, or a no-change release (e.g. mops/mcp
-# unchanged, as in 2.5.3), is safe and won't fail.
+# version already on a registry is skipped, so "Re-run failed jobs" on the tag's run is safe. There
+# is no manual trigger: from a branch it would publish code that no tag names.
+#
+# One credential per job, and only the mops job runs third-party code beside its credential:
+#   guard           reads GitHub: the tag, the versions, master and CI must agree
+#   build           nothing: tests, builds, packs, and proves the pair installs (release-build.yml)
+#   github-release  contents: write
+#   npm             id-token: write, for npm trusted publishing
+#   mops            the mops key. `mops publish` compiles and tests the package here, with the
+#                   locked packages and the compiler mops.toml pins
+# Everything is a script that ci.yml also runs, because this file only ever runs on a tag.
+# scripts/check-release-workflow.mjs (ci.yml) holds this file to that.
 #
 # npm auth uses TRUSTED PUBLISHING (OIDC) — no NPM_TOKEN, nothing to leak/rotate/OTP. Configure a
 # Trusted Publisher on npm for BOTH @ic402/client and @ic402/mcp (npmjs.com → each package →
 # Settings → Trusted Publisher): organization `vhew`, repository `ic402`, workflow `release.yml`,
-# environment `release`. The job then authenticates via GitHub OIDC (id-token: write) and publishes
-# with provenance.
+# environment `release`. The npm job must therefore stay in this file and this environment. It
+# authenticates via GitHub OIDC (id-token: write) and publishes with provenance.
 #
 # Required ENVIRONMENT secret on the `release` environment (Settings → Environments → release, NOT a
-# repository secret, so only this job reads it). Recommended protections on that environment:
-# required reviewers + a deployment-tag restriction to `v*`.
+# repository secret). The environment must keep its deployment-tag restriction to `v*`.
 #   MOPS_IDENTITY_PEM  - the mops publishing identity PEM (contents of deploy/ic402-mops.pem)
 
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
-  workflow_dispatch: {}
 
-permissions:
-  contents: write # create the GitHub Release for the tag
-  id-token: write # OIDC for npm Trusted Publishing (no NPM_TOKEN)
+permissions: {} # each job names what it needs
 
 jobs:
-  release:
+  guard:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    # The `release` environment gates OIDC trusted publishing + scopes MOPS_IDENTITY_PEM to this
-    # job only; add protections (required reviewers, tag restriction to v*) on it in repo settings.
-    environment: release
+    timeout-minutes: 60 # it waits for CI on the tagged commit
+    permissions:
+      contents: read
+      actions: read # the CI result
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v5
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22 # what setup-mops installs too; the publish is not proven on another
-          # No package-manager cache in the publishing job (setup-node v7 guidance: a poisoned
-          # cache could reach the published tarballs). The install is --frozen-lockfile anyway.
-          registry-url: 'https://registry.npmjs.org'
-      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
-        with:
-          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
-      - run: pnpm install --frozen-lockfile
-      - run: mops install --locked # never resolve afresh in the publishing job (see ci.yml)
-      # npm Trusted Publishing (OIDC) needs npm >= 11.5.1, and setup-mops puts Node 22 (npm 10) first
-      # on the PATH whatever setup-node installed: that stopped the first v2.33.0 run. The script pins
-      # npm and checks it. ci.yml's build-integrations job runs these same setup steps, because this
-      # workflow itself only ever runs on a tag.
-      - run: bash scripts/setup-release-npm.sh
-
-      # mops.toml is the single source of truth for the version; a tag must match it exactly.
-      - name: Guard - tag matches source version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          VER="$(grep '^version' mops.toml | head -1 | sed 's/.*= *"\(.*\)"/\1/')"
-          echo "tag=v$TAG  mops.toml=$VER"
-          if [ "$TAG" != "$VER" ]; then
-            echo "::error::tag v$TAG does not match mops.toml version $VER"; exit 1
-          fi
-
-      # Lean pre-publish re-verify. The tagged commit already passed the full CI on master, but
-      # publish is irreversible, so re-confirm the artifacts that actually ship.
-      - run: pnpm build:client
-      - run: pnpm build:demo
-      - run: mops test
-      # Pack both npm packages with pnpm (it rewrites @ic402/mcp's "workspace:*" dependency to
-      # the exact version; `npm publish <dir>` did not, so every @ic402/mcp up to 2.17.0 was
-      # uninstallable), then prove the pair installs with npm. The publish steps ship these tarballs.
-      - name: Pack npm packages and prove they install
-        run: bash scripts/check-npm-pack.sh "$RUNNER_TEMP/npm-pkgs"
-
-      # Create (or update, on re-run) the GitHub Release BEFORE publishing — mops pulls a version's
-      # release notes from the GitHub Release, so it must exist first (deploy.sh ordered it the same
-      # way). Notes come from this version's CHANGELOG.md section. Tag-triggered only.
-      - name: GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+          persist-credentials: false
+      - run: bash scripts/release-guard.sh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          V="${TAG#v}"
-          # Body of the "## v<version> — ..." section, up to the next "## v" heading.
-          awk -v h="## v${V} " 'index($0,h)==1{f=1;next} f&&/^## v/{exit} f{print}' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
-            echo "no CHANGELOG section for v${V} — using a minimal note"
-            printf 'ic402 %s\n' "$TAG" > "$RUNNER_TEMP/notes.md"
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
-          else
-            gh release create "$TAG" --verify-tag --title "ic402 $TAG" --notes-file "$RUNNER_TEMP/notes.md"
-          fi
 
-      - name: Publish @ic402/client to npm
-        run: |
-          V="$(node -p "require('./packages/client/package.json').version")"
-          if npm view "@ic402/client@$V" version >/dev/null 2>&1; then
-            echo "@ic402/client@$V already on npm - skipping"
-          else
-            npm publish ./packages/client --access public
-          fi
+  build:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-build.yml
 
-      - name: Publish @ic402/mcp to npm
-        run: |
-          V="$(node -p "require('./integrations/mcp/package.json').version")"
-          if npm view "@ic402/mcp@$V" version >/dev/null 2>&1; then
-            echo "@ic402/mcp@$V already on npm - skipping"
-          else
-            # An absolute tarball path: npm would read a bare `a/b.tgz` as a GitHub shorthand.
-            npm publish "$RUNNER_TEMP/npm-pkgs/ic402-mcp-$V.tgz" --access public
-          fi
+  # Before the publishes: mops takes a version's release notes from the GitHub Release.
+  github-release:
+    needs: [guard, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/github-release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
-      - name: Publish ic402 to mops
+  npm:
+    needs: github-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+      - run: bash scripts/setup-release-npm.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-pkgs
+          path: ${{ runner.temp }}/npm-pkgs
+      - run: bash scripts/publish-npm.sh "$RUNNER_TEMP/npm-pkgs"
+
+  mops:
+    needs: npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: bash scripts/install-mops.sh
+      - run: mops install --locked
+      - run: bash scripts/publish-mops.sh
         env:
           MOPS_IDENTITY_PEM: ${{ secrets.MOPS_IDENTITY_PEM }}
-        run: |
-          if [ -z "$MOPS_IDENTITY_PEM" ]; then
-            echo "::error::MOPS_IDENTITY_PEM secret is not set"; exit 1
-          fi
-          printf '%s\n' "$MOPS_IDENTITY_PEM" > "$RUNNER_TEMP/mops.pem"
-          mops user import --no-encrypt -- "$(cat "$RUNNER_TEMP/mops.pem")"
-          rm -f "$RUNNER_TEMP/mops.pem"
-          # A registry reject does not prove the publish failed (v2.21.0: finishPublish timed out
-          # with IC0406 and the version landed), so the script checks the registry before failing
-          # and retries once. Skips a version already on mops, so a re-run is safe.
-          bash scripts/publish-mops.sh

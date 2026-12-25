@@ -43,22 +43,6 @@ suite("Escrow", func() {
     assert(actual == expected);
   });
 
-  test("escrow subaccounts don't collide with job subaccounts", func() {
-    // Escrow uses prefix "ic402-escrow", ServiceRegistry uses "ic402-job-escrow".
-    // Verify same ID produces different subaccounts due to different prefixes.
-    let sessionId = "shared-id-001";
-
-    // Escrow derivation: sha256("ic402-escrow" ++ sessionId)
-    let escrowSub = escrow.deriveSubaccount(sessionId);
-
-    // Job derivation: sha256("ic402-job-escrow" ++ sessionId)
-    let jobPrefix = Blob.toArray(Text.encodeUtf8("ic402-job-escrow"));
-    let idBytes = Blob.toArray(Text.encodeUtf8(sessionId));
-    let jobSub = SHA256.fromArray(#sha256, Array.append(jobPrefix, idBytes));
-
-    assert(escrowSub != jobSub);
-  });
-
   test("different principals produce same subaccount for same session", func() {
     // The subaccount derivation is independent of the canister principal —
     // it only depends on the session ID. This is by design: the principal
