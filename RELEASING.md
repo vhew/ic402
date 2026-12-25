@@ -42,6 +42,8 @@ extra to do for the stable contract.
      wire/HTTP or `@ic402/client` breaking changes. If an `## Unreleased` section exists, fold it
      into the new entry. The release workflow takes the GitHub Release notes from this entry.
    - `docs/production-readiness.md` — the "versions uniform at X" line.
+   - `SECURITY.md` — the "Current release" note and the "Supported versions" table. After a security
+     release, every version the advisory covers becomes "Superseded; upgrade".
 4. **Commit and push master.** `release.yml` ignores branch pushes, so this publishes nothing:
    ```bash
    git commit -am "release: v2.2.5"
