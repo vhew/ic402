@@ -680,7 +680,10 @@ export async function fetchX402(
  */
 export function createEvmClient(chainId: number, rpcUrl?: string): PublicClient {
   const chain = chainForId(chainId, rpcUrl);
-  return createPublicClient({ chain, transport: http(rpcUrl) }) as PublicClient;
+  // No redirects: an RPC node does not send any, and following one would reach a host the caller never
+  // checked (the MCP server allows only public addresses).
+  const transport = http(rpcUrl, { fetchOptions: { redirect: 'error' } });
+  return createPublicClient({ chain, transport }) as PublicClient;
 }
 
 /**

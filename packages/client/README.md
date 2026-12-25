@@ -55,7 +55,7 @@ const session = await client.openSession(
 );
 
 const answer = await session.call('sessionQuery', ['question']); // sent as the session key, no on-chain tx
-console.log(session.consumed, session.remaining);
+console.log(session.id, session.consumed, session.remaining); // keep the id: closeSession(id) works after a restart
 
 const receipt = await session.close(); // settle consumed + refund remainder
 ```
@@ -80,6 +80,7 @@ const message = buildTransferAuthorizationMessage({
 });
 
 const signature = await walletClient.signTypedData({
+  // On a testnet, also pass the requirement's tokenName and tokenVersion: usdcDomain(id, token, name, version)
   domain: usdcDomain(8453, usdcAddress),
   types: TRANSFER_WITH_AUTHORIZATION_TYPES,
   primaryType: 'TransferWithAuthorization',
@@ -101,7 +102,7 @@ Submit the signed authorization either in an x402 `X-PAYMENT` header (HTTP rail)
 | `network` | `string` | CAIP-2 id: `"icp:1"`, `"eip155:84532"`, … **Required.** |
 | `autoPayment?` | `boolean` | Auto-handle 402 responses, up to the call's `maxAmount` (ICP: ICRC-2 approve + retry). |
 | `sessions?` | `SessionPreferences` | Default session preferences. `sessions.maxDeposit` is the deposit ceiling for an `openSession` that passes none. |
-| `ledger?` | `string` | Ledger canister id for ICRC-2 auto-approval. |
+| `ledger?` | `string` | Ledger canister id for ICRC-2 auto-approval. It also picks the token: only a requirement in this ledger's token is paid. |
 | `ledgerActorFactory?` | `(ledgerCanisterId: string) => any` | Required for ICP auto-payment. |
 | `evmRpcUrl?` | `string` | Custom EVM RPC. The default is an unauthenticated public endpoint per chain, with no availability promise: set your own in production. |
 | `approvalFeeBuffer?` | `bigint` | When set, used as the ledger fee instead of querying `icrc1_fee()`. ICRC-2 approvals are exactly `amount + fee` and expire after 5 minutes (a ledger actor without `icrc1_fee` uses `100_000n`). Set it if you know the fee: the query's answer is added to the approval as it comes. |
@@ -112,8 +113,10 @@ Approvals replace the allowance, so two payments from one identity in flight at 
 
 | Method | Description |
 |--------|-------------|
-| `call(method: string, args: unknown[], canisterId?: string, options?: { maxAmount?: bigint }): Promise<unknown>` | Call a paid method with auto-402 handling. The method's **last argument must be the `opt PaymentSignature`** — pass `[]` and the client retries with the signature in that slot. Unwraps `{ ok }` variants. `maxAmount` (2.22.0) is the most this call may pay, in atomic units, excluding the ledger fee that is approved on top: a `paymentRequired` above it, or without it, throws before anything is approved. A call that asks for no payment does not need it. After paying, an `{ error }` answer or a fresh `paymentRequired` throws an `Ic402Error` instead of being returned. |
+| `call(method: string, args: unknown[], canisterId?: string, options?: { maxAmount?: bigint }): Promise<unknown>` | Call a paid method with auto-402 handling. The method's **last argument must be the `opt PaymentSignature`** — pass `[]` and the client retries with the signature in that slot. Unwraps `{ ok }` variants. It pays the requirement on `config.network` in the token of `config.ledger`, wherever it stands in the canister's list; when there is none it throws `no_match` before anything is approved. `maxAmount` (2.22.0) is the most this call may pay, in atomic units, excluding the ledger fee that is approved on top: a `paymentRequired` above it, or without it, throws before anything is approved. A call that asks for no payment does not need it. After paying, an `{ error }` answer or a fresh `paymentRequired` throws an `Ic402Error` instead of being returned. |
 | `openSession(sessionConfig: Partial<SessionPreferences> \| undefined, signer: VoucherSigner, canisterId?: string): Promise<SessionHandle>` | Open a streaming session (`signer` is required since 2.17.0; it throws without one): fetch `requestSession()` intent → ICRC-2 approve the deposit, `min(suggestedDeposit, maxDeposit)` + fee (ICP, when `autoPayment`) → `openSession` on the canister. `maxDeposit` is required, here or in `config.sessions`: without it nothing is approved or opened. EVM sessions: pass `evmNetwork` and `authorization` (and optionally `evmSender`/`evmToken`/`evmRecipient`) in `sessionConfig`; nothing is approved on the ICP ledger for them. An `authorization` or `evmTxHash` without an `eip155:` network is refused: the canister would open an ICP session. `evmTxHash` is not a way to deposit: ic402 canisters do not read it. |
+| `closeSession(sessionId: string, canisterId?: string): Promise<PaymentReceipt>` | `SessionHandle.close()` by session id, for a session whose handle is gone (after a restart). The canister accepts it only from the payer: the identity that opened the session. |
+| `recoverEscrow(sessionId: string, amount?: bigint, canisterId?: string): Promise<bigint>` | `SessionHandle.recoverEscrow()` by session id. |
 | `fetchContent(delivery: ContentDelivery, options?: { canisterId?: string; actorFactory?: (id: string) => any; validateUrl?: (url: string) => void \| Promise<void>; chunkMethods?: string[]; maxBytes?: number }): Promise<Uint8Array>` | Fetch paid content for any `DeliveryMethod`: `inline`, `httpUrl`, `assetCanister`, or chunked `canisterQuery` (needs `canisterId` and `actorFactory`). See [Fetching content](#fetching-content) for the limits. |
 | `fetchX402(url: string, options?: { init?: RequestInit; chainId?: number; maxAmount?: bigint; asset?: string; payTo?: string }): Promise<FetchX402Result>` | Buy from an external x402 API: probe → check the terms → the canister signs the EIP-3009 header (`signX402Payment`) → retry with `X-Payment`. `maxAmount` (atomic units) is required to pay. It pays only in the chain's USDC (`X402_USDC_BY_CHAIN`) unless `asset` names another token contract, and only to `payTo` when you give one. Requires an `eip155:*` network or explicit `chainId`. |
 | `registerAgent(rpcUrl?: string, chainId?: number): Promise<{ tokenId: bigint \| null; txHash: string }>` | ERC-8004 registration: fetch nonce/fees → canister signs → broadcast → poll receipt (throws on revert). |
@@ -123,6 +126,7 @@ Approvals replace the allowance, so two payments from one identity in flight at 
 | `submitServiceRequest(serviceId: string, params: Uint8Array, options?: { maxAmount?: bigint }): Promise<{ jobId: string; paidAmount?: bigint }>` | Create a paid job, auto-handling the x402 payment. `maxAmount` (2.22.0) works as in `call`: a paid service is refused without it, a free one does not need it. Pass `0n` to submit only if the service is free. When the call paid, `paidAmount` is the amount it approved and paid (the ledger fee is extra). `paidAmount` is a `bigint`, so `JSON.stringify` of a paid result throws without a replacer. |
 | `pollJobResult(jobId: string, maxAttempts = 30, intervalMs = 2000): Promise<Job>` | Poll until the job settles/verifies (throws on dispute/expiry/refund). |
 | `disputeJob(jobId: string, reason: string): Promise<void>` | Dispute a job result (`BuyerConfirm` verification). |
+| `confirmJobEvm(jobId, signature)`, `disputeJobEvm(jobId, reason, signature)`, `getJobResultEvm(jobId, signature)` | The same, and reading the result, for a job paid on an EVM chain. The buyer signs `buyerActionTypedData({ action, jobId, canisterId, chainId })` with the paying address (`signTypedData` of viem or ethers); `action` is `'confirm'`, `'dispute'` or `'read'`. |
 | `discoverAgents(query): Promise<Array<{...}>>` | **Stub** — returns `[]` until ERC-8004 registries carry real agent data. |
 
 ### `SessionHandle`
@@ -134,9 +138,10 @@ Returned by `openSession`:
 | `id` | Session id |
 | `deposited` | Escrowed deposit |
 | `consumed` / `remaining` | Local accounting, committed only after the canister accepts each voucher |
-| `call(method, args)` | Invokes `actor[method](voucher, ...args)` — the signed voucher is prepended as the **first** argument |
+| `call(method, args)` | Invokes `actor[method](voucher, ...args)` — the signed voucher is prepended as the **first** argument. If the call throws (a lost answer), the canister may have counted its voucher or not; the session stays usable, and the next call finds out which. The call that threw may have been paid: repeating it pays again if so. |
 | `callForContent(method, args)` | Same, expecting a `ContentDelivery` result |
-| `close()` | Calls the canister's `endSession(id)`; returns the settlement `PaymentReceipt` (with `refunded`) |
+| `close()` | Calls the canister's `endSession(id)`; returns the settlement `PaymentReceipt` (with `refunded`). A refusal is an `Ic402Error` of kind `settlement_failed` with the canister's answer in `detail`, and `fundsMoved` when the consumed part may have been paid already |
+| `recoverEscrow(amount?)` | After a `close()` whose refund failed ("recoverable by the payer via recoverEscrow"): moves the remainder from the session's escrow back to the payer and returns the ledger block index. The canister pays at most what it recorded as owed, less the ledger fee; `amount` asks for less. If the ledger answers `InsufficientFunds` (possible for a session its controller resolved by force), pass the balance it names less one ledger fee. ICP sessions only |
 
 ### Fetching content
 
@@ -165,7 +170,7 @@ await client.fetchContent(delivery, {
 
 | Export | Description |
 |--------|-------------|
-| `usdcDomain(chainId: number, tokenAddress: string)` | EIP-712 domain for USDC (Circle FiatTokenV2: name `"USD Coin"`, version `"2"`) |
+| `usdcDomain(chainId: number, tokenAddress: string, tokenName?: string, tokenVersion?: string)` | EIP-712 domain for USDC (Circle FiatTokenV2; default name `"USD Coin"`, version `"2"`). Pass the name and version the payment requirement advertises: USDC's name is `"USDC"` on Base Sepolia, OP Sepolia and Ethereum Sepolia |
 | `TRANSFER_WITH_AUTHORIZATION_TYPES` | The `TransferWithAuthorization` type definition |
 | `buildTransferAuthorizationMessage(params: { from, to, value, validAfter?, validBefore? })` | Builds the message with a cryptographically random `bytes32` nonce; `validBefore` defaults to now + 5 minutes |
 
@@ -191,7 +196,7 @@ Two flags tell a caller whether money may have moved. Check them before you pay 
 | Flag | Set when | What to do |
 |------|----------|------------|
 | `fundsMoved` | The canister says the payment already settled or was broadcast (its error carries "do NOT retry payment": settled then failed, or a settlement still pending), or an x402 paid request failed after the signed payment was sent (network error, timeout, unreadable body, a non-402 status — 2.22.0), or an EVM transaction was broadcast without a clear yes from the RPC. | Do not pay again and do not release the budget. Check the ledger or chain; the payment may complete. |
-| `paymentNotSent` (2.22.0) | The client stopped before it sent the paying call: you set no `maxAmount` or `maxDeposit`, the price was above it, the x402 server asked for another token or recipient, a session carried an EVM authorization without an `eip155:` network or above `maxDeposit`, automatic payment (ICP only) was asked for on an `eip155:` network, autoPayment or the ledger was not configured, the ledger answered the approve with `#Err`, or the canister refused the unpaid request. | Nothing was paid. You may release the budget and pay again later. |
+| `paymentNotSent` (2.22.0) | The client stopped before it sent the paying call: you set no `maxAmount` or `maxDeposit`, the price was above it, the x402 server asked for another token or recipient, a session carried an EVM authorization without an `eip155:` network or above `maxDeposit`, automatic payment (ICP only) was asked for on an `eip155:` network, autoPayment or the ledger was not configured, the canister takes no payment on `config.network` in the token of `config.ledger`, the ledger answered the approve with `#Err`, or the canister refused the unpaid request. | Nothing was paid. You may release the budget and pay again later. |
 | neither | The paying call may have been sent: a timeout or reject after it, or a canister error after payment. | Treat as possibly paid: keep the budget. Do not pay with a new nonce until you know the first payment did not settle. |
 
 A canister may answer a payment with "retry this same payment" (over HTTP, a 402 with `errorReason: "settlement_retry"`, see `isSettlementRetryBody`): it says it sent nothing, because the payment or the payer is busy or the chain could not be checked. The error is **not** `retryable` and neither flag is set. That is the server's word only, and the SDK cannot send the same payment again: every call signs or approves a new one, while the first can still be settled. After `fetchX402`, any 402 answer to the paid request names the time until which the signed payment stands (`validBefore`, about 5 minutes), and its `detail` is `{ body, validBefore }`: the server's whole answer, which `isSettlementPendingBody` and `isSettlementRetryBody` read, and that time as a `bigint` in unix seconds. Wait until then, check that the payment did not settle, then pay again.
@@ -201,7 +206,7 @@ A broadcast (`sendErc20Transfer`, `sendEthTransfer`, `registerAgent`, `broadcast
 | `Ic402ErrorKind` | Meaning |
 |------------------|---------|
 | `transient` | Network timeout / RPC rate limit before anything was signed or sent — safe to retry |
-| `no_match` | No payment option for the requested chain and token in the 402, the price is 0 or above `maxAmount`, an `authorization` is above `maxDeposit`, or the recipient is not `payTo` |
+| `no_match` | No payment option for the requested chain and token in the 402 (for a canister: for `config.network` and `config.ledger`), the price is 0 or above `maxAmount`, an `authorization` is above `maxDeposit`, or the recipient is not `payTo` |
 | `sign_failed` | Canister refused to sign (policy, frozen, …) |
 | `settlement_failed` | Server rejected the signed payment |
 | `broadcast_failed` | The registration transaction was mined but reverted |

@@ -185,7 +185,11 @@ A tool's per-call `canisterId` must likewise name the configured canister unless
 Resolved once at startup, from inputs the LLM cannot influence. Precedence:
 **built-in defaults < config file (`--config` / `IC402_MCP_CONFIG`) < env vars**.
 Booleans are true only for `"1"` or `"true"`; amounts are atomic-unit integer **strings**
-(USDC has 6 decimals, so `1000000` = 1.00 USDC).
+(USDC has 6 decimals, so `1000000` = 1.00 USDC). The server does not start on a spend cap it cannot
+read.
+
+Give the server a tool timeout above 5 minutes in your client, if it has that setting: `fetch_x402`
+waits up to that long for a seller that settles on chain before it answers.
 
 | Env var | Config file key | Default | Gates |
 |---|---|---|---|
@@ -198,7 +202,7 @@ Booleans are true only for `"1"` or `"true"`; amounts are atomic-unit integer **
 | `IC402_MCP_AUTO_PAYMENT` | `autoPayment` | `false` | Allow paid endpoints to auto-approve/pay (still capped + confirm-gated). |
 | `IC402_MCP_ALLOW_SECURITY_CHANGES` | `allowSecurityChanges` | `false` | Let the LLM retune caps / `localDev` / `autoPayment` and change the canister / host / identity / ledger via `configure` (and a per-call `canisterId`). |
 | `IC402_MCP_ALLOW_DANGEROUS_TOOLS` | `allowDangerousTools` | `false` | Enable `sign_typed_data` and `delete_content`. |
-| `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | `false` | Enable the state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `upload_content`, `register_agent`). |
+| `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | `false` | Enable the state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `set_evm_payout`, `upload_content`, `register_agent`). |
 | `ICP_IDENTITY_PEM` | `identityPem` | a temporary identity, lost at restart | Path to the signing identity PEM (loaded by `configure`). |
 | `IC402_MCP_LEDGER` | `ledger` | — | ICRC-2 ledger canister ID that ICP payments spend from (ckUSDC on mainnet: `xevnm-gaaaa-aaaar-qafnq-cai`). Required for them. The spend caps count this ledger's atomic units, so they mean dollars only for a 6-decimal dollar token such as ckUSDC. |
 
@@ -230,7 +234,8 @@ runs the same x402 charge flow against the connected canister's own paid endpoin
 EIP-3009 USDC deposit on EVM); then `session_query` streams as many calls as the deposit covers,
 each made as the session's own Ed25519 key (the IC verifies the caller; no in-canister signature check). `close_session` settles the consumed amount and
 refunds the rest — a fixed few on-chain transactions, however many calls the deposit covers. `get_session` /
-`list_sessions` track state.
+`list_sessions` track state. After a restart, `close_session` still closes a session by its id, as
+the identity that opened it; `recover_escrow` takes back a deposit whose refund failed at the close.
 
 **Buy gated content.** When a paid endpoint returns a `ContentDelivery` grant, `fetch_content`
 redeems it — inline bytes, an SSRF-guarded HTTP URL, an ICP asset canister, or a chunked
@@ -242,14 +247,15 @@ operator-enabled `autoPayment`, an operator-set ledger *and* `confirm:true` — 
 `get_job_result` polls for the verified result; `dispute_job` contests a bad one. On the
 operator side (off by default, `IC402_MCP_ALLOW_ADMIN_TOOLS=1`), the same agent can
 `register_service`, `enable_service`, `claim_job`, and `submit_job_result` — i.e. *earn*, not
-just spend.
+just spend. `set_evm_payout` registers the address that jobs paid on an EVM chain pay out to; without
+one those payouts are held.
 
 **Establish an on-chain identity.** `register_agent` registers the canister as an ERC-8004 agent
 on Base, making it discoverable to other agents. It broadcasts a transaction the canister pays gas
 for, so it is one of the admin tools above, and confirm-gated. A generic `call` tool rounds things out for allowlisted getters
 (`listServices`, `getJobStatus`, `getAgentCard`, …) — signing and admin methods are blocked there
-and routed to their dedicated, gated tools. One exception moves funds: `getContent` (and
-`getAssetContent` / `getExternalContent`) called *with* a PaymentSignature settles a payment from
+and routed to their dedicated, gated tools. One exception moves funds: `getContent`
+called *with* a PaymentSignature settles a payment from
 an ICRC-2 allowance the payer already granted, with no spend cap and no confirmation.
 
 ---

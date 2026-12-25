@@ -43,7 +43,9 @@ export {
   usdcDomain,
   TRANSFER_WITH_AUTHORIZATION_TYPES,
   buildTransferAuthorizationMessage,
+  buyerActionTypedData,
 } from './eip712.js';
+export type { BuyerAction } from './eip712.js';
 export {
   Ic402Error,
   X402_USDC_BY_CHAIN,

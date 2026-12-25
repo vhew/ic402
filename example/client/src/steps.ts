@@ -22,7 +22,7 @@ import {
   section,
 } from './util.js';
 import { unwrapOpt, optText, decodeNonce, decodeInlineBlob, formatUsdc } from './codec.js';
-import { demoPayer, signTransferWithAuthorization } from './evm.js';
+import { demoPayer, signTransferWithAuthorization, usdcName } from './evm.js';
 
 const BASE_EXPLORER = 'https://sepolia.basescan.org';
 const BASE_REGISTRY = process.env.BASE_REGISTRY_CONTRACT || '(not deployed on Base yet)';
@@ -1521,8 +1521,7 @@ export function buildSteps(client: Client, canisterId: string, host: string): St
             return;
           }
 
-          // Token name for EIP-712 domain — Base Sepolia and OP Sepolia use "USDC", others "USD Coin"
-          const tName = [84532, 11155420].includes(chain.chainId) ? 'USDC' : 'USD Coin';
+          const tName = usdcName(chain.chainId);
           const tVersion = '2';
 
           // Sign the EIP-3009 deposit with a CLEAN EOA (no code) — same as Step 3. Circle's USDC
@@ -1631,6 +1630,7 @@ export function buildSteps(client: Client, canisterId: string, host: string): St
               confirm: true,
               sessionId: evmSessionId,
             })) as Record<string, unknown>;
+            assertMcpOk(closeRes, 'close_session');
             const receipt = closeRes;
             const txHash = receipt?.txHash ? String(receipt.txHash) : '';
             // Only claim an EVM on-chain settlement if the receipt carries a real 0x tx hash —

@@ -246,8 +246,8 @@ composed-system security pass is complete:
   reservation unpayable; a confirm-only `reconcileJob` / `reconcileSession` recovery path
   exists (and `sweepEvm` / `forceResolveSession` as manual hatches).
 - **SEC-3 — MCP admin-tool trust: FIXED.** The state-changing admin tools (`register_service`,
-  `enable_service`, `claim_job`, `submit_job_result`, `upload_content`, and since 2.33.1
-  `register_agent`) are default-**DENIED**;
+  `enable_service`, `claim_job`, `submit_job_result`, `upload_content`, since 2.33.1
+  `register_agent`, and since 2.34.0 `set_evm_payout`) are default-**DENIED**;
   an operator must opt in (`IC402_MCP_ALLOW_ADMIN_TOOLS`), and the dangerous primitives
   (`delete_content`, `sign_typed_data`) stay behind a separate flag.
 - **SEC-4 — policy-roster disclosure: FIXED.** `getPolicyConfig` redacts the allow/block roster.

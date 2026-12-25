@@ -6,6 +6,7 @@ import {
   isPrivateIpv6,
   probeChallenge,
   sendPaidRequest,
+  paidRequestTimeoutMs,
   readTextCapped,
   readChunksCapped,
   shouldFetchRootKey,
@@ -311,7 +312,19 @@ describe('sendPaidRequest (possibly paid after send)', () => {
       'https://pay.example/',
       { 'X-Payment': 'h' },
       { localDev: false, lookupImpl: PUBLIC_LOOKUP, fetchImpl },
+      120_000,
     );
+
+  // Fails on: a time limit the server sets with no floor or ceiling, or one it can turn off.
+  it('waits as long as the paid requirement says, between 2 and 5 minutes', () => {
+    const limit = (maxTimeoutSeconds: unknown) =>
+      paidRequestTimeoutMs(JSON.stringify({ maxTimeoutSeconds })) / 1000;
+    expect([200, 1, -5, 0, 1e9].map(limit)).toEqual([200, 120, 120, 120, 300]);
+    expect([undefined, null, '200', {}].map(limit)).toEqual([120, 120, 120, 120]);
+    for (const raw of [undefined, '', 'null', '{', '[]']) {
+      expect(paidRequestTimeoutMs(raw)).toBe(120_000);
+    }
+  });
 
   // Fails on: sendPaidRequest letting the error escape (the caller then reported kind "unknown",
   // with no possibly-paid hint, for a timeout or an oversized paid body).

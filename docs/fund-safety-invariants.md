@@ -197,7 +197,7 @@ between functions since.
 | ICRC2_APPROVAL_BOUNDED_AND_SCOPED | ICP | Allowance = amount + buffer, spender = target canister | `client.ts: call, openSession, submitServiceRequest` | enforced |
 | VERBATIM_ACCEPTED_CANNOT_ALTER_SIGNED_AUTH | EVM | Only unsigned `accepted` field rewritten post-sign | `evm.ts: chainForId` | enforced |
 | REGISTER_AGENT_OPT_IN_CONFIRM_AND_FEE_CEILING | EVM | Gas-only tx, so the spend caps do not apply: off unless the operator enables admin tools, confirm-gated, and never offers more than 500 gwei per gas (2.33.0) | `guards.ts` ADMIN_TOOLS, `packages/client/src/evm.ts` registerAgent | enforced |
-| CONSERVATIVE_DEFAULT_CAPS | both | Defaults 1.00 / 5.00 USDC; unparseable ⇒ defaults | `index.ts`, `guards.ts: pickAmount` | enforced |
+| CONSERVATIVE_DEFAULT_CAPS | both | Defaults 1.00 / 5.00 USDC; a cap that is set but unparseable ⇒ the server does not start | `index.ts` `main`, `guards.ts` `resolveOperatorConfig` | enforced |
 | SPENT_COUNTER_SINGLE_WRITER_MONOTONE | both | sessionSpentAtomic written only by spendGuard/refundSpend | `index.ts` | enforced |
 | SESSION_SPEND_CAPPED_BY_CONFIRMED_DEPOSIT | both | Session ≤ confirmed deposit; remaining ≥0 | `Sessions.mo: consumeVoucher` | enforced |
 | SESSION_SPEND_COUNTED_EXACTLY_ONCE | both | Counted once at deposit; close doesn't re-charge | `index.ts: close_session` | enforced |
@@ -433,6 +433,7 @@ directions are scope-only.
 - **Violation path.** Agent supplies a public attacker-controlled `rpcUrl`; the RPC answers the JSON-RPC POST with a 30x to `http://169.254.169.254/` (or internal host); viem follows it → getTransactionCount/getBlock/broadcastTransaction POSTed to an unvalidated internal/metadata target → MCP-host SSRF. (Not a payment fund loss; no signed header on this rail.)
 - **Cite.** `index.ts: register_agent`, `packages/client/src/evm.ts: createEvmClient, registerAgent`, `security.ts: assertResolvedHostIsPublic, safeFetch`.
 - **Fix direction.** Route register_agent RPC through a redirect-revalidating transport (manual redirect + `assertResolvedHostIsPublic` per hop), as the fetch_x402 `safeFetch` path already does.
+- **v2.34.0: the redirect is fixed.** `createEvmClient` refuses every redirect. **Residual:** the host name is resolved again when viem connects, so an attacker who controls its DNS can still point the second answer inside.
 
 ### LOW
 
@@ -443,7 +444,7 @@ directions are scope-only.
 - **Fix direction.** Same as G10 (pass `?amount`).
 
 #### G17 — `TWO-OF-N-RPC-CONSENSUS-FOR-TRUTH` (inaccurate citation + latent inconsistency)
-- **Gap.** The min=2 truth invariant holds on every *live* production RPC interaction. But two claimed details are wrong: `EvmVerify.verifyTransaction` passes `null` RpcConfig (not `#Threshold{min=2}`) at `EvmVerify.mo: verifyTransaction`, and its token/recipient/amount receipt checks are **not on the production path** (no callers; `docs/security-model.md:45`).
+- **Gap.** The min=2 truth invariant holds on every *live* production RPC interaction. But two claimed details are wrong: `EvmVerify.verifyTransaction` passes `null` RpcConfig (not `#Threshold{min=2}`) at `EvmVerify.mo: verifyTransaction`, and its token/recipient/amount receipt checks are **not on the production path** (no callers; `docs/security-model.md`).
 - **Violation path.** None today (verifyTransaction is dead code). If it were ever wired onto a fund path for a 2-provider chain, a single malicious provider could return a fabricated receipt and `verifyTransaction` would `#ok`.
 - **Cite.** `EvmVerify.mo: verifyTransaction`, `EvmSender.mo: buildTransferWithAuthorizationCalldata`.
 - **Fix direction.** Either give `verifyTransaction` the `#Threshold{min=2}` config or delete it, and correct the module header claiming it's "Used by Gateway.settle()".

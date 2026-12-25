@@ -182,7 +182,14 @@ export type ServiceType = { Sync: null } | { Async: null };
 export type PricingScheme = { Exact: bigint } | { Upto: bigint } | { Session: null };
 
 export type VerificationMethod =
-  | { ZkGroth16: { verificationKey: Uint8Array; verifierCanister: string } }
+  | {
+      ZkGroth16: {
+        verificationKey: Uint8Array;
+        verifierCanister: string;
+        /** Whether the proof must commit to the delivered result. */
+        bindResult?: boolean;
+      };
+    }
   | { HashMatch: null }
   | { BuyerConfirm: { disputeWindowSeconds: bigint } }
   | { AutoSettle: null };
@@ -230,4 +237,16 @@ export interface Job {
   expiresAt: bigint;
   completedAt: [] | [bigint];
   deliveryCallback: [] | [string];
+  /** The on-chain transfer a job waits on while it is Settling. */
+  parkedTx?:
+    | []
+    | [
+        {
+          chainId: bigint;
+          leg: { Settle: null } | { Refund: null } | { UptoRemainder: null };
+          parkedAt: bigint;
+          token: string;
+          txHash: string;
+        },
+      ];
 }

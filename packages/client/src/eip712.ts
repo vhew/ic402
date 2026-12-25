@@ -4,11 +4,20 @@
 /// for EIP-3009 USDC transfers. Works with any EIP-712 signer
 /// (viem, ethers, MetaMask, etc.).
 
-/** EIP-712 domain for USDC contracts (Circle FiatTokenV2). */
-export function usdcDomain(chainId: number, tokenAddress: string) {
+/**
+ * EIP-712 domain for USDC contracts (Circle FiatTokenV2). Pass the `tokenName` and `tokenVersion` the
+ * payment requirement advertises (over HTTP: `extra.name`, `extra.version`): USDC signs as "USDC" on
+ * Base Sepolia, OP Sepolia and Ethereum Sepolia, and a signature under another name is refused.
+ */
+export function usdcDomain(
+  chainId: number,
+  tokenAddress: string,
+  tokenName = 'USD Coin',
+  tokenVersion = '2',
+) {
   return {
-    name: 'USD Coin' as const,
-    version: '2' as const,
+    name: tokenName,
+    version: tokenVersion,
     chainId,
     verifyingContract: tokenAddress as `0x${string}`,
   };
@@ -33,6 +42,43 @@ export interface TransferAuthorizationParams {
   value: bigint; // USDC amount
   validAfter?: number; // unix timestamp (default: 0 = immediately)
   validBefore?: number; // unix timestamp (default: now + 5 minutes)
+}
+
+/** What the buyer of a job paid on an EVM chain can sign for. */
+export type BuyerAction = 'confirm' | 'dispute' | 'read';
+
+/**
+ * EIP-712 typed data with which the buyer of a job paid on an EVM chain confirms or disputes it, or
+ * reads its result: sign it with the key of the paying address (viem or ethers signTypedData), and pass
+ * the signature to Ic402Client.confirmJobEvm, disputeJobEvm or getJobResultEvm.
+ *
+ * `chainId` is the chain the job was paid on; `canisterId` is the canister that sold it. A "read"
+ * signature does not run out: whoever holds it can read the result.
+ */
+export function buyerActionTypedData(params: {
+  action: BuyerAction;
+  jobId: string;
+  canisterId: string;
+  chainId: number;
+}) {
+  const { action, jobId, canisterId, chainId } = params;
+  return {
+    domain: {
+      name: 'ic402 buyer action',
+      version: '1',
+      chainId,
+      verifyingContract: '0x0000000000000000000000000000000000000000',
+    },
+    types: {
+      BuyerAction: [
+        { name: 'action', type: 'string' },
+        { name: 'jobId', type: 'string' },
+        { name: 'canister', type: 'string' },
+      ],
+    },
+    primaryType: 'BuyerAction',
+    message: { action, jobId, canister: canisterId },
+  } as const;
 }
 
 /** Generate a random bytes32 hex string for the EIP-3009 nonce.

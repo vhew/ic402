@@ -142,7 +142,8 @@ const authNonce = crypto.getRandomValues(new Uint8Array(32));
 const validAfter = 0n;
 const validBefore = BigInt(Math.floor(Date.now() / 1000) + 300);
 const signature = await account.signTypedData({
-  domain: usdcDomain(chainId, req.token), // req.tokenName/tokenVersion override the defaults if set
+  // The token's own EIP-712 name and version: USDC is "USDC" on Base Sepolia, "USD Coin" on Base.
+  domain: usdcDomain(chainId, req.token, req.tokenName[0], req.tokenVersion[0]),
   types: TRANSFER_WITH_AUTHORIZATION_TYPES,
   primaryType: 'TransferWithAuthorization',
   message: {
