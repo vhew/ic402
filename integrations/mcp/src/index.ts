@@ -1422,7 +1422,7 @@ server.tool(
       .string()
       .optional()
       .describe(
-        'Optional custom EVM JSON-RPC endpoint URL (defaults to a public RPC for the chain). SSRF-validated: private/internal hosts are rejected.',
+        'Optional custom EVM JSON-RPC endpoint URL. The default is an unauthenticated public endpoint for the chain, with no availability promise. SSRF-validated: private/internal hosts are rejected.',
       ),
     confirm: z
       .boolean()
