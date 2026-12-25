@@ -55,6 +55,36 @@ describe('encodeVoucherPayload', () => {
       27, 255, 255, 255, 255, 255, 255, 255, 255, 27, 0, 0, 0, 1, 0, 0, 0, 0,
     ]);
   });
+
+  // The vectors above use an 8-character canister id and never an integer from 24 to 255, so they
+  // skip two CBOR forms every real voucher uses: a text of 24 bytes or more (a canister id is 27
+  // characters: header 0x78 then the length) and the one-byte integer (0x18 then the value).
+  // Added with cborg 7, which rewrote its encoder. The expected bytes were written out from
+  // RFC 8949 by hand, not taken from either encoder. Mirrored in test/sessions.test.mo.
+  it('matches the canister golden vectors for a 27-character canister id and 1-byte integers', () => {
+    // prettier-ignore
+    const prefix = [
+      132, 120, 27, 114, 121, 106, 108, 51, 45, 116, 121, 97, 97, 97, 45, 97, 97, 97, 97, 97, 45,
+      97, 97, 97, 98, 97, 45, 99, 97, 105, 102, 115, 101, 115, 115, 45, 49,
+    ];
+    const cid = 'ryjl3-tyaaa-aaaaa-aaaba-cai';
+    // 255 and 24: the two ends of the one-byte form.
+    expect(Array.from(encodeVoucherPayload(cid, 'sess-1', 255n, 24n))).toEqual([
+      ...prefix,
+      24,
+      255,
+      24,
+      24,
+    ]);
+    // 256 and 23: one past each end (two-byte form, and the value in the header byte).
+    expect(Array.from(encodeVoucherPayload(cid, 'sess-1', 256n, 23n))).toEqual([
+      ...prefix,
+      25,
+      1,
+      0,
+      23,
+    ]);
+  });
 });
 
 describe('signVoucher', () => {
