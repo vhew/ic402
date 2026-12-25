@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import { execSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { keccak_256 } from '@noble/hashes/sha3.js';
+import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { createLocalAgent, createExampleActor, getCanisterId } from './helpers.js';
 import { Actor, HttpAgent } from '@icp-sdk/core/agent';
 import { Secp256k1KeyIdentity } from '@icp-sdk/core/identity/secp256k1';
@@ -141,6 +142,55 @@ const exampleIdl = () =>
     ),
     forceResolveSession: IDL.Func([IDL.Text], [IDL.Variant({ ok: IDL.Null, err: IDL.Text })], []),
     resumePayouts: IDL.Func([], [IDL.Record({ sessions: IDL.Bool, jobs: IDL.Bool })], []),
+    // 2.34.0: the pause before an upgrade, and charges that got no receipt (controller-only).
+    pauseMoney: IDL.Func([IDL.Bool], [], []),
+    moneyInFlight: IDL.Func(
+      [],
+      [
+        IDL.Record({
+          paused: IDL.Bool,
+          payments: IDL.Nat,
+          jobPayouts: IDL.Nat,
+          evmDeposits: IDL.Nat,
+        }),
+      ],
+      ['query'],
+    ),
+    listUnconfirmedCharges: IDL.Func(
+      [],
+      [
+        IDL.Vec(
+          IDL.Record({
+            chainId: IDL.Nat,
+            token: IDL.Text,
+            from: IDL.Text,
+            to: IDL.Text,
+            amount: IDL.Nat,
+            authNonce: IDL.Vec(IDL.Nat8),
+            txHash: IDL.Opt(IDL.Text),
+            since: IDL.Nat,
+          }),
+        ),
+      ],
+      ['query'],
+    ),
+    // 2.34.0: a buyer paying from an EVM address reads and disputes with a wallet signature.
+    getJobResultEvm: IDL.Func(
+      [IDL.Text, IDL.Vec(IDL.Nat8)],
+      [IDL.Variant({ ok: IDL.Opt(IDL.Vec(IDL.Nat8)), err: IDL.Text })],
+      ['query'],
+    ),
+    disputeJobEvm: IDL.Func(
+      [IDL.Text, IDL.Vec(IDL.Nat8), IDL.Text],
+      [IDL.Variant({ ok: IDL.Null, err: IDL.Text })],
+      [],
+    ),
+    resolveDispute: IDL.Func(
+      [IDL.Text, IDL.Bool],
+      [IDL.Variant({ ok: IDL.Null, err: IDL.Text })],
+      [],
+    ),
+    setEvmPayout: IDL.Func([IDL.Text], [IDL.Variant({ ok: IDL.Null, err: IDL.Text })], []),
     setGatewayDerivationPath: IDL.Func(
       [IDL.Vec(IDL.Vec(IDL.Nat8))],
       [IDL.Variant({ ok: IDL.Null, err: IDL.Text })],
@@ -194,6 +244,8 @@ const SimulationMode = IDL.Variant({
   ok: IDL.Null,
   reverted: IDL.Null,
   revertedInconsistent: IDL.Null,
+  revertedUsed: IDL.Null,
+  revertedSilent: IDL.Null,
   inconsistent: IDL.Null,
   error: IDL.Null,
 });
@@ -201,6 +253,7 @@ const SimulationMode = IDL.Variant({
 const LogsMode = IDL.Variant({
   none: IDL.Null,
   cancelled: IDL.Null,
+  cancelledOther: IDL.Null,
   executed: IDL.Nat,
   error: IDL.Null,
   inconsistent: IDL.Null,
@@ -247,6 +300,7 @@ const mockIdl = () =>
     setHoldSimulations: IDL.Func([IDL.Bool], [], []),
     setNonceRereadMode: IDL.Func([NonceRereadMode], [], []),
     setHoldReceipts: IDL.Func([IDL.Bool], [], []),
+    setNonceReadFails: IDL.Func([IDL.Bool], [], []),
     getSimulations: IDL.Func([], [IDL.Nat], ['query']),
     getLastSimulation: IDL.Func(
       [],
@@ -264,30 +318,67 @@ const mockIdl = () =>
     ),
   });
 
-// The gasLimit field of a signed EIP-1559 tx (0x02 || rlp([chainId, nonce, maxPriorityFee,
-// maxFee, gasLimit, ...])). Minimal RLP walk — enough for the five leading integers.
-function gasLimitOf(rawTx: string): bigint {
-  const b = Uint8Array.from(Buffer.from(rawTx.replace(/^0x/, ''), 'hex')).slice(1);
-  const int = (at: number, n: number) => b.slice(at, at + n).reduce((a, x) => a * 256 + x, 0);
-  let p = b[0] >= 0xf8 ? 1 + (b[0] - 0xf7) : 1;
+// A signed EIP-1559 tx (0x02 || rlp([chainId, nonce, maxPriorityFee, maxFee, gasLimit, to, value,
+// data, accessList, yParity, r, s])), read here with another library than the canister's: a minimal
+// RLP walk, noble's keccak256 and noble's signer recovery.
+type Tx = {
+  chainId: bigint;
+  gasLimit: bigint;
+  to: string;
+  value: bigint;
+  data: string;
+  from: string;
+  hash: string;
+};
+function decodeTx(rawTx: string): Tx {
+  const all = Uint8Array.from(Buffer.from(rawTx.replace(/^0x/, ''), 'hex'));
+  expect(all[0]).toBe(2);
+  // One item: where its payload starts and ends.
+  const item = (at: number): [number, number] => {
+    const c = all[at];
+    const len = (n: number) => all.slice(at + 1, at + 1 + n).reduce((a, x) => a * 256 + x, 0);
+    if (c < 0x80) return [at, at + 1];
+    if (c <= 0xb7) return [at + 1, at + 1 + (c - 0x80)];
+    if (c <= 0xbf) return [at + 1 + (c - 0xb7), at + 1 + (c - 0xb7) + len(c - 0xb7)];
+    if (c <= 0xf7) return [at + 1, at + 1 + (c - 0xc0)];
+    return [at + 1 + (c - 0xf7), at + 1 + (c - 0xf7) + len(c - 0xf7)];
+  };
+  const [start, end] = item(1);
+  expect(end).toBe(all.length);
   const items: Uint8Array[] = [];
-  while (items.length < 5) {
-    const c = b[p];
-    if (c < 0x80) {
-      items.push(b.slice(p, p + 1));
-      p += 1;
-    } else if (c <= 0xb7) {
-      items.push(b.slice(p + 1, p + 1 + (c - 0x80)));
-      p += 1 + (c - 0x80);
-    } else {
-      const ll = c - 0xb7;
-      const l = int(p + 1, ll);
-      items.push(b.slice(p + 1 + ll, p + 1 + ll + l));
-      p += 1 + ll + l;
-    }
+  let unsignedEnd = 0; // where the nine signed fields end
+  for (let p = start; p < end;) {
+    const [a, b] = item(p);
+    items.push(all.slice(a, b));
+    p = b;
+    if (items.length === 9) unsignedEnd = p;
   }
-  return items[4].reduce((a, x) => a * 256n + BigInt(x), 0n);
+  expect(items.length).toBe(12);
+  const n = (x: Uint8Array) => x.reduce((a, y) => a * 256n + BigInt(y), 0n);
+  const hex = (x: Uint8Array) => '0x' + Buffer.from(x).toString('hex');
+  const body = all.slice(start, unsignedEnd);
+  const size = body.length;
+  const head =
+    size < 56 ? [0xc0 + size] : size < 256 ? [0xf8, size] : [0xf9, size >> 8, size & 255];
+  const signedHash = keccak_256(Uint8Array.from([2, ...head, ...body]));
+  const signer = new secp256k1.Signature(n(items[10]), n(items[11]), Number(n(items[9])))
+    .recoverPublicKey(signedHash)
+    .toBytes(false);
+  return {
+    chainId: n(items[0]),
+    gasLimit: n(items[4]),
+    to: hex(items[5]),
+    value: n(items[6]),
+    data: hex(items[7]),
+    from: hex(keccak_256(signer.slice(1)).slice(12)),
+    hash: hex(keccak_256(all)),
+  };
 }
+// The calldata of ERC-20 transfer(to, amount), written out.
+const transferData = (to: string, amount: bigint) =>
+  '0xa9059cbb' +
+  to.toLowerCase().replace(/^0x/, '').padStart(64, '0') +
+  amount.toString(16).padStart(64, '0');
 
 const hexBytes = (h: string) => Uint8Array.from(Buffer.from(h.replace(/^0x/, ''), 'hex'));
 
@@ -319,7 +410,14 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
       full = createExampleActor(agent, exampleId);
     } catch {
       skip = true;
+      return;
     }
+    // A freshly installed example derives its EVM address by a timer; until then it takes no payment.
+    await until(async () => (await full.gatewayRecipient()).length === 1);
+    // The snapshot test of an earlier run stays in the canister's history, and a reinstall holds
+    // payouts for it, as it should.
+    await example.checkPayouts();
+    await example.resumePayouts();
   });
 
   // Skip-enforcement: this suite needs the example RE-POINTED at the mock (a plain
@@ -348,6 +446,10 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
   });
 
   const sweep = () => example.sweepEvm(CHAIN_ID, USDC, TO, AMOUNT);
+  // The n-th tx sent since the mock's reset, and its hash (which the mock answers too, as the real
+  // EVM-RPC canister does).
+  const sentTx = async (n: number) => decodeTx((await mock.getSentTxs())[n - 1]);
+  const sendHash = async (n: number) => (await sentTx(n)).hash;
 
   it('confirmed receipt (status=1) → #confirmed, and a real signed tx was broadcast exactly once', async () => {
     if (skip) return;
@@ -359,7 +461,16 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     // handed us are a real signed RLP tx (hex), proving the tECDSA-sign + RLP path actually ran.
     const sent: string[] = await mock.getSentTxs();
     expect(sent.length).toBe(1);
-    expect(sent[0]).toMatch(/^0x[0-9a-fA-F]{2,}$/);
+    // The money: this token, this payee, this amount, from the canister's own address (vacuous-tests-1).
+    const tx = decodeTx(sent[0]);
+    expect(tx).toMatchObject({
+      chainId: CHAIN_ID,
+      to: USDC.toLowerCase(),
+      value: 0n,
+      data: transferData(TO, AMOUNT),
+      from: ((await full.gatewayRecipient())[0] as string).toLowerCase(),
+    });
+    expect(res.confirmed).toBe(tx.hash);
     expect(await mock.getReceiptPolls()).toBe(1n); // confirmed on the first poll
   });
 
@@ -369,7 +480,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     const res = await sweep();
     expect(res).toHaveProperty('confirmed');
     const sent: string[] = await mock.getSentTxs();
-    expect(gasLimitOf(sent[0])).toBe(100_000n);
+    expect(decodeTx(sent[0]).gasLimit).toBe(100_000n);
   });
 
   it('reverted receipt (status=0) → #reverted, with the tx still broadcast once', async () => {
@@ -943,7 +1054,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     await expect(stranger.listUnfinishedSessions()).rejects.toThrow();
   });
 
-  it('a job is checked before its payment: an EVM payer cannot buy a buyer-confirmed service, nor send oversized parameters', async () => {
+  it('a job is checked before its payment: oversized parameters are refused before anything is charged', async () => {
     if (skip) return;
     await mock.reset();
     const register = async (verification: string) => {
@@ -967,18 +1078,18 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
       (await full.submitServiceRequest(id, [], [])).paymentRequired.map(
         (r: { network: string }) => r.network.split(':')[0],
       );
-    expect(new Set(await networks(confirmed))).toEqual(new Set(['icp']));
+    // 2.34.0: a wallet can dispute (disputeJobEvm), so a buyer-confirmed service is sold to it too.
+    expect(new Set(await networks(confirmed))).toEqual(new Set(['icp', 'eip155']));
     expect(new Set(await networks(auto))).toEqual(new Set(['icp', 'eip155']));
     const http = (id: string) => fetch(`${raw()}/service/${id}`);
-    expect((await http(confirmed)).status).toBe(400);
+    expect((await http(confirmed)).status).toBe(402);
     expect((await http(auto)).status).toBe(402);
 
     const sig = await evmSessionSig(50_000n);
     const buy = (id: string, params: Uint8Array) => full.submitServiceRequest(id, params, [sig]);
-    expect((await buy(confirmed, randomBytes(8))).error).toContain('cannot dispute');
     expect((await buy(auto, randomBytes(262_145))).error).toContain('Request too large');
     // Within the limits it goes on to the payment, which was signed for another amount.
-    expect((await buy(auto, randomBytes(8))).error).not.toMatch(/cannot dispute|too large/);
+    expect((await buy(auto, randomBytes(8))).error).not.toMatch(/too large/);
     expect(await mock.sentTxCount()).toBe(0n);
     for (const id of [confirmed, auto]) await full.disableService(id);
   });
@@ -1293,29 +1404,25 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     return Buffer.from(JSON.stringify(p)).toString('base64');
   }
   const soon = () => ({ validBefore: String(Math.floor(Date.now() / 1000) + 30) });
-  // The first paid answer's tx: the mock's first send since its reset.
-  const firstTx = '0x' + '1'.padStart(64, '0');
 
-  it('2.31.0: a replay of a settled payment is final and names its tx: with its used nonce, with a fresh one, after its window', async () => {
+  it('2.31.0: a replay of a settled payment is final and names its tx: with a fresh server nonce, and after its window', async () => {
     // Mutations (Gateway.settleCore): drop noteSettled on #confirmed (no tx named); drop the
-    // lookup, or move it below the server nonce (the first replay reads expired: "request a new
-    // 402") or below the validity window (the last one reads expired).
+    // lookup, or move it below the validity window (the last one reads expired).
     if (skip) return;
     await mock.reset();
     const h = await searchPayment();
     expect((await paySearch(h)).status).toBe(200);
     const fresh = await searchChallenge();
     const replays = [
-      h, // its own server nonce, used up
       altered(h, fresh), // a fresh server nonce
       altered(h, fresh, soon()), // less than MIN_VALIDITY_SECONDS left
-      forged(h), // no signature is needed: the settled tx is public
+      forged(altered(h, fresh)), // no signature is needed: the settled tx is public
     ];
     for (const replay of replays) {
       const r = await paidRouteResult(await paySearch(replay)); // a 402: no second result
       expect(r.success).toBe(false);
       expect(r.errorReason).toBe('settlement_pending');
-      expect(r.transaction).toBe(firstTx);
+      expect(r.transaction).toBe(await sendHash(1));
     }
     expect(await mock.getSimulations()).toBe(1n);
     expect(await mock.sentTxCount()).toBe(1n);
@@ -1341,7 +1448,8 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     const fresh = await searchChallenge();
     const replay = await paidRouteResult(await paySearch(altered(h, fresh)));
     expect(replay.errorReason).toBe('settlement_pending'); // as before
-    expect(replay.transaction).toBe(''); // a tx here would say that it settled
+    // 2.34.0: the pending answer names the tx to look up, as the first answer did.
+    expect(replay.transaction).toBe(await sendHash(1));
     // Mutation: a refusal by the payer's policy for a remembered authorization ("..._error").
     const policy = await full.getPolicyConfig();
     await full.setPolicy({ ...policy, maxPerTransaction: [1n] });
@@ -1372,7 +1480,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
       expect(await full.endSession(opened.ok.id)).toHaveProperty('ok');
     }
     expect(replay.err).toContain(
-      `already broadcast by this canister in tx ${firstTx} and settled there`,
+      `already broadcast by this canister in tx ${await sendHash(1)} and settled there`,
     );
     expect(replay.err).toContain('do NOT retry payment');
     const sent = await mock.sentTxCount();
@@ -1467,8 +1575,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     const opened = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
     expect(opened).toHaveProperty('err'); // "Settlement pending …": tracked, no session
     expect(await example.clearEvmPayerCooldowns()).toBe(1n); // 2.23.1: the payer is held meanwhile
-    // The mock echoes "0x" + the send's 1-based index, zero-padded: the first send after reset.
-    const txHash = '0x' + '1'.padStart(64, '0');
+    const txHash = await sendHash(1);
     const deps: { txHash: string }[] = await example.listPendingEvmDeposits();
     expect(deps.map((d) => d.txHash)).toContain(txHash);
     expect(await example.reconcileEvmDeposit(txHash)).toHaveProperty('stillPending');
@@ -1481,7 +1588,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     await mock.reset();
     await mock.setReceiptMode({ pendingThenConfirmed: 999n });
     expect(await full.openSession(sessionCfg, await evmSessionSig(50_000n))).toHaveProperty('err');
-    const txHash = '0x' + '1'.padStart(64, '0');
+    const txHash = await sendHash(1);
     await mock.setLatestNonce(1_000_000n); // the nonce IS taken…
     // …but providers disagree, or error: a mined deposit read during lag looks like this. Before
     // round 2 both were "dropped" and, with the authorization read as unused, the tracker of a
@@ -1507,7 +1614,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     await mock.reset();
     await mock.setReceiptMode({ pendingThenConfirmed: 999n });
     expect(await full.openSession(sessionCfg, await evmSessionSig(50_000n))).toHaveProperty('err');
-    const txHash = '0x' + '1'.padStart(64, '0');
+    const txHash = await sendHash(1);
     await mock.setLatestNonce(1_000_000n);
     await mock.setAuthStateMode({ used: null }); // another tx executed it (or it was cancelled)
     const used = await example.reconcileEvmDeposit(txHash);
@@ -1604,7 +1711,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
       // through the close: the session rested #closing with no parked tx, and reconcileSession
       // answered "no parked tx — use forceResolveSession".
       const closed = await full.endSession(opened.ok.id);
-      const refundHash = '0x' + (sends + 1n).toString().padStart(64, '0'); // the mock's echo
+      const refundHash = await sendHash(Number(sends) + 1);
       expect(closed.settlementPending).toContain(refundHash);
       await mock.setReceiptMode({ confirmed: null });
       const reconciled = await example.reconcileSession(opened.ok.id);
@@ -1645,7 +1752,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     await mock.setReceiptMode({ pendingThenConfirmed: 999n });
     expect(await full.openSession(sessionCfg, await evmSessionSig(50_000n))).toHaveProperty('err');
     expect(await example.clearEvmPayerCooldowns()).toBe(1n); // 2.23.1: the payer is held meanwhile
-    return '0x' + '1'.padStart(64, '0');
+    return sendHash(1);
   }
   const tracked = async (txHash: string) =>
     ((await example.listPendingEvmDeposits()) as { txHash: string }[]).some(
@@ -1756,8 +1863,8 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
   const AUTH_CANCELED = evTopic('AuthorizationCanceled(address,bytes32)');
   const ERC20_TRANSFER = evTopic('Transfer(address,address,uint256)');
   const topicOf = (a: string) => '0x' + a.replace(/^0x/, '').toLowerCase().padStart(64, '0');
+  const hexOf = (b: Uint8Array | number[]) => '0x' + Buffer.from(b).toString('hex');
   const MOCK_RECEIPT_BLOCK = 24_000_000n; // the block of every receipt the mock reports
-  const sendHash = (n: number) => '0x' + String(n).padStart(64, '0'); // the mock's n-th send since reset
 
   // Seconds left on the payer's cooldown, read from the refusal of a session open (its text names
   // the end). The refusal comes before the open's simulation, so nothing is checked or sent.
@@ -1795,11 +1902,12 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     await settleRevertsUsed();
     await mock.setLogsMode({ cancelled: null });
     const req = await searchChallenge();
-    const res = await paySearch(await searchPaymentFor(req));
+    const paid = await searchPaymentFor(req);
+    const res = await paySearch(paid);
     expect(res.status).toBe(402);
     expect((await res.json()).errorReason).toBe('invalid_transaction_state'); // final, not pending
     expect(await mock.getLogsCalls()).toBe(1n);
-    expect(await mock.getLastReceiptHash()).toEqual([sendHash(1)]); // the reverted tx's, read again
+    expect(await mock.getLastReceiptHash()).toEqual([await sendHash(1)]); // the reverted tx's, read again
     // The read: the token's three events for (payer, nonce) or (payer → payee), over the 500 blocks
     // up to the reverted tx's block.
     const [f] = await mock.getLastLogsFilter();
@@ -1810,6 +1918,10 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     const [topics] = f.topics;
     expect(topics[0]).toEqual([AUTH_USED, AUTH_CANCELED, ERC20_TRANSFER]);
     expect(topics[1]).toEqual([topicOf(self)]);
+    // The authorization's own nonce, not the server's.
+    const signedNonce = JSON.parse(Buffer.from(paid, 'base64').toString('utf8')).payload
+      .authorization.nonce as string;
+    expect(topics[2][0].toLowerCase()).toBe(signedNonce.toLowerCase());
     expect(topics[2][1]).toBe(topicOf(req.payTo as string));
     expect(await coolingSecondsLeft()).toBeGreaterThan(3000); // the full hour
     // The server nonce was unlocked: a fresh authorization under the same challenge goes through.
@@ -1848,7 +1960,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     const self = (await full.gatewayRecipient())[0] as string;
     expect(f.topics[0][1]).toEqual([topicOf(self)]);
     expect(f.topics[0][2][1]).toBe(topicOf(splitAddr));
-    expect(await mock.getLastReceiptHash()).toEqual([sendHash(2)]);
+    expect(await mock.getLastReceiptHash()).toEqual([await sendHash(2)]);
     expect(split.settlementPending).toContain('the payment ARRIVED through that transaction');
     expect(split.settlementPending).toContain(`1000 reached the split ${splitAddr}`);
     expect(split.settlementPending).toContain('not both');
@@ -1887,25 +1999,29 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     expect(cancelled.err).toContain('Settlement failed');
     expect(cancelled.err).toContain('the payer cancelled the deposit authorization on chain');
     expect(await coolingSecondsLeft()).toBeGreaterThan(3000);
-    expect(await mock.getLastReceiptHash()).toEqual([sendHash(1)]);
+    expect(await mock.getLastReceiptHash()).toEqual([await sendHash(1)]);
     await example.clearEvmPayerCooldowns();
     // From another payer, so the payer and the payee the read names differ.
     await mock.setLogsMode({ executed: 50_000n });
     const otherFrom = (await full.evmAddressAt(OTHER_PATH)).ok as string;
     const payTo = (await full.gatewayRecipient())[0] as string;
-    const executed = await full.openSession(
-      sessionCfg,
-      await otherPayerSessionSig(OTHER_PATH, 50_000n),
-    );
+    const deposit = await otherPayerSessionSig(OTHER_PATH, 50_000n);
+    const executed = await full.openSession(sessionCfg, deposit);
     expect(executed.err).toContain('Settlement pending');
     expect(executed.err).toContain('the deposit ARRIVED through that transaction');
     const [f] = await mock.getLastLogsFilter();
     expect(f.topics[0][1]).toEqual([topicOf(otherFrom)]);
+    expect(f.topics[0][2][0]).toBe(hexOf(deposit.authorization[0].nonce));
     expect(f.topics[0][2][1]).toBe(topicOf(payTo));
-    expect(await mock.getLastReceiptHash()).toEqual([sendHash(2)]);
+    expect(await mock.getLastReceiptHash()).toEqual([await sendHash(2)]);
     let left = await coolingSecondsLeft(await otherPayerSessionSig(OTHER_PATH, 50_000n));
     expect(left).toBeGreaterThan(200);
     expect(left).toBeLessThanOrEqual(300);
+    await example.clearEvmPayerCooldowns();
+    // An event about another authorization says nothing about this one.
+    await mock.setLogsMode({ cancelledOther: null });
+    const foreign = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+    expect(foreign.err).toContain('could not tell which');
     await example.clearEvmPayerCooldowns();
     await mock.setLogsMode({ error: null });
     const unreadable = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
@@ -1913,8 +2029,8 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     expect(unreadable.err).toContain('could not tell which');
     left = await coolingSecondsLeft();
     expect(left).toBeGreaterThan(3000); // 2.26.0: an hour
-    expect(await mock.getLogsCalls()).toBe(3n);
-    expect(await mock.sentTxCount()).toBe(3n);
+    expect(await mock.getLogsCalls()).toBe(4n);
+    expect(await mock.sentTxCount()).toBe(4n);
   });
 
   it('reconcileEvmDeposit: a reverted deposit the payer cancelled is dropped; one another tx executed is kept as arrived; unreadable events keep it', async () => {
@@ -1922,11 +2038,10 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     await mock.reset();
     // A pending deposit from another payer, so the payer and the payee the read names differ.
     await mock.setReceiptMode({ pendingThenConfirmed: 999n });
-    expect(
-      await full.openSession(sessionCfg, await otherPayerSessionSig(OTHER_PATH, 50_000n)),
-    ).toHaveProperty('err');
+    const deposit = await otherPayerSessionSig(OTHER_PATH, 50_000n);
+    expect(await full.openSession(sessionCfg, deposit)).toHaveProperty('err');
     expect(await example.clearEvmPayerCooldowns()).toBe(1n);
-    const txHash = sendHash(1);
+    const txHash = await sendHash(1);
     expect(await tracked(txHash)).toBe(true);
     await mock.setReceiptMode({ reverted: null });
     await mock.setAuthStateMode({ used: null });
@@ -1934,6 +2049,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     expect((await example.reconcileEvmDeposit(txHash)).err).toContain('could not tell which');
     const [f] = await mock.getLastLogsFilter();
     expect(f.topics[0][1]).toEqual([topicOf((await full.evmAddressAt(OTHER_PATH)).ok as string)]);
+    expect(f.topics[0][2][0]).toBe(hexOf(deposit.authorization[0].nonce));
     expect(f.topics[0][2][1]).toBe(topicOf((await full.gatewayRecipient())[0] as string));
     expect(await mock.getLastReceiptHash()).toEqual([txHash]);
     expect(await tracked(txHash)).toBe(true);
@@ -1970,9 +2086,312 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     const notMined = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
     expect(notMined.err).toContain('broadcast but not yet confirmed');
     expect(notMined.err).not.toContain('confirmation unavailable');
-    // All three were broadcast and are tracked for reconcileEvmDeposit (the mock's hashes: the
-    // 1-based send index after reset, zero-padded).
-    for (const n of ['1', '2', '3']) expect(await tracked('0x' + n.padStart(64, '0'))).toBe(true);
+    // All three were broadcast and are tracked for reconcileEvmDeposit.
+    for (const n of [1, 2, 3]) expect(await tracked(await sendHash(n))).toBe(true);
+  });
+
+  // ── 2.34.0 ──
+
+  // What GET /content/<id> sells here: one small chunk.
+  async function storedContent(id: string): Promise<string> {
+    const bytes = new TextEncoder().encode('paid for once');
+    const stored = await full.uploadContent(id, 'text/plain', bytes);
+    if (!('ok' in stored)) expect(JSON.stringify(stored)).toMatch(/exists/i);
+    return `/content/${id}`;
+  }
+  // A signed payment for `path`, under its own 402 challenge, from the payer at `derivation`.
+  async function paymentFor(path: string, derivation: Uint8Array[] = OTHER_PATH): Promise<string> {
+    const challenge = await fetch(`${raw()}${path}`);
+    expect(challenge.status).toBe(402);
+    const req = (await challenge.json()).accepts.find(
+      (a: { network: string }) => a.network === 'eip155:8453',
+    );
+    const amount = BigInt(req.amount);
+    const a = await otherPayerAuthorization(derivation, amount);
+    return editHeader(await settleBody(1000n), (payment) => {
+      payment.accepted = req;
+      payment.payload = {
+        signature: a.signature,
+        authorization: {
+          from: a.from,
+          to: a.payTo,
+          value: amount.toString(),
+          validAfter: '0',
+          validBefore: a.validBefore.toString(),
+          nonce: hexOf(a.nonce),
+        },
+      };
+    });
+  }
+  const pay = (path: string, header: string) =>
+    fetch(`${raw()}${path}`, { headers: { 'PAYMENT-SIGNATURE': header } });
+  const settlementOf = (res: Response): SettleResult =>
+    JSON.parse(Buffer.from(res.headers.get('payment-response') ?? '', 'base64').toString('utf8'));
+
+  it('2.34.0: a payer whose answer was lost sends the same request again and gets what it bought, charged once', async () => {
+    // Mutations (example): drop the paidBefore check of a route (the repeat answers
+    // settlement_pending with nothing delivered); or drop its URL comparison (one payment collects
+    // every resource). (Library) settledReceipt ignores the server nonce.
+    if (skip) return;
+    await mock.reset();
+    const path = await storedContent('lost-answer');
+    const paid = await paymentFor(path);
+    const first = await pay(path, paid);
+    expect(first.status).toBe(200);
+    expect(await first.text()).toBe('paid for once');
+    const again = await pay(path, paid);
+    expect(again.status).toBe(200);
+    expect(await again.text()).toBe('paid for once');
+    expect(settlementOf(again)).toEqual(settlementOf(first));
+    expect(settlementOf(first).transaction).toBe(await sendHash(1));
+    // Not for another resource, and not without the server nonce the payment settled with: the
+    // rest of a payment is public on chain.
+    const other = await pay(await storedContent('lost-answer-2'), paid);
+    expect((await paidRouteResult(other)).errorReason).toBe('settlement_pending');
+    const stranger = altered(paid, (await (await fetch(`${raw()}${path}`)).json()).accepts[0]);
+    expect((await paidRouteResult(await pay(path, stranger))).errorReason).toBe(
+      'settlement_pending',
+    );
+    const search = await paymentFor('/search?q=x');
+    const results = await (await pay('/search?q=x', search)).text();
+    expect(await (await pay('/search?q=x', search)).text()).toBe(results);
+    expect((await pay('/search?q=y', search)).status).toBe(402);
+    expect(await mock.sentTxCount()).toBe(2n);
+    // Deleted since: the answer says that the payment went through, and where. (Mutation: refuse the
+    // request before looking whether it was paid for.)
+    expect(await full.deleteContent('lost-answer')).toHaveProperty('ok');
+    const gone = await pay(path, paid);
+    expect(gone.status).toBe(404);
+    expect(settlementOf(gone)).toEqual(settlementOf(first));
+  });
+
+  it('2.34.0: a payment sent but not confirmed names its tx in the answer, and the operator finds it listed', async () => {
+    // Mutations: settleResultJson names a tx only for a settled payment (the payer is told "pending"
+    // with nothing to look up); or settleCore does not note the charge on its #pending path.
+    if (skip) return;
+    await mock.reset();
+    await mock.setReceiptMode({ pendingThenConfirmed: 999n });
+    const path = await storedContent('unconfirmed');
+    const paid = await paymentFor(path);
+    const res = await paidRouteResult(await pay(path, paid));
+    const tx = await sentTx(1);
+    expect(res).toMatchObject({ success: false, errorReason: 'settlement_pending' });
+    expect(res.transaction).toBe(tx.hash);
+    const listed = (await example.listUnconfirmedCharges()) as {
+      txHash: string[];
+      from: string;
+      amount: bigint;
+      since: bigint;
+    }[];
+    const mine = listed.find((c) => c.txHash[0] === tx.hash)!;
+    expect(mine.amount).toBe(5_000n);
+    expect(Math.abs(Number(mine.since) - Date.now() / 1000)).toBeLessThan(300);
+    expect(tx.data.slice(0, 10)).toBe('0xe3ee160e'); // transferWithAuthorization
+    expect(tx.data).toContain(mine.from.toLowerCase().slice(2));
+  });
+
+  it('2.34.0: an authorization the token says is already used is never answered "failed, pay again"', async () => {
+    // As after an upgrade that made the canister forget the payment. Mutations (Gateway.settleCore,
+    // Sessions.openEvmSession): answer every simulation revert as failed: the payer pays twice; or
+    // take an unreadable authorization for an unused one.
+    // Seven refused checks: the budget is 10, and one more every 6 seconds.
+    if (skip) return;
+    const pending = ['settlement_pending', 'Settlement pending'] as const;
+    const failed = ['invalid_transaction_state', 'Settlement failed'] as const;
+    for (const [revert, state, [reason, open], reads, session] of [
+      [{ revertedUsed: null }, { unused: null }, pending, 0n, true], // the revert's own words say it
+      [{ reverted: null }, { used: null }, failed, 0n, false], // a short balance: checked after the nonce
+      [{ revertedSilent: null }, { used: null }, pending, 1n, false], // no reason: the token is asked
+      [{ revertedSilent: null }, { error: null }, pending, 2n, true],
+      [{ revertedSilent: null }, { unused: null }, failed, 1n, false],
+    ] as const) {
+      await mock.reset();
+      await mock.setSimulationMode(revert);
+      await mock.setAuthStateMode(state);
+      const charge = await paidRouteResult(await paySearch(await searchPayment()));
+      expect(charge.errorReason).toBe(reason);
+      await example.clearEvmPayerCooldowns();
+      if (session) {
+        const opened = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+        expect(opened.err).toContain(open);
+        await example.clearEvmPayerCooldowns();
+      }
+      expect(await mock.getEthCalls()).toBe(reads);
+      expect(await mock.sentTxCount()).toBe(0n);
+    }
+  });
+
+  it('2.34.0: a bought file in chunks of the largest size can be read', async () => {
+    // Mutation (ContentStore): decrypt with mo:chacha again: the query runs out of instructions
+    // (IC0522) after the buyer has paid.
+    if (skip) return;
+    await mock.reset();
+    const size = 1_572_864;
+    const chunk = (k: number) => Uint8Array.from({ length: size }, (_, i) => (i * 7 + k + 1) & 255);
+    const id = `big-${Date.now()}`;
+    const mime = 'application/octet-stream';
+    expect(await full.uploadContentInit(id, mime, 2n * BigInt(size), 2n)).toHaveProperty('ok');
+    for (const k of [0, 1]) {
+      expect(await full.uploadContentChunk(id, BigInt(k), chunk(k))).toHaveProperty('ok');
+    }
+    const self = (await full.gatewayRecipient())[0] as string;
+    const bought = await full.getContent(id, [await sigTo(self, 5_000n)]);
+    for (const k of [0, 1]) {
+      const [got] = await full.getChunk(bought.ok.grant, BigInt(k));
+      expect(Buffer.compare(Buffer.from(got), Buffer.from(chunk(k)))).toBe(0);
+    }
+  });
+
+  it('2.34.0: a send whose nonce read fails sends nothing, and the same payment or deposit goes through later', async () => {
+    // Mutations: sign on an unreadable nonce; or keep the authorization claimed after a refusal
+    // that sent nothing (Sessions.openEvmSession, Gateway.settleCore): the retry reads "already
+    // broadcast".
+    if (skip) return;
+    await mock.reset();
+    await mock.setNonceReadFails(true);
+    const paid = await searchPayment();
+    const deposit = await evmSessionSig(50_000n);
+    expect((await paidRouteResult(await paySearch(paid))).errorReason).toBe('settlement_retry');
+    expect((await full.openSession(sessionCfg, deposit)).err).toContain('retry this same payment');
+    expect(await sweep()).toHaveProperty('err');
+    expect(await mock.sentTxCount()).toBe(0n);
+    await mock.setNonceReadFails(false);
+    expect((await paySearch(paid)).status).toBe(200);
+    const opened = await full.openSession(sessionCfg, deposit);
+    expect(opened).toHaveProperty('ok');
+    expect(await full.endSession(opened.ok.id)).toHaveProperty('ok');
+    expect(await mock.sentTxCount()).toBe(3n); // the charge, the deposit, its refund
+    // The refund: the whole unused deposit, to the wallet that paid it.
+    expect(await sentTx(3)).toMatchObject({
+      to: USDC.toLowerCase(),
+      data: transferData(deposit.sender, 50_000n),
+    });
+  });
+
+  it('2.34.0: while money is paused nothing is sent or charged, and the same payment goes through afterwards', async () => {
+    if (skip) return;
+    await mock.reset();
+    const opened = await full.openSession(sessionCfg, await evmSessionSig(50_000n));
+    expect(opened).toHaveProperty('ok');
+    const paid = await searchPayment();
+    const deposit = await evmSessionSig(50_000n);
+    // A payment that runs when the pause begins is counted until it ends.
+    await mock.reset();
+    await mock.setHoldSimulations(true);
+    const held = await searchPayment();
+    const running = paySearch(held);
+    await until(simulationReached);
+    await example.pauseMoney(true);
+    try {
+      expect(await example.moneyInFlight()).toMatchObject({ paused: true, payments: 1n });
+      // Sent again while the first try runs: not "nothing was charged".
+      expect((await paidRouteResult(await paySearch(held))).errorReason).toBe('settlement_pending');
+      await mock.setHoldSimulations(false);
+      expect((await running).status).toBe(200);
+      expect((await paySearch(held)).status).toBe(200); // bought before the pause: served
+      expect((await paidRouteResult(await pay('/search?q=y', held))).errorReason).toBe(
+        'settlement_pending',
+      );
+      expect(await example.moneyInFlight()).toMatchObject({ payments: 0n, jobPayouts: 0n });
+      expect((await paidRouteResult(await paySearch(paid))).errorReason).toBe('settlement_retry');
+      expect((await full.openSession(sessionCfg, deposit)).err).toContain('paused for an upgrade');
+      expect((await full.endSession(opened.ok.id)).settlementFailed).toContain('paused');
+      expect(await mock.sentTxCount()).toBe(1n);
+    } finally {
+      await mock.setHoldSimulations(false);
+      await example.pauseMoney(false);
+    }
+    expect((await paySearch(paid)).status).toBe(200);
+    expect(await full.endSession(opened.ok.id)).toHaveProperty('ok');
+    const stranger = Actor.createActor(exampleIdl, {
+      agent: await HttpAgent.create({ host: 'http://localhost:4944', shouldFetchRootKey: true }),
+      canisterId: exampleId,
+    });
+    await expect(stranger.pauseMoney(true)).rejects.toThrow();
+    await expect(stranger.moneyInFlight()).rejects.toThrow();
+    await expect(stranger.listUnconfirmedCharges()).rejects.toThrow();
+  });
+
+  it('2.34.0: a wallet buys a job over HTTP, reads the result and disputes it with its signature; the refund and a payout pay the right account', async () => {
+    // Mutations (example): start a second job for a repeated payment; or let anyone read the result.
+    // (Library) EvmSender.sendErc20Transfer: swap the calldata words, or pay another amount.
+    if (skip) return;
+    await mock.reset();
+    const registered = await full.registerService(
+      `evm-outbound wallet buyer ${Date.now()}`,
+      'evm-outbound suite',
+      { Async: null },
+      { Exact: 1_000n },
+      'BuyerConfirm:3600',
+      [],
+      [],
+      { Poll: null },
+      3_600n,
+    );
+    const service = registered.ok as string;
+    expect(await full.enableService(service)).toHaveProperty('ok');
+    const payout = '0x' + '5a'.repeat(20);
+    expect(await example.setEvmPayout(payout)).toHaveProperty('ok');
+    const path = `/service/${service}`;
+    const buyer = (await full.evmAddressAt(OTHER_PATH)).ok as string;
+    // The typed data of the library's buyerActionDigest, signed as a wallet signs it.
+    const sign = async (action: string, jobId: string): Promise<Uint8Array> => {
+      const k256 = (b: Uint8Array) => Buffer.from(keccak_256(b));
+      const text = (s: string) => k256(Buffer.from(s, 'utf8'));
+      const domain = k256(
+        Buffer.concat([
+          text(
+            'EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)',
+          ),
+          text('ic402 buyer action'),
+          text('1'),
+          Buffer.from(CHAIN_ID.toString(16).padStart(64, '0'), 'hex'),
+          Buffer.alloc(32),
+        ]),
+      );
+      const struct = k256(
+        Buffer.concat([
+          text('BuyerAction(string action,string jobId,string canister)'),
+          text(action),
+          text(jobId),
+          text(exampleId),
+        ]),
+      );
+      return hexBytes((await full.signTypedDataAt(OTHER_PATH, domain, struct)).ok.signature);
+    };
+    try {
+      const jobs: string[] = [];
+      for (let k = 0; k < 2; k++) {
+        const paid = await paymentFor(path);
+        const bought = await pay(path, paid);
+        expect(bought.status).toBe(200);
+        const { jobId } = await bought.json();
+        // The answer was lost: the same payment names the same job.
+        expect((await (await pay(path, paid)).json()).jobId).toBe(jobId);
+        expect(await full.claimJob(jobId)).toHaveProperty('ok');
+        const result = new TextEncoder().encode('the result');
+        expect(await full.submitJobResult(jobId, result, [], [])).toHaveProperty('ok');
+        jobs.push(jobId);
+      }
+      expect(new Set(jobs).size).toBe(2);
+      expect(await mock.sentTxCount()).toBe(2n);
+      const [disputed, accepted] = jobs;
+      const read = await example.getJobResultEvm(disputed, await sign('read', disputed));
+      expect(Buffer.from(read.ok[0]).toString()).toBe('the result');
+      const wrong = await example.getJobResultEvm(accepted, await sign('read', disputed));
+      expect(wrong.err).toContain('does not authorize');
+      expect(
+        await example.disputeJobEvm(disputed, await sign('dispute', disputed), 'not as described'),
+      ).toHaveProperty('ok');
+      expect(await example.resolveDispute(disputed, true)).toHaveProperty('ok');
+      expect(await example.resolveDispute(accepted, false)).toHaveProperty('ok');
+      const self = ((await full.gatewayRecipient())[0] as string).toLowerCase();
+      const usdc = { chainId: CHAIN_ID, to: USDC.toLowerCase(), value: 0n, from: self };
+      expect(await sentTx(3)).toMatchObject({ ...usdc, data: transferData(buyer, 1_000n) });
+      expect(await sentTx(4)).toMatchObject({ ...usdc, data: transferData(payout, 1_000n) });
+    } finally {
+      await full.disableService(service);
+    }
   });
 
   // ── Cooldown and the budget of refused checks (2.23.1). Keep these last: the budget test leaves

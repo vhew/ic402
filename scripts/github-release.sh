@@ -14,8 +14,8 @@ trap 'rm -f "$NOTES"' EXIT
 # Body of the "## v<version> — ..." section, up to the next "## v" heading.
 awk -v h="## v$V " 'index($0,h)==1{f=1;next} f&&/^## v/{exit} f{print}' CHANGELOG.md > "$NOTES"
 if [ ! -s "$NOTES" ]; then
-  echo "::warning::no CHANGELOG section for v$V: the release gets a minimal note"
-  printf 'ic402 v%s\n' "$V" > "$NOTES"
+  echo "::error::CHANGELOG.md has no section '## v$V ', which the release notes are taken from" >&2
+  exit 1
 fi
 
 if [ "${1:-}" = "--dry-run" ]; then

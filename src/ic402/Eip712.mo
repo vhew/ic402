@@ -62,6 +62,20 @@ module {
   // Public API
   // ═══════════════════════════════════════════════════════════════════════
 
+  /// The EIP-712 domain name of a token configured without one: the 402 challenge names it to the payer
+  /// and the signature check uses it, so both ask here. "USD Coin", except Circle's USDC on Base Sepolia,
+  /// OP Sepolia and Ethereum Sepolia, whose contracts say "USDC". Any other token whose contract says
+  /// something else needs its `name` configured, or every payment in it is refused as badly signed.
+  public func defaultTokenName(chainId : Nat, tokenAddress : [Nat8]) : Text {
+    let usdc = switch (chainId) {
+      case (84532) { "0x036cbd53842c5426634e7929541ec2318f3dcf7e" };
+      case (11155420) { "0x5fd84259d66cd46123540766be93dfe6d43130d7" };
+      case (11155111) { "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238" };
+      case (_) { return "USD Coin" };
+    };
+    if (tokenAddress == EvmUtils.hexToBytes(usdc)) { "USDC" } else { "USD Coin" };
+  };
+
   /// Compute the EIP-712 domain separator for a USDC contract.
   /// USDC uses name="USD Coin", version="2" across all chains.
   public func usdcDomainSeparator(chainId : Nat, tokenAddress : [Nat8]) : [Nat8] {
@@ -168,7 +182,7 @@ module {
     };
     if (not EvmAddress.isLowS(s)) return null;
 
-    let name = switch (tokenName) { case (?n) { n }; case (null) { "USD Coin" } };
+    let name = switch (tokenName) { case (?n) { n }; case (null) { defaultTokenName(chainId, tokenAddress) } };
     let version = switch (tokenVersion) { case (?v) { v }; case (null) { "2" } };
     let domSep = domainSeparator(name, version, chainId, tokenAddress);
     let structHash = hashTransferWithAuthorization(from, to, value, validAfter, validBefore, nonce);

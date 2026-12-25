@@ -132,6 +132,10 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # idl.ts is written by hand: hold it to the .did that did-sync keeps in step with main.mo. The
+      # self-test plants a drift of every kind and requires the gate to name it.
+      - run: node scripts/check-idl-did.mjs
+      - run: node scripts/check-idl-did.mjs --self-test
       - run: pnpm build:client
       - run: pnpm exec vitest run
 

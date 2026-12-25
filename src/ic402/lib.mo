@@ -84,6 +84,7 @@ module {
   public type SessionState = Types.SessionState;
   /// Session lifecycle status.
   public type SessionStatus = Types.SessionStatus;
+  public type UnfinishedSession = Types.UnfinishedSession;
   /// Cumulative payment voucher signed by the session payer.
   public type Voucher = Types.Voucher;
   /// Outcome of voucher consumption.

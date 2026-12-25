@@ -47,8 +47,6 @@ example/zk-verifier/target/
 # Claude Code
 .claude/
 
-# npm auth — a PER-REPO literal token lives in a LOCAL, gitignored `.npmrc` (never committed).
-# pnpm won't expand env vars in a project .npmrc, so the token is literal; gitignore keeps it safe.
-# `.npmrc.example` is the tracked template — create yours with `pnpm config set … --location project`.
+# npm auth: nobody needs a token here, since releases use npm trusted publishing (RELEASING.md).
+# Ignored in case somebody keeps one anyway.
 .npmrc
-!.npmrc.example

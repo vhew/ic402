@@ -54,6 +54,12 @@ line-by-line state.
   budget. `pnpm setup:local` now completes clean end-to-end (example installs, tECDSA EVM recipient
   derives, test-payer funded) — confirming no IC0505 and no crypto rewrite. A loop-based
   SHA-256/Keccak rewrite was NOT needed.
+  **2.34.0: also pass `--one-caller-inline-max-function-size=2000`.** The IC refuses a module with a
+  function of complexity over 1,000,000 ("too complex"). `wasm-opt -O` moves every function with one
+  caller into that caller, so an actor's whole start-up code becomes one function; the example's grew
+  to 245 kB and was refused at 1,017,357 (about 241 kB is the limit). With the flag its largest function
+  is 25 kB. A canister that embeds the whole library can be near the limit on any version, so use the
+  flag, and install the built module on a local replica before you ship it.
 - [~] **B1 — Upgrade incompatibility from v2.0.0 — WAIVED for the single-operator deploy.**
   The operator accepts a state-dropping fresh deploy (the library has no external consumers
   relying on in-place upgrade), so this is not a blocker for that context. Original note: `main.mo` is a
@@ -160,7 +166,7 @@ line-by-line state.
   lower). The recovery side (`sweepEvm` / `forceResolveSession` / confirm-only reconcile) landed in
   v2.1.1, so a parked close is also recoverable.
 - [x] **SEC-3 — DONE (v2.2.2).** The state-changing MCP admin tools (`register_service`,
-  `enable_service`, `claim_job`, `submit_job_result`, `upload_content`; since 2.33.0 `register_agent`) are **DEFAULT-DENIED**,
+  `enable_service`, `claim_job`, `submit_job_result`, `upload_content`; since 2.33.0 `register_agent`; also `set_evm_payout`) are **DEFAULT-DENIED**,
   gated by an operator startup flag `IC402_MCP_ALLOW_ADMIN_TOOLS` — the same pattern as the dangerous
   `sign_typed_data`/`delete_content` tools. An in-band `confirm` a prompt-injected LLM can set is no
   longer sufficient. (`guards.isToolAllowed` extended + unit-tested; the demo opts in explicitly.)
@@ -286,4 +292,4 @@ implementation (EIP-1559 via viem/ethers, candid mirrors via the official `.did`
 `@icp-sdk`, base64/hex via RFC 4648/Node); cycles attached, timers/GC bounded **and self-arming**
 (the expiry sweeps run only while there is state to sweep — see [costs
 §5](costs-and-rails.md#5-fixed-idle-cost-recurring-timers)); `.did` in sync; versions uniform at
-2.33.1.
+2.34.0.

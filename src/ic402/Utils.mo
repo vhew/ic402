@@ -24,6 +24,13 @@ module {
     if (diff > 0) { Int.abs(diff) } else { 0 };
   };
 
+  /// Seconds to wait before attempt `n` of an install step whose management call failed: at once,
+  /// then 5, 10, 20 ... and never more than an hour apart. It is tried until it works, because until
+  /// then something the canister was set up for is off; it costs nothing once it has.
+  public func retryDelaySeconds(attempt : Nat) : Nat {
+    if (attempt == 0) { 0 } else if (attempt > 10) { 3_600 } else { Nat.min(5 * 2 ** (attempt - 1 : Nat), 3_600) };
+  };
+
   /// Encode a Nat as a big-endian 8-byte array.
   /// WARNING: truncates to the low 64 bits. Use ONLY for genuine 64-bit counters
   /// (nonce counter, chunk index). Do NOT use for secret material — see M-1/M-8.

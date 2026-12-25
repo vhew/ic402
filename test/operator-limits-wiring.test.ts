@@ -77,14 +77,13 @@ describe('2.27.0: read waits reach every read site', () => {
     expect(calls[0][1]).toBe('ledgerReadWait');
   });
 
-  it("Sessions' ledger reads use the ledger wait, except the failed open's refund fee (5 sites + 1)", () => {
+  it("Sessions' ledger reads use the ledger wait; no raw ledger read is left (5 sites)", () => {
     const s = src('Sessions.mo');
     const calls = [...s.matchAll(/LedgerReads\.(?:fee|balance)\(\s*ledger,\s*(\w+)/g)];
     expect(calls.length).toBe(5);
     for (const c of calls) expect(c[1]).toBe('ledgerReadWait');
-    // The documented exception: its failure path guesses the fee, so it stays unbounded.
     const raw = [...s.matchAll(/await ledger\.icrc1_(?:fee|balance_of)\([^\n]*/g)].map((m) => m[0]);
-    expect(raw).toEqual(['await ledger.icrc1_fee() } catch (_) { 10_000 };']);
+    expect(raw).toEqual([]);
   });
 
   it('transfers are never bounded', () => {

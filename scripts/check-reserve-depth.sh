@@ -367,7 +367,7 @@ if [ "$SELF_TEST" -eq 1 ]; then
 \1public func settle(signature/' \
     "in 'settleOnce'"
   mutate "settleToSplit no longer through settleCore" "$GW" \
-    's/await\* settleCore(signature, expectedAmount, false, ?split);/await* settleSplitCore(signature, expectedAmount, ?split);/' \
+    's/await\* settleCore(signature, expectedAmount, false, ?split)/await* settleSplitCore(signature, expectedAmount, ?split)/' \
     "'settleToSplit' no longer has a call to settleCore"
   mutate "Gateway.openSession reaches Sessions through a helper" "$GW" \
     's/await sessionsMgr.openSession(/await openViaHelper(/' \
@@ -383,8 +383,8 @@ if [ "$SELF_TEST" -eq 1 ]; then
     "has no inbound-reserve check"
   # Calls that add a level elsewhere.
   mutate "settleFrom delegates to settle" "$GW" \
-    's/^\( *\)await\* settleCore(signature, expectedAmount, not isEvmNetwork/\1if (isEvmNetwork(signature.network)) { return await settle(signature, expectedAmount) };\
-\1await* settleCore(signature, expectedAmount, not isEvmNetwork/' \
+    's/^\( *\)try { await\* settleCore(signature, expectedAmount, not isEvmNetwork/\1if (isEvmNetwork(signature.network)) { return await settle(signature, expectedAmount) };\
+\1try { await* settleCore(signature, expectedAmount, not isEvmNetwork/' \
     "call to a settle entry point in 'settleFrom'"
   mutate "a Gateway wrapper around openSession" "$GW" \
     's/^\( *\)public func openSession(/\1public func openOfferedSession(c : Principal, i : Types.SessionIntent, s : Types.PaymentSignature) : async () {\

@@ -63,239 +63,241 @@ STATUS legend used below:
 
 ## 2. Catalog
 
-Grouped by category. `Site` is the primary enforcement point; §3 carries the full
-citation set for every partial.
+Grouped by category. `Site` is the primary enforcement point, as file and function; §3 carries
+the full citation set for every partial. The rows from v2.6.0 used to cite line numbers. In 2.34.0
+those became the names of the functions the lines were in: look there first, since code has moved
+between functions since.
 
 ### 2.1 no-double-pay
 
 | Invariant | Rail | Statement (short) | Site | Status |
 |---|---|---|---|---|
-| NONCE-SINGLE-USE | both | Consumed server nonce deleted from `nonces` + `locked`, never re-lockable; `consumeLocked` only in the two receipt arms | `Nonce.mo:114-117`, `Gateway.mo:701,787` | enforced |
-| NONCE-LOCK-EXCLUSION | both | `lock()` returns null if already locked; taken synchronously before first await | `Nonce.mo:93-95`, `Gateway.mo:546` | enforced |
+| NONCE-SINGLE-USE | both | Consumed server nonce deleted from `nonces` + `locked`, never re-lockable; `consumeLocked` only in the two receipt arms | `Nonce.mo: consumeLocked`, `Gateway.mo: settleCore` | enforced |
+| NONCE-LOCK-EXCLUSION | both | `lock()` returns null if already locked; taken synchronously before first await | `Nonce.mo: lock`, `Gateway.mo: settleCore` | enforced |
 | NONCE-LOCK-BELONGS-TO-ONE-PAYMENT | EVM | 2.26.0: an EVM server nonce is read (`peek`) before the signature check and locked only after it, in the same message; nothing before the lock unlocks it. The lock records its payment (`from` + authorization nonce, `chargePaymentKey`); a locked nonce answers `#settlementPending` only to that payment, any other is `#policyDenied(NONCE_HELD_BY_ANOTHER_PAYMENT)`; a lock that ended unknown with its payment recorded is kept 24 h past expiry; a lock restored by an upgrade (no holder) stays pending until its nonce expires (`peek` reads a lock past `removable` as dead). The ICP path refuses a nonce bound to an EVM network before reading its lock (`boundNetwork`). A payment whose nonce is already locked skips only the time- and state-dependent checks (validity window, policy) and must still verify, so the same payment re-sent late still hears pending. Test: noncebinding.test.mo + replica (evm-outbound.test.ts, a second payment while the first is in flight) | `Gateway.lockEvmServerNonce` / `serverNonceLockedAnswer`, `Nonce.peek` / `holderOf` | enforced; holderless restored locks are a ≤ nonce-expiry residual |
-| NONCE-NETWORK-TOKEN-BINDING | both | Nonce rejected if bound (network,token) ≠ presented | `Nonce.mo:103-104`, `Gateway.mo:535,546` | enforced |
-| AMOUNT-SOURCE-REQUIRED | both | Empty nonce rejected unless EVM + expectedAmount; ICP always needs nonce | `Gateway.mo:562-566` | enforced |
-| PENDING-IS-NOT-FINAL | EVM | `#settlementPending`: no receipt, nonce stays locked, only daily released | `Gateway.mo:721-731` | enforced |
-| FAILED-MEANS-NO-FUNDS-MOVED | EVM | `#settlementFailed`/`#reverted` reached only when no funds moved (v2.6.1: an ambiguous broadcast is confirm-polled, not failed — G5; 2.22.0: a revert is `#settlementFailed` only while the token reports the authorization unused — row REVERT-CHECKS-AUTHORIZATION-STATE; a rejected broadcast call is `#settlementPending`) | `Gateway.mo:688-693,716-720` | enforced (v2.6.1) |
-| ONCHAIN-AUTHZ-SINGLE-USE-BACKSTOP | EVM | Stock-EVM replay rests on the on-chain EIP-3009 nonce; since 2.22.0 a transient per-authorization claim also stops a second broadcast (row ONE-BROADCAST-PER-AUTHORIZATION) | `Gateway.mo:541-543,1114` | enforced |
-| NONCE-STATE-SURVIVES-UPGRADE | both | Nonce table + counter + locked set persisted; deterministic gen never re-issues | `Nonce.mo:154-188` | enforced |
+| NONCE-NETWORK-TOKEN-BINDING | both | Nonce rejected if bound (network,token) ≠ presented | `Nonce.mo: lock`, `Gateway.mo: settleCore` | enforced |
+| AMOUNT-SOURCE-REQUIRED | both | Empty nonce rejected unless EVM + expectedAmount; ICP always needs nonce | `Gateway.mo: settleCore` | enforced |
+| PENDING-IS-NOT-FINAL | EVM | `#settlementPending`: no receipt, nonce stays locked, only daily released | `Gateway.mo: settleCore` | enforced |
+| FAILED-MEANS-NO-FUNDS-MOVED | EVM | `#settlementFailed`/`#reverted` reached only when no funds moved (v2.6.1: an ambiguous broadcast is confirm-polled, not failed — G5; 2.22.0: a revert is `#settlementFailed` only while the token reports the authorization unused — row REVERT-CHECKS-AUTHORIZATION-STATE; a rejected broadcast call is `#settlementPending`) | `Gateway.mo: settleCore` | enforced (v2.6.1) |
+| ONCHAIN-AUTHZ-SINGLE-USE-BACKSTOP | EVM | Stock-EVM replay rests on the on-chain EIP-3009 nonce; since 2.22.0 a transient per-authorization claim also stops a second broadcast (row ONE-BROADCAST-PER-AUTHORIZATION) | `Gateway.mo: settleCore, toStable` | enforced |
+| NONCE-STATE-SURVIVES-UPGRADE | both | Nonce table + counter + locked set persisted; deterministic gen never re-issues | `Nonce.mo: toStable` | enforced |
 | EVICTION-NEVER-DROPS-LOCKED-NONCES | both | `MAX_QUOTES` (100,000; 10,000 before 2.33.0) evicts only expired then oldest *unlocked*; locks whose outcome is unknown get room of their own, up to `MAX_KEPT_LOCKS` | `Nonce.generate` | enforced |
 | RESTORED-SNAPSHOT-HOLDS-PAYOUTS | both | EVM session payouts, deposit refunds and job payouts read the canister's change history first, and stop once it shows a loaded snapshot, until a controller resumes (2.33.0). An upgrade forgets the hold; for 30 days after the load the new code holds again. Not a reinstall with an old copy of the state, nor `skip_pre_upgrade` | `RestoreGuard.refusal` | enforced |
 | NONCE-STORE-COLLECTED-AS-IT-GOES | both | 2.26.0: each issue collects up to 4 entries from the front of the ring (`gcStepAt`; expiry = issue order), `runMaintenance` up to `maintenanceCapPerMap`; eviction pops from the front (O(1) amortized, locked ones move to the back); a restored ring is rebuilt in expiry order. Nonces are sha256(principal, counter, secret) with the secret derived from the grant HMAC seed. Test: noncebinding.test.mo | `Nonce.generate` / `gcStepAt` / `evictOldestUnlocked` / `setSecret`, `Gateway.runMaintenance` / `syncNonceSecret` | enforced; nonces issued in the seconds before the seed exists are predictable |
-| voucher-only-on-open-unexpired-session | both | Voucher accepted only if `#open` + within maxDuration/idleTimeout | `Sessions.mo:676-696` | enforced |
-| voucher-sequence-strictly-increasing | both | `sequence > lastSequence`, else `#invalidSequence` | `Sessions.mo:699,737` | enforced |
-| voucher-cumulative-strictly-increasing | both | `cumulativeAmount > lastCumulativeAmount` | `Sessions.mo:701-702,738` | enforced |
-| consume-voucher-synchronous-atomicity | both | No awaits in consumeVoucher; checks + writes atomic | `Sessions.mo:666-747` | enforced |
-| no-reclose-of-closed-or-closing-sessions | both | close rejects `#closed`/`#closing` | `Sessions.mo:790-792` | enforced |
+| voucher-only-on-open-unexpired-session | both | Voucher accepted only if `#open` + within maxDuration/idleTimeout | `Sessions.mo: consumeVoucher` | enforced |
+| voucher-sequence-strictly-increasing | both | `sequence > lastSequence`, else `#invalidSequence` | `Sessions.mo: consumeVoucher` | enforced |
+| voucher-cumulative-strictly-increasing | both | `cumulativeAmount > lastCumulativeAmount` | `Sessions.mo: consumeVoucher` | enforced |
+| consume-voucher-synchronous-atomicity | both | No awaits in consumeVoucher; checks + writes atomic | `Sessions.mo: consumeVoucher` | enforced |
+| no-reclose-of-closed-or-closing-sessions | both | close rejects `#closed`/`#closing` | `Sessions.mo: closeIcpSession` | enforced |
 | successful-close-is-terminal | both | every successful close ends `#closed`, never `#expired`, so the guard above refuses any re-close (EVM: S-3; ICP: 2.17.2, replica test I4). `#expired` means the sweep marked the session and its close has not finished | `Sessions.mo` closeSessionInternal / closeEvmSessionInternal | enforced |
-| closing-status-set-before-first-await | both | `#closing` set before any await, freezing `consumed` | `Sessions.mo:799-802,1115-1117` | enforced |
-| evm-close-finalizes-only-on-confirmed-transfers | EVM | Only `#confirmed` finalizes; `#reverted`/`#pending`/mempool-ack never | `Sessions.mo:1136-1211` | enforced |
-| pending-close-legs-park-and-are-never-rebroadcast | EVM | Unconfirmed leg parked; recovery is confirm-only. A leg whose send call is rejected parks too, with no hash (it may have broadcast), and `reconcileSession` asks for a chain check; a confirm call rejected after a known broadcast is `#pending` with its hash (`EvmSender.sendErc20TransferConfirmed`) (2.25.0; before, the reject left `#closing` with no parked tx, which read as nothing broadcast). Test: replica (evm-outbound.test.ts, undecodable receipt and send replies) | `Sessions.mo:1153-1198` | enforced |
-| evm-settle-err-reopen-only-when-nothing-broadcast | EVM | `#open` restore only on pre-broadcast `#err` + client-initiated | `Sessions.mo:1158-1171` | enforced |
-| no-reopen-after-confirmed-settle | EVM | Confirmed settle + refund-fail stays `#closing` | `Sessions.mo:1199-1209` | enforced |
-| successful-evm-close-is-terminal-closed | EVM | Success ends in `#closed`, never `#expired` | `Sessions.mo:1213-1224` | enforced |
-| expiry-sweep-rechecks-status-after-awaits | both | Sweep re-fetches + only closes still-`#open` | `Sessions.mo:942-949` | enforced |
-| reconcile-session-confirm-only-golden-rules | EVM | reconcileSession never broadcasts; finalize only on `#confirmed` | `Sessions.mo:58-91,1012-1041` | enforced |
-| reconcile-refetches-session-after-await | EVM | Re-fetch + `#closing` re-check after confirm await | `Sessions.mo:1024-1026` | enforced |
-| reconcile-evm-deposit-single-claim-no-double-refund | EVM | Entry deleted synchronously before RPC; restore only on non-terminal. A rejected receipt or authorization read restores it; a rejected refund send, or a refund signed but refused for gas, does not (the refund may have gone out) and says so (2.25.0; before, any reject lost the entry). Test: replica (evm-outbound.test.ts) | `Sessions.mo:1069-1092` | enforced |
-| single-flight-outbound-tx | EVM | ≤1 outbound tx per EvmSender; `txInProgress` lock | `EvmSender.mo:183-187` | enforced |
-| err-means-not-broadcast (B2 tri-state) | EVM | `#err` only when definitely not broadcast; ambiguous ⇒ `#maybeSent` | `EvmSender.mo:188-191,267-287` | enforced |
-| fresh-pending-nonce-per-send | EVM | Chain-fresh `#Pending` nonce before every send; no cache | `EvmSender.mo:203-218` | enforced |
-| maybesent-collapse-only-with-onchain-replay-protection (B2) | EVM | `#maybeSent→#err` collapse only on replay-protected inbound rail | `EvmSender.mo:389-397`, `Gateway.mo:916-927` | **partial** |
-| verifyAndSettle-acts-only-on-Submitted | both | Re-reads job; aborts unless `#Submitted` | `ServiceRegistry.mo:515-525` | enforced |
-| zk-verification-reserves-Computing-and-rechecks | both | Writes `#Computing` before await; re-check after | `ServiceRegistry.mo:563-621` | enforced |
-| settleJob-Verified-only-with-Settling-reservation | both | Requires `#Verified`; writes `#Settling` before first await | `ServiceRegistry.mo:780-785` | enforced |
-| marketplace-rollback-only-when-no-funds-moved-park-on-pending | EVM | Rollback only on `#err`/`#reverted`; `#pending` parks (2.22.0: a `#reverted` payout keeps its tx on the job and is never re-sent automatically — row JOB-RETRIES-BOUNDED) | `ServiceRegistry.mo:799-829` | enforced |
-| operator-paid-implies-Settled-even-if-remainder-refund-fails | both | Confirmed operator pay ⇒ `#Settled`, never rolls back | `ServiceRegistry.mo:814-829` | enforced |
+| closing-status-set-before-first-await | both | `#closing` set before any await, freezing `consumed` | `Sessions.mo: closeIcpSession, closeEvmSessionInternal` | enforced |
+| evm-close-finalizes-only-on-confirmed-transfers | EVM | Only `#confirmed` finalizes; `#reverted`/`#pending`/mempool-ack never | `Sessions.mo: closeEvmSessionInternal` | enforced |
+| pending-close-legs-park-and-are-never-rebroadcast | EVM | Unconfirmed leg parked; recovery is confirm-only. A leg whose send call is rejected parks too, with no hash (it may have broadcast), and `reconcileSession` asks for a chain check; a confirm call rejected after a known broadcast is `#pending` with its hash (`EvmSender.sendErc20TransferConfirmed`) (2.25.0; before, the reject left `#closing` with no parked tx, which read as nothing broadcast). Test: replica (evm-outbound.test.ts, undecodable receipt and send replies) | `Sessions.mo: closeEvmSessionInternal` | enforced |
+| evm-settle-err-reopen-only-when-nothing-broadcast | EVM | `#open` restore only on pre-broadcast `#err` + client-initiated | `Sessions.mo: closeEvmSessionInternal` | enforced |
+| no-reopen-after-confirmed-settle | EVM | Confirmed settle + refund-fail stays `#closing` | `Sessions.mo: closeEvmSessionInternal` | enforced |
+| successful-evm-close-is-terminal-closed | EVM | Success ends in `#closed`, never `#expired` | `Sessions.mo: closeEvmSessionInternal` | enforced |
+| expiry-sweep-rechecks-status-after-awaits | both | Sweep re-fetches + only closes still-`#open` | `Sessions.mo: closeExpiredSessions` | enforced |
+| reconcile-session-confirm-only-golden-rules | EVM | reconcileSession never broadcasts; finalize only on `#confirmed` | `Sessions.mo: extractChainId, reconcileSession` | enforced |
+| reconcile-refetches-session-after-await | EVM | Re-fetch + `#closing` re-check after confirm await | `Sessions.mo: reconcileSession` | enforced |
+| reconcile-evm-deposit-single-claim-no-double-refund | EVM | Entry deleted synchronously before RPC; restore only on non-terminal. A rejected receipt or authorization read restores it; a rejected refund send, or a refund signed but refused for gas, does not (the refund may have gone out) and says so (2.25.0; before, any reject lost the entry). Test: replica (evm-outbound.test.ts) | `Sessions.mo: reconcileEvmDeposit` | enforced |
+| single-flight-outbound-tx | EVM | ≤1 outbound tx per EvmSender; `txInProgress` lock | `EvmSender.mo: sendTransaction` | enforced |
+| err-means-not-broadcast (B2 tri-state) | EVM | `#err` only when definitely not broadcast; ambiguous ⇒ `#maybeSent` | `EvmSender.mo: sendTransaction` | enforced |
+| fresh-pending-nonce-per-send | EVM | Chain-fresh `#Pending` nonce before every send; no cache | `EvmSender.mo: sendTransaction` | enforced |
+| maybesent-collapse-only-with-onchain-replay-protection (B2) | EVM | `#maybeSent→#err` collapse only on replay-protected inbound rail | `EvmSender.mo: executeTransferWithAuthorization`, `Gateway.mo: sendErc20Transfer` | **partial** |
+| verifyAndSettle-acts-only-on-Submitted | both | Re-reads job; aborts unless `#Submitted` | `ServiceRegistry.mo: verifyAndSettle` | enforced |
+| zk-verification-reserves-Computing-and-rechecks | both | Writes `#Computing` before await; re-check after | `ServiceRegistry.mo: verifyAndSettle` | enforced |
+| settleJob-Verified-only-with-Settling-reservation | both | Requires `#Verified`; writes `#Settling` before first await | `ServiceRegistry.mo: settleJob` | enforced |
+| marketplace-rollback-only-when-no-funds-moved-park-on-pending | EVM | Rollback only on `#err`/`#reverted`; `#pending` parks (2.22.0: a `#reverted` payout keeps its tx on the job and is never re-sent automatically — row JOB-RETRIES-BOUNDED) | `ServiceRegistry.mo: settleJob` | enforced |
+| operator-paid-implies-Settled-even-if-remainder-refund-fails | both | Confirmed operator pay ⇒ `#Settled`, never rolls back | `ServiceRegistry.mo: settleJob` | enforced |
 | expiry-refunds-are-single-shot | both | `#Expired` written before await + excluded from match set. 2.22.0: a rejected refund (unknown outcome) parks the job `#Settling` for `resolveJob`; a reverted one stays `#Expired` carrying its tx; only a definite failure (nothing moved) restores the job, for the sweep's backed-off retries (row JOB-RETRIES-BOUNDED). Test: jobguards.test.mo | `ServiceRegistry.mo` expireJobsCore | enforced |
-| reconcileJob-is-confirm-only | EVM | Separate read-only confirm hook; cannot re-broadcast | `ServiceRegistry.mo:883-887` | enforced |
-| reconcileDecision-golden-rules | EVM | Finalize only on `#confirmed`; applied to re-fetched job | `ServiceRegistry.mo:838-900` | enforced |
-| pending-inbound-settlement-never-invites-re-pay | EVM | `#settlementPending` surfaces do-NOT-retry, never a fresh 402 | `example/main.mo:914-921` | enforced |
-| SINGLE_PAY_PER_SUBMIT_CALL | ICP | ≤1 approve + 1 paid retry per invocation; no loop | `client.ts:740-798` | enforced |
-| PAYMENT_BOUND_TO_SERVER_NONCE (client) | both | Client echoes canister nonce verbatim | `client.ts:777-790`, `evm.ts:129-131` | enforced |
-| VOUCHERS_ARE_CUMULATIVE_IDEMPOTENT | both | Voucher signs cumulative total; replay = same amount | `client.ts:350-366` | enforced |
-| REFUND_ONLY_ON_PROVEN_NO_SETTLE | both | Refund reservation only when `!settleMayHaveMoved(e)` | `index.ts:744-746,1448-1456` | **partial** |
-| SETTLE_ERRORS_ROUTED_THROUGH_SETTLE_ERROR | both | Money-may-have-moved errors thrown via settleError | `client.ts:316-320,796,805` | enforced |
-| X402_RESERVATION_KEPT_AFTER_SIGN | EVM | After sign `#ok`, reservation never refunded | `index.ts:1171-1186` | enforced |
-| NO_AUTO_RETRY_AFTER_402_PAID | both | Post-pay 402 ⇒ `settlement_failed`, retryable=false, whatever the body says; the same for a canister's error text on a Candid paying call. 2.31.0; before, `settlement_retry` and "retry this same payment" made it retryable. Tests: evm.test.ts, client.test.ts | `evm.ts` settlementError402, `client.ts` settleError | enforced |
-| FUNDS_MOVED_FLAG_FIDELITY | both | `fundsMoved` true iff canonical marker present on every moved-funds arm | `client.ts:102-116`, `example/main.mo:918` | **partial** |
-| STRUCTURED_ERRORS_NO_RETRY_SIGNAL_ON_MOVED_FUNDS | both | retryable=true only for transient (and nonce_error, which nothing raises any more, 2.31.0) | `index.ts:1013-1048`, `evm.ts` Ic402Error | enforced |
+| reconcileJob-is-confirm-only | EVM | Separate read-only confirm hook; cannot re-broadcast | `ServiceRegistry.mo: reconcileJob` | enforced |
+| reconcileDecision-golden-rules | EVM | Finalize only on `#confirmed`; applied to re-fetched job | `ServiceRegistry.mo: reconcileJob` | enforced |
+| pending-inbound-settlement-never-invites-re-pay | EVM | `#settlementPending` surfaces do-NOT-retry, never a fresh 402 | `example/main.mo: submitServiceRequest` | enforced |
+| SINGLE_PAY_PER_SUBMIT_CALL | ICP | ≤1 approve + 1 paid retry per invocation; no loop | `client.ts: submitServiceRequest` | enforced |
+| PAYMENT_BOUND_TO_SERVER_NONCE (client) | both | Client echoes canister nonce verbatim | `client.ts: submitServiceRequest`, `evm.ts: fetchX402` | enforced |
+| VOUCHERS_ARE_CUMULATIVE_IDEMPOTENT | both | Voucher signs cumulative total; replay = same amount | `client.ts: openSession` | enforced |
+| REFUND_ONLY_ON_PROVEN_NO_SETTLE | both | Refund reservation only when `!settleMayHaveMoved(e)` | `index.ts: open_session, submit_request` | **partial** |
+| SETTLE_ERRORS_ROUTED_THROUGH_SETTLE_ERROR | both | Money-may-have-moved errors thrown via settleError | `client.ts: openSession, submitServiceRequest` | enforced |
+| X402_RESERVATION_KEPT_AFTER_SIGN | EVM | After sign `#ok`, reservation never refunded | `index.ts: fetch_x402` | enforced |
+| NO_AUTO_RETRY_AFTER_402_PAID | both | Post-pay 402 ⇒ `settlement_failed`, retryable=false, whatever the body says; the same for a canister's error text on a Candid paying call. 2.31.0; before, `settlement_retry` and "retry this same payment" made it retryable. 2.34.0: after a 402 that says pending or retry, a 502/503/504 or no answer, `fetchX402` and `fetch_x402` send the **same** payment again (the token takes it once); a new one is never signed for it. Tests: evm.test.ts, client.test.ts, mcp-guards.test.ts | `evm.ts` settlementError402, sendX402Payment, `client.ts` settleError | enforced |
+| FUNDS_MOVED_FLAG_FIDELITY | both | `fundsMoved` true iff canonical marker present on every moved-funds arm | `client.ts: settleError`, `example/main.mo: submitServiceRequest` | **partial** |
+| STRUCTURED_ERRORS_NO_RETRY_SIGNAL_ON_MOVED_FUNDS | both | retryable=true only for transient (and nonce_error, which nothing raises any more, 2.31.0) | `index.ts: fetch_content`, `evm.ts` Ic402Error | enforced |
 | CLIENT_BROADCAST_ONCE_ELSE_POSSIBLY_SENT | EVM | The SDK posts a signed transaction once. After any error it looks the hash up: known ⇒ returned as sent, else fundsMoved and not retryable, "insufficient funds" included, since the RPC still holds a transaction valid until its nonce is used (2.31.0). Test: evm.test.ts | `evm.ts` broadcastTransaction | enforced |
-| OPEN_SESSION_STRUCTURED_ERROR_NO_RAW_LEAK | EVM | open_session failures via errorResult, refund decision first | `index.ts:716-747` | enforced |
+| OPEN_SESSION_STRUCTURED_ERROR_NO_RAW_LEAK | EVM | open_session failures via errorResult, refund decision first | `index.ts: open_session` | enforced |
 
 ### 2.2 no-fund-loss
 
 | Invariant | Rail | Statement (short) | Site | Status |
 |---|---|---|---|---|
-| CROSS-RESOURCE-AMOUNT-GUARD | both | Locked nonce whose bound amount ≠ expectedAmount rejected | `Gateway.mo:549-557` | **partial** |
-| EIP3009-RECIPIENT-BINDING | EVM | `authz.to` == canister tECDSA addr before broadcast | `Gateway.mo:607-610` | enforced |
-| EIP3009-EXACT-VALUE | EVM | `authz.value` == settled amount exactly (`!=`) | `Gateway.mo:614-617` | enforced |
-| ASSET-DOMAIN-EXECUTION-CONSISTENCY | EVM | verifyingContract, domain, execution token all one asset | `Gateway.mo:637-686` | enforced |
-| UNCONFIGURED-CHAIN-REJECTED | EVM | Needs parseable chainId + configured chain | `Gateway.mo:620-635` | enforced |
-| RECEIPT-ONLY-ON-CONFIRMED (EVM charge) | EVM | Receipt only in `#confirmed` (status==1) arm | `Gateway.mo:699-714` | enforced |
-| ICP-RECEIPT-ONLY-ON-LEDGER-OK | ICP | Receipt only on `#Ok(blockIndex)` | `Gateway.mo:786-800` | enforced |
-| ICP-RECIPIENT-BINDING | ICP | Transfer target = configured merchant account | `Gateway.mo:778` | enforced |
-| NONZERO-PRICE | both | `require`/`requireEvm` trap on amount==0 | `Gateway.mo:255,296` | enforced |
-| ed25519-key-validated-before-funds-move | both | 32-byte key validated before deposit/allocate | `Sessions.mo:287-297,519-529` | enforced |
-| unique-session-id-and-deterministic-isolated-escrow-subaccount | ICP | Monotonic sess-N; sha256-derived isolated subaccount | `Sessions.mo:170-173`, `Escrow.mo:15-20` | enforced |
-| evm-deposit-recipient-must-be-canister-address | EVM | `authz.to` == canister addr; reject if addr not derived | `Sessions.mo:451-458` | enforced |
-| evm-authorization-value-equals-credited-deposit | EVM | `authz.value` == deposit exactly | `Sessions.mo:460-473` | enforced |
-| pool-allocation-reserved-synchronously-before-onchain-pull | EVM | Synchronous allocate before EIP-3009 pull | `Sessions.mo:556-569`, `EvmEscrow.mo:40-57` | enforced |
-| pending-evm-deposits-tracked-and-refunded-only-if-mined | EVM | Unconfirmed inbound deposit tracked, refunded iff mined (v2.6.1: an ambiguous broadcast is tracked too — G6). 2.22.0: a deposit call rejected with an unknown outcome has no hash to track; it answers `#settlementPending` and the operator checks the authorization on chain | `Sessions.mo:114-123,1065-1092` | enforced (v2.6.1) |
-| drain-mode-empties-transient-tracker-before-upgrade | EVM | Transient trackers; drain rejects new deposits pre-fund | `Sessions.mo:106-126,391-396` | enforced |
+| CROSS-RESOURCE-AMOUNT-GUARD | both | Locked nonce whose bound amount ≠ expectedAmount rejected | `Gateway.mo: settleCore` | **partial** |
+| EIP3009-RECIPIENT-BINDING | EVM | `authz.to` == canister tECDSA addr before broadcast | `Gateway.mo: settleCore` | enforced |
+| EIP3009-EXACT-VALUE | EVM | `authz.value` == settled amount exactly (`!=`) | `Gateway.mo: settleCore` | enforced |
+| ASSET-DOMAIN-EXECUTION-CONSISTENCY | EVM | verifyingContract, domain, execution token all one asset | `Gateway.mo: settleCore` | enforced |
+| UNCONFIGURED-CHAIN-REJECTED | EVM | Needs parseable chainId + configured chain | `Gateway.mo: settleCore` | enforced |
+| RECEIPT-ONLY-ON-CONFIRMED (EVM charge) | EVM | Receipt only in `#confirmed` (status==1) arm | `Gateway.mo: settleCore` | enforced |
+| ICP-RECEIPT-ONLY-ON-LEDGER-OK | ICP | Receipt only on `#Ok(blockIndex)` | `Gateway.mo: settleCore` | enforced |
+| ICP-RECIPIENT-BINDING | ICP | Transfer target = configured merchant account | `Gateway.mo: settleCore` | enforced |
+| NONZERO-PRICE | both | `require`/`requireEvm` trap on amount==0 | `Gateway.mo: require, requireEvm` | enforced |
+| ed25519-key-validated-before-funds-move | both | 32-byte key validated before deposit/allocate | `Sessions.mo: openSession, openEvmSession` | enforced |
+| unique-session-id-and-deterministic-isolated-escrow-subaccount | ICP | Monotonic sess-N; sha256-derived isolated subaccount | `Sessions.mo: nextSessionId`, `Escrow.mo: deriveSubaccount` | enforced |
+| evm-deposit-recipient-must-be-canister-address | EVM | `authz.to` == canister addr; reject if addr not derived | `Sessions.mo: openEvmSession` | enforced |
+| evm-authorization-value-equals-credited-deposit | EVM | `authz.value` == deposit exactly | `Sessions.mo: openEvmSession` | enforced |
+| pool-allocation-reserved-synchronously-before-onchain-pull | EVM | Synchronous allocate before EIP-3009 pull | `Sessions.mo: openEvmSession`, `EvmEscrow.mo: allocate` | enforced |
+| pending-evm-deposits-tracked-and-refunded-only-if-mined | EVM | Unconfirmed inbound deposit tracked, refunded iff mined (v2.6.1: an ambiguous broadcast is tracked too — G6). 2.22.0: a deposit call rejected with an unknown outcome has no hash to track; it answers `#settlementPending` and the operator checks the authorization on chain | `Sessions.mo: sessionReconcileDecision, reconcileEvmDeposit` | enforced (v2.6.1) |
+| drain-mode-empties-transient-tracker-before-upgrade | EVM | Transient trackers; drain rejects new deposits pre-fund | `Sessions.mo: sessionReconcileDecision, openEvmSession` | enforced |
 | icp-settle-exactly-consumed-with-revert-on-failure | ICP | Settles min(consumed, deposited − fee) (2.17.0; receipt.amount = settled; fee queried first, failure ⇒ `#open`, pinned by review); revert to `#open` on fail | `Sessions.mo` closeSessionInternal | enforced |
-| icp-refund-equals-deposit-minus-consumed-minus-fees | ICP | Refund = satSub(satSub(D,C+settleFee),refundFee) | `Sessions.mo:835-859` | enforced |
-| icp-refund-failure-leaves-funds-recoverable | ICP | Settle-ok/refund-fail keeps escrow recoverable via recoverEscrow | `Sessions.mo:860-865,1253-1290` | **partial** |
-| confirmed-settle-with-remainder-never-auto-finalizes | EVM | Confirmed settle + remainder ⇒ `#err`, stays `#closing` | `Sessions.mo:83-87,1033-1037` | enforced |
+| icp-refund-equals-deposit-minus-consumed-minus-fees | ICP | Refund = satSub(satSub(D,C+settleFee),refundFee) | `Sessions.mo: closeIcpSession` | enforced |
+| icp-refund-failure-leaves-funds-recoverable | ICP | Settle-ok/refund-fail keeps escrow recoverable via recoverEscrow | `Sessions.mo: closeIcpSession, recoverEscrow` | **partial** |
+| confirmed-settle-with-remainder-never-auto-finalizes | EVM | Confirmed settle + remainder ⇒ `#err`, stays `#closing` | `Sessions.mo: sessionReconcileDecision, reconcileSession` | enforced |
 | confirmed-job-settle-with-remainder-never-auto-finalizes | EVM | `reconcileJob` on a confirmed parked operator payment whose job still owes the buyer a remainder (amount − fee − actualCost − fee > 0) ⇒ `#err` naming it; the job stays `#Settling` with its parked tx, so GC keeps it (fixed in 2.25.0; before, it ended `#Settled` with the remainder unsent). Test: jobguards.test.mo | `ServiceRegistry.reconcileJob` / `buyerRemainder` | enforced |
 | gc-only-removes-terminal-sessions-after-retention | both | GC only `#closed` >24h, never one with a refund-owed entry; no deallocate. 2.22.0: never `#expired` (a close not yet finished, whose record is its escrow's only key). Test: refundowed.test.mo | `Sessions.mo` gcClosedSessions | enforced |
-| marketplace-terminal-finalization-only-on-confirmed | EVM | Job `#Settled`/`#Refunded` only on `#confirmed` hook | `ServiceRegistry.mo:63-74,155-197` | enforced |
-| Validate-before-settle (money-moved ⇒ job-exists) | both | validateSubmittable `#ok` before settle; infallible create after | `ServiceRegistry.mo:332-338`, `example/main.mo:551-562` | enforced |
-| createJobFromReceipt-is-infallible | both | Returns bare Text; no fallible check, total svc lookup | `ServiceRegistry.mo:369-406` | enforced |
-| job-buyer-identifies-actual-payer-and-rail-recorded | both | Stored buyer = actual payer; 0x buyer records EvmRail | `example/main.mo:559-562`, `ServiceRegistry.mo:400-404` | **partial** |
-| recipient-address-validated-pre-broadcast (M9/L21) | EVM | dest + ERC-20 recipient decode to 20 bytes pre-broadcast | `EvmSender.mo:180-182,305-313` | **partial** |
-| pollable-hash-for-ambiguous-broadcast | EVM | Every `#maybeSent` carries keccak256(rawTx), never a string | `EvmSender.mo:257-263` | enforced |
+| marketplace-terminal-finalization-only-on-confirmed | EVM | Job `#Settled`/`#Refunded` only on `#confirmed` hook | `ServiceRegistry.mo: settleToOperator` | enforced |
+| Validate-before-settle (money-moved ⇒ job-exists) | both | validateSubmittable `#ok` before settle; infallible create after | `ServiceRegistry.mo: validateSubmittable`, `example/main.mo: http_request_update` | enforced |
+| createJobFromReceipt-is-infallible | both | Returns bare Text; no fallible check, total svc lookup | `ServiceRegistry.mo: createJobFromReceipt` | enforced |
+| job-buyer-identifies-actual-payer-and-rail-recorded | both | Stored buyer = actual payer; 0x buyer records EvmRail | `example/main.mo: http_request_update`, `ServiceRegistry.mo: createJobFromReceipt` | **partial** |
+| recipient-address-validated-pre-broadcast (M9/L21) | EVM | dest + ERC-20 recipient decode to 20 bytes pre-broadcast | `EvmSender.mo: sendTransaction, sendErc20Transfer` | **partial** |
+| pollable-hash-for-ambiguous-broadcast | EVM | Every `#maybeSent` carries keccak256(rawTx), never a string | `EvmSender.mo: sendTransaction` | enforced |
 | confirm-only-on-mined-status-1 (sender) | EVM | `#confirmed` only on mined receipt status==1. 2.26.0: when no poll shows a mined receipt, the last poll decides: `#pending` for an agreed "not mined" or a receipt without a status, `#err` for an agreed provider error or a disagreement (before, `#pending`). Every caller treats `#err` as "status unknown": it keeps the hash, re-polls and never re-broadcasts (`settle` and session open: pending with the hash; `sendErc20TransferConfirmed`: `#pending`; `reconcileTransaction`: `#err`, without the dropped check; `reconcileSession` / `reconcileJob`: stay parked). Tests: authorizationlogs.test.mo + replica (evm-outbound.test.ts) | `EvmSender.confirmTransaction` / `receiptPollVerdict` | enforced |
-| evm-address-cache-only-on-success | EVM | Address cached only on `#ok`; transient `#err` → "" uncached | `EvmSender.mo:146-160` | enforced |
-| no-payout-without-verification | both | settleJob needs `#Verified` reachable only via verification | `ServiceRegistry.mo:780` | enforced |
-| gc-never-reclaims-a-job-carrying-a-parked-tx | EVM | GC skips parkedTx≠null; deletes job+rail together | `ServiceRegistry.mo:1025-1045` | enforced |
-| unwired-evm-hooks-fail-closed | EVM | Null hooks ⇒ `#err`, no ICP-pool fallback for EVM job | `ServiceRegistry.mo:165,199,886` | enforced |
-| registry-state-survives-upgrades-exactly-once | both | Full registry round-trips; schema mismatch traps pre-load | `ServiceRegistry.mo:1081-1107`, `example/main.mo:180-198` | enforced |
-| VOUCHER_COMMIT_AFTER_ACCEPT | both | Client advances counters only after canister accept | `client.ts:344-378` | enforced |
-| CLOSE_REFUNDS_UNUSED_REMAINDER | both | Close settles consumed, refunds remainder to payer | `Sessions.mo:784-898,1115-1251` | enforced |
-| SESSION_HANDLE_RETAINED_UNTIL_CLOSED | both | Handle deleted only after close() resolves; autoClose backstop | `index.ts:863-864`, `client.ts:240` | enforced |
+| evm-address-cache-only-on-success | EVM | Address cached only on `#ok`; transient `#err` → "" uncached | `EvmSender.mo: getEvmAddress` | enforced |
+| no-payout-without-verification | both | settleJob needs `#Verified` reachable only via verification | `ServiceRegistry.mo: settleJob` | enforced |
+| gc-never-reclaims-a-job-carrying-a-parked-tx | EVM | GC skips parkedTx≠null; deletes job+rail together | `ServiceRegistry.mo: gcTerminalJobs` | enforced |
+| unwired-evm-hooks-fail-closed | EVM | Null hooks ⇒ `#err`, no ICP-pool fallback for EVM job | `ServiceRegistry.mo: settleToOperator, refundOnRail, reconcileJob` | enforced |
+| registry-state-survives-upgrades-exactly-once | both | Full registry round-trips; schema mismatch traps pre-load | `ServiceRegistry.mo: toStable`, `example/main.mo` | enforced |
+| VOUCHER_COMMIT_AFTER_ACCEPT | both | Client advances counters only after canister accept | `client.ts: openSession` | enforced |
+| CLOSE_REFUNDS_UNUSED_REMAINDER | both | Close settles consumed, refunds remainder to payer | `Sessions.mo: closeIcpSession, closeEvmSessionInternal` | enforced |
+| SESSION_HANDLE_RETAINED_UNTIL_CLOSED | both | Handle deleted only after close() resolves; autoClose backstop | `index.ts: close_session`, `client.ts: openSession` | enforced |
 
 ### 2.3 no-over-spend
 
 | Invariant | Rail | Statement (short) | Site | Status |
 |---|---|---|---|---|
-| DAILY-RESERVE-BEFORE-AWAIT | both | checkCharge + recordSpend synchronously before value await | `Gateway.mo:592-594,676-677,761-772` | enforced |
-| CHARGE-POLICY-GATES | both | access/rate/maxPerTx/maxPerDay before any transfer | `Policy.mo:276-303`, `Gateway.mo:592,761` | enforced |
+| DAILY-RESERVE-BEFORE-AWAIT | both | checkCharge + recordSpend synchronously before value await | `Gateway.mo: settleCore` | enforced |
+| CHARGE-POLICY-GATES | both | access/rate/maxPerTx/maxPerDay before any transfer | `Policy.mo: checkCharge`, `Gateway.mo: settleCore` | enforced |
 | RATE-HIT-ONLY-ON-RECEIPT | both | settle: precheckCharge (read-only) before the await; recordRateHit only in ICP `#Ok` / EVM `#confirmed` (AUDIT I6). Rate slot only — the daily reservation is still held in flight. Tests pin the ICP half: no hit on failure (I3), a hit on success (I3b), P1/P2; the EVM half is pinned by review | `Gateway.mo` settleCore; `Policy.mo` precheckCharge | enforced |
-| voucher-cumulative-capped-by-deposit | both | `cumulativeAmount > deposited` rejected; close backstop | `Sessions.mo:704-705,843-847` | enforced |
-| daily-spend-reserved-once-at-open-not-per-voucher | both | Deposit recorded once at open; deltas never recorded | `Sessions.mo:366,660` | **partial** |
-| daily-release-targets-open-day-bucket | both | releaseDaily targets spendDay captured at open, clamps 0 | `Sessions.mo:872-876,1226-1229` | **partial** |
-| credited-deposit-respects-client-cap-and-server-minimum | both | deposit = min(suggested, maxDeposit); minDeposit gate | `Sessions.mo:232-241,398-406` | enforced |
-| per-caller-open-lock-serializes-opens | both | ≤1 open per caller past lock; deleted on every exit | `Sessions.mo:110-112,255,418` | enforced |
-| policy-gate-before-deposit-with-post-await-concurrency-recheck | ICP | Full gate pre-deposit; maxConcurrent re-checked post-await | `Sessions.mo:257-262,312-334` | enforced |
-| expiry-gates-close-what-vouchers-accept | both | Sweep expiry conditions == consumeVoucher pre-checks | `Sessions.mo:684-696,901-928` | enforced |
-| pool-cap-reestablished-after-upgrade | EVM | poolCap transient; reference re-sets in top-level init | `EvmEscrow.mo:31`, `example/main.mo:134` | enforced |
-| operator-billing-ceiling (Upto) | both | actualCost ≤ amount−fee | `ServiceRegistry.mo:476-488` | enforced |
-| settled-amount-equals-the-quoted-total (nonce-bound) | both | receipt.amount == price+fee (service rail) | `Gateway.mo:544-560`, `example/main.mo:552,556` | **partial** |
-| quote-challenge-discovery-validation-price-coherence | both | quote == 402 == discovery == validate == settle total | `example/main.mo:844-860,552,556` | **partial** |
-| PER_CALL_CAP | both | amount ≤ perCallMaxAtomic before any signing | `guards.ts:72-77`, `index.ts:142-144` | enforced |
-| CUMULATIVE_SESSION_CAP | both | sessionSpent + amount ≤ sessionMaxAtomic | `guards.ts:78-83`, `index.ts:84` | enforced |
-| SYNC_RESERVE_AT_CONFIRM_NO_TOCTOU | both | Confirm reserves synchronously before await | `index.ts:86-97,138-144` | enforced |
-| RESERVE_ONLY_ON_CONFIRM_TRUE | both | commit = args.confirm; proposals reserve nothing | `index.ts:142-144` | enforced |
-| CAP_CHECK_BEFORE_PROPOSAL | both | Caps enforced before confirmation_required emitted | `index.ts:125-144` | enforced |
-| REFUND_ONLY_WHAT_WAS_RESERVED | both | reservedAmount 0 until gate; refund clamps ≥0 | `index.ts:1370-1374,1455,100-103` | enforced |
-| CONFIRMED_AMOUNT_EQUALS_MOVED_AMOUNT | both | Reserved amount == amount that moves | `index.ts:666-686,1150-1170,1403-1407` | enforced |
-| SUBMIT_TOTAL_INCLUDES_LEDGER_FEE | ICP | Reserves price+fee, not bare price | `index.ts:1403-1407` | enforced |
-| ZERO_QUOTE_IMPLIES_NO_PAYMENT | ICP | total==0 ⇒ direct submit, no reservation | `index.ts:1410-1413` | enforced |
-| ICRC2_APPROVAL_BOUNDED_AND_SCOPED | ICP | Allowance = amount + buffer, spender = target canister | `client.ts:165-175,247-262,757-769` | enforced |
-| VERBATIM_ACCEPTED_CANNOT_ALTER_SIGNED_AUTH | EVM | Only unsigned `accepted` field rewritten post-sign | `evm.ts:133-149` | enforced |
+| voucher-cumulative-capped-by-deposit | both | `cumulativeAmount > deposited` rejected; close backstop | `Sessions.mo: consumeVoucher, closeIcpSession` | enforced |
+| daily-spend-reserved-once-at-open-not-per-voucher | both | Deposit recorded once at open; deltas never recorded | `Sessions.mo: openSession, openEvmSession` | **partial** |
+| daily-release-targets-open-day-bucket | both | releaseDaily targets spendDay captured at open, clamps 0 | `Sessions.mo: closeIcpSession, closeEvmSessionInternal` | **partial** |
+| credited-deposit-respects-client-cap-and-server-minimum | both | deposit = min(suggested, maxDeposit); minDeposit gate | `Sessions.mo: openSession, openEvmSession` | enforced |
+| per-caller-open-lock-serializes-opens | both | ≤1 open per caller past lock; deleted on every exit | `Sessions.mo: sessionReconcileDecision, openSession, openEvmSession` | enforced |
+| policy-gate-before-deposit-with-post-await-concurrency-recheck | ICP | Full gate pre-deposit; maxConcurrent re-checked post-await | `Sessions.mo: openSession` | enforced |
+| expiry-gates-close-what-vouchers-accept | both | Sweep expiry conditions == consumeVoucher pre-checks | `Sessions.mo: consumeVoucher, closeExpiredSessions` | enforced |
+| pool-cap-reestablished-after-upgrade | EVM | poolCap transient; reference re-sets in top-level init | `EvmEscrow.mo`, `example/main.mo` | enforced |
+| operator-billing-ceiling (Upto) | both | actualCost ≤ amount−fee | `ServiceRegistry.mo: submitResult` | enforced |
+| settled-amount-equals-the-quoted-total (nonce-bound) | both | receipt.amount == price+fee (service rail) | `Gateway.mo: settleCore`, `example/main.mo: http_request_update` | **partial** |
+| quote-challenge-discovery-validation-price-coherence | both | quote == 402 == discovery == validate == settle total | `example/main.mo: quoteServiceRequest, http_request_update` | **partial** |
+| PER_CALL_CAP | both | amount ≤ perCallMaxAtomic before any signing | `guards.ts: checkSpend`, `index.ts: requireConfirmation` | enforced |
+| CUMULATIVE_SESSION_CAP | both | sessionSpent + amount ≤ sessionMaxAtomic | `guards.ts: checkSpend`, `index.ts` | enforced |
+| SYNC_RESERVE_AT_CONFIRM_NO_TOCTOU | both | Confirm reserves synchronously before await | `index.ts: requireConfirmation` | enforced |
+| RESERVE_ONLY_ON_CONFIRM_TRUE | both | commit = args.confirm; proposals reserve nothing | `index.ts: requireConfirmation` | enforced |
+| CAP_CHECK_BEFORE_PROPOSAL | both | Caps enforced before confirmation_required emitted | `index.ts: textResult` | enforced |
+| REFUND_ONLY_WHAT_WAS_RESERVED | both | reservedAmount 0 until gate; refund clamps ≥0 | `index.ts: submit_request, refundSpend` | enforced |
+| CONFIRMED_AMOUNT_EQUALS_MOVED_AMOUNT | both | Reserved amount == amount that moves | `index.ts: open_session, fetch_x402, submit_request` | enforced |
+| SUBMIT_TOTAL_INCLUDES_LEDGER_FEE | ICP | Reserves price+fee, not bare price | `index.ts: submit_request` | enforced |
+| ZERO_QUOTE_IMPLIES_NO_PAYMENT | ICP | total==0 ⇒ direct submit, no reservation | `index.ts: submit_request` | enforced |
+| ICRC2_APPROVAL_BOUNDED_AND_SCOPED | ICP | Allowance = amount + buffer, spender = target canister | `client.ts: call, openSession, submitServiceRequest` | enforced |
+| VERBATIM_ACCEPTED_CANNOT_ALTER_SIGNED_AUTH | EVM | Only unsigned `accepted` field rewritten post-sign | `evm.ts: applyVerbatimAccepted` | enforced |
 | REGISTER_AGENT_OPT_IN_CONFIRM_AND_FEE_CEILING | EVM | Gas-only tx, so the spend caps do not apply: off unless the operator enables admin tools, confirm-gated, and never offers more than 500 gwei per gas (2.33.0) | `guards.ts` ADMIN_TOOLS, `packages/client/src/evm.ts` registerAgent | enforced |
-| CONSERVATIVE_DEFAULT_CAPS | both | Defaults 1.00 / 5.00 USDC; unparseable ⇒ defaults | `index.ts:59-84`, `guards.ts:184-192` | enforced |
-| SPENT_COUNTER_SINGLE_WRITER_MONOTONE | both | sessionSpentAtomic written only by spendGuard/refundSpend | `index.ts:83-103` | enforced |
-| SESSION_SPEND_CAPPED_BY_CONFIRMED_DEPOSIT | both | Session ≤ confirmed deposit; remaining ≥0 | `Sessions.mo:704-705` | enforced |
-| SESSION_SPEND_COUNTED_EXACTLY_ONCE | both | Counted once at deposit; close doesn't re-charge | `index.ts:846-848` | enforced |
-| ATOMIC_AMOUNTS_ARE_LOSSLESS_BIGINTS | EVM | parseAtomicAmount rejects floats / >2^53 | `guards.ts:28-58` | enforced |
+| CONSERVATIVE_DEFAULT_CAPS | both | Defaults 1.00 / 5.00 USDC; a cap that is set but unparseable ⇒ the server does not start | `index.ts` `main`, `guards.ts` `resolveOperatorConfig` | enforced |
+| SPENT_COUNTER_SINGLE_WRITER_MONOTONE | both | sessionSpentAtomic written only by spendGuard/refundSpend | `index.ts` | enforced |
+| SESSION_SPEND_CAPPED_BY_CONFIRMED_DEPOSIT | both | Session ≤ confirmed deposit; remaining ≥0 | `Sessions.mo: consumeVoucher` | enforced |
+| SESSION_SPEND_COUNTED_EXACTLY_ONCE | both | Counted once at deposit; close doesn't re-charge | `index.ts: close_session` | enforced |
+| ATOMIC_AMOUNTS_ARE_LOSSLESS_BIGINTS | EVM | parseAtomicAmount rejects floats / >2^53 | `guards.ts` | enforced |
 
 ### 2.4 auth
 
 | Invariant | Rail | Statement (short) | Site | Status |
 |---|---|---|---|---|
-| NONCE-AMOUNT-AUTHORITATIVE | both | Charged amount read only from server nonce table | `Gateway.mo:545-559` | enforced |
-| EIP712-SIGNATURE-BINDS-ALL-FIELDS | EVM | Recovered signer == authz.from over full digest | `Eip712.mo:160-191` | enforced |
-| TWO-OF-N-RPC-CONSENSUS-FOR-TRUTH | EVM | Fund-relevant RPC needs ≥2 providers agree | `EvmSender.mo:111-119`; `EvmVerify.mo:104` | **partial** |
-| eip712-signature-verified-locally-before-broadcast (session) | EVM | Local ecRecover to authz.from before tECDSA sign | `Sessions.mo:475-542` | enforced |
+| NONCE-AMOUNT-AUTHORITATIVE | both | Charged amount read only from server nonce table | `Gateway.mo: settleCore` | enforced |
+| EIP712-SIGNATURE-BINDS-ALL-FIELDS | EVM | Recovered signer == authz.from over full digest | `Eip712.mo: verifyAuthorization` | enforced |
+| TWO-OF-N-RPC-CONSENSUS-FOR-TRUTH | EVM | Fund-relevant RPC needs ≥2 providers agree | `EvmSender.mo: buildTransferWithAuthorizationCalldata`; `EvmVerify.mo: verifyTransaction` | **partial** |
+| eip712-signature-verified-locally-before-broadcast (session) | EVM | Local ecRecover to authz.from before tECDSA sign | `Sessions.mo: openEvmSession` | enforced |
 | voucher-ed25519-signature-binds-canister-session-amount-sequence | both | Ed25519 over CBOR[cid,sid,cum,seq] OR caller == session key principal (IC-authenticated, 2.17.0; a small-order key is refused at open and never trusted); fallback off ⇒ any other caller refused before state/rate/crypto | `Sessions.mo` consumeWith | enforced |
 | SETTLE_CALLER_IS_SENDER (Candid) | ICP | settleFrom: caller == sig.sender before nonce lock/ledger; example Candid paths use it; HTTP paths use settle, which refuses ICP unless setIcpOverHttp | `Gateway.mo` settleFrom; `example/main.mo` search/getContent/submitServiceRequest | enforced |
 | ICP-SETTLE-WITHOUT-CALLER-IS-OPT-IN | ICP | settle (no caller) refuses a non-EVM payment with #networkNotSupported unless setIcpOverHttp is on, before any nonce lock, reservation or ledger call; requireForHttp/describeForHttp omit ICP while it is off | `Gateway.mo` settleCore (first statement), requireForHttp, describeForHttp | enforced |
 | voucher-respects-per-call-price (opt-in) | both | consumeVoucherFromAtLeast refuses delta < minDelta with #policyDenied before policy.checkVoucher and before any write; the example uses it | `Sessions.mo` consumeWith; `example/main.mo` sessionQuery | enforced (opt-in) |
-| voucher-sig-and-key-length-checks | both | 64-byte sig, 32-byte key before verify | `Sessions.mo:723-727` | enforced |
-| voucher-respects-access-and-rate-policy | both | checkVoucher for payer before accept | `Sessions.mo:710-714` | enforced |
-| close-authorized-to-payer-only | both | closeSession only if caller==payer; force = controller-only | `Sessions.mo:757-767` | enforced |
-| evm-settle-and-refund-go-to-bound-addresses | EVM | Settle→session.recipient, refund→authz.from (bound at open); 2.31.0: an open whose intent.recipient is not the canister's own EVM address is refused, so for new sessions the settle share stays where it is. Test: evmrail.test.mo | `Sessions.mo:1142-1183` | enforced |
+| voucher-sig-and-key-length-checks | both | 64-byte sig, 32-byte key before verify | `Sessions.mo: consumeVoucher` | enforced |
+| voucher-respects-access-and-rate-policy | both | checkVoucher for payer before accept | `Sessions.mo: consumeVoucher` | enforced |
+| close-authorized-to-payer-only | both | closeSession only if caller==payer; force = controller-only | `Sessions.mo: closeSession` | enforced |
+| evm-settle-and-refund-go-to-bound-addresses | EVM | Settle→session.recipient, refund→authz.from (bound at open); 2.31.0: an open whose intent.recipient is not the canister's own EVM address is refused, so for new sessions the settle share stays where it is. Test: evmrail.test.mo | `Sessions.mo: closeEvmSessionInternal` | enforced |
 | recover-escrow-payer-only-terminal-only-capped-to-payer | ICP | payer-only, capped, fixed payee; **`#closed` only** (2.17.3: `#closing`/`#expired` refused so a recovery cannot drain the escrow under an in-flight close); 2.22.0: bounded in total by the refund-owed entry (row RECOVERY-BOUNDED-BY-ENTRY), and the session's own ledger only | `Sessions.mo` recoverEscrow | enforced |
 | owed-refund-record-outlives-gc | ICP | a session whose close reported a failed refund leg is recorded as owed (escrow balance computed from the close, never queried); `gcClosedSessions` keeps its record (which authorizes `recoverEscrow`) until a recovery leaves one fee or less; `sessionCounts().refundOwed` reports it; persisted via `refundOwedToStable`/`loadRefundOwed`, outside `StableSession` (the stable-compat anchor covers `RefundOwed`). 2.22.0: `forceResolveSession` on an ICP session records `deposited − consumed` (fee 0) too, so a forced session is kept until its payer recovers; `clearRefundOwed` drops an entry whose escrow the operator has checked is empty; persisting the entries is required, since `recoverEscrow` pays only against one | `Sessions.mo` closeSessionInternal / forceResolveSession / recoverEscrow / gcClosedSessions | enforced (2.18.0; across upgrades only when the consumer persists it) |
 | icp-refund-reject-ends-closed | ICP | a refund the ledger rejects (an ICRC ledger answers or traps, rolling back, so nothing moved) is handled like a refund it refused: `#closed`, daily reservation released (once — skipped if a force already did it), `lastActivityAt` refreshed, remainder recorded as owed and recoverable until the payer recovers it (2.18.0; row owed-refund-record-outlives-gc), `#settlementFailed("Refund leg rejected …")`. With the settle reject (2.17.3), no ICP ledger reject leaves a close resting in `#closing`; a trap after an await still can | `Sessions.mo` closeSessionInternal | enforced (2.17.4) |
 | icp-close-no-double-credit-on-force-resolve | ICP | a close whose session was `forceResolveSession`'d during its awaits skips its own `#closed` + `releaseDaily` (the force already did both); its transfers still run, and a failed settle still reverts to `#open` as before. 2.22.0: `forceResolveSession` refuses a session whose close is in flight, so the force no longer lands mid-close; the check stays as a defence | `Sessions.mo` closeSessionInternal | enforced (2.17.3) |
 | expiry-sweep-reverts-undelivered-expired-to-open | both | a sweep close-call rejected before committing `#closing` reverts `#expired`→`#open` for retry (no strand) | `Sessions.mo` closeExpiredSessions | enforced (2.17.3) |
 | closed-with-escrow-keeps-full-gc-window | both | the refund-failure arm and `finalizeClosedSession` refresh `lastActivityAt`, so GC retention runs 24 h from the close, not from the last voucher (G1) | `Sessions.mo` closeSessionInternal / finalizeClosedSession | enforced (2.17.3) |
-| sweep-and-recovery-hatches-controller-only | EVM | sweepEvm/force/reconcile controller-gated at consumer | `example/main.mo:1166-1174,1226-1228` | enforced |
-| claim-only-by-service-operator-on-pending | both | claimJob only caller==operatorId & `#Pending` | `ServiceRegistry.mo:437-453` | enforced |
+| sweep-and-recovery-hatches-controller-only | EVM | sweepEvm/force/reconcile controller-gated at consumer | `example/main.mo: sweepEvm, requireController` | enforced |
+| claim-only-by-service-operator-on-pending | both | claimJob only caller==operatorId & `#Pending` | `ServiceRegistry.mo: claimJob` | enforced |
 | submit-result-only-by-assigned-operator | both | status `#Assigned` & operator==caller (2.22.0: not `#Computing`, a verifier call in flight; a verifier that throws returns the job to `#Assigned`). Test: jobguards.test.mo | `ServiceRegistry.mo` submitResult | enforced |
-| buyer-only-confirm-or-dispute (ICP) | ICP | confirm/dispute only if caller==buyer & `#Submitted`, and (2.22.0, EVM variants too) only on a `#BuyerConfirm` service. Test: jobguards.test.mo | `ServiceRegistry.mo:629-652` | enforced |
-| evm-buyer-actions-signature-bound-and-single-use | EVM | secp256k1 over action:job:canister recovers to buyer | `ServiceRegistry.mo:661-695` | enforced |
+| buyer-only-confirm-or-dispute (ICP) | ICP | confirm/dispute only if caller==buyer & `#Submitted`, and (2.22.0, EVM variants too) only on a `#BuyerConfirm` service. Test: jobguards.test.mo | `ServiceRegistry.mo: confirmJob` | enforced |
+| evm-buyer-actions-signature-bound-and-single-use | EVM | secp256k1 over action:job:canister recovers to buyer | `ServiceRegistry.mo: buyerActionMessage` | enforced |
 | resolveDispute-resolvable-states-Settling-reservation-privileged | both | `#Submitted`/`#Disputed`/`#Verified` (2.17.6: `#Verified` = a failed operator payment, nothing moved), and (2.22.0) `#Pending`/`#Assigned`/`#Computing` past `expiresAt`, refund only; a failed refund of a `#Verified` job comes back `#Disputed`, so the sweep never pays its operator; a reverted refund parks the job `#Expired` with its tx (test: jobguards.test.mo); refund: `#Settling` before await; settle: writes `#Verified`, then settleJob (a separate message) reserves `#Settling` before its transfer, so a second caller in that window aborts on `#Settling` or reserves it first (one transfer either way); MUST-gate | `ServiceRegistry.mo` resolveDispute / settleJob | enforced |
 | resolveJob-controller-only-Settling-only-terminal-only-no-funds | both | Pure state assertion; controller-only; `#Settling` only, or (2.22.0) any job carrying a parked tx (a refund parked on `#Expired`, an Upto remainder on `#Settled`), whose park it clears, or (2.33.0) any unfinished job while payouts are held. Test: jobguards.test.mo | `ServiceRegistry.mo` resolveJob | enforced |
 | expiry-sweep-judges-the-live-job | both | expireJobs re-reads each job before the timed-out check, so a job confirmed or resolved during an earlier job's refund await is not expired from the iterator's stale copy (before: buyer refunded on top of the operator payment) | `ServiceRegistry.mo` expireJobsCore | enforced (2.17.6) |
 | resolveJob-not-undone-by-a-failed-in-flight-transfer | both | resolveDispute's refund `#err` arm and settleJob's operator-payment `#err` arm revert only a job still `#Settling`; a terminal status set by resolveJob during their await stands (before, the pre-await snapshot brought it back: `#Submitted`/`#Disputed`, refundable or settleable a second time, or `#Verified`, which a later resolveDispute would pay a second time) | `ServiceRegistry.mo` resolveDispute / settleJob | enforced (2.17.6) |
-| marketplace-recovery-and-observability-controller-gated | both | reconcile/resolve/list/health controller-only | `example/main.mo:1131-1143,964-967` | enforced |
-| operator-evm-payout-addresses-self-keyed-format-checked-fail-closed-bounded | EVM | Self-keyed, 0x/42-char, capped 10k, missing⇒#err | `ServiceRegistry.mo:94-121,164` | enforced |
-| TWO_PHASE_CONFIRM_ON_ALL_VALUE_MOVERS | both | Value-movers default confirm:false; no side effect until confirm:true | `index.ts:129-165` | **partial** |
-| AUTO_PAYMENT_DOUBLE_OPT_IN | ICP | Paid submit needs operator flag AND confirm:true | `index.ts:1416-1436` | enforced |
-| LLM_CANNOT_LOOSEN_SECURITY_POSTURE | both | configure security fields ignored unless allowSecurityChanges | `guards.ts:94-122` | enforced |
+| marketplace-recovery-and-observability-controller-gated | both | reconcile/resolve/list/health controller-only | `example/main.mo: reconcileJob, listJobs` | enforced |
+| operator-evm-payout-addresses-self-keyed-format-checked-fail-closed-bounded | EVM | Self-keyed, 0x/42-char, capped 10k, missing⇒#err | `ServiceRegistry.mo: setEvmConfirm, settleToOperator` | enforced |
+| TWO_PHASE_CONFIRM_ON_ALL_VALUE_MOVERS | both | Value-movers default confirm:false; no side effect until confirm:true | `index.ts: requireConfirmation` | **partial** |
+| AUTO_PAYMENT_DOUBLE_OPT_IN | ICP | Paid submit needs operator flag AND confirm:true | `index.ts: submit_request` | enforced |
+| LLM_CANNOT_LOOSEN_SECURITY_POSTURE | both | configure security fields ignored unless allowSecurityChanges | `guards.ts: resolveSecurityConfig` | enforced |
 | CAPS_COUNTED_IN_THE_OPERATORS_LEDGER | ICP | The ICRC-2 ledger is the operator's (`IC402_MCP_LEDGER`); one from `configure` is ignored unless allowSecurityChanges. Every ICP proposal names it, and without one no ICP session or paid request is paid. The network alone says which rail a session is on, as on the canister: EVM fields on an ICP network are refused, and so is a paid request on an EVM one (2.31.0; the generic `call` with a PaymentSignature stays outside the caps, G23). Test: mcp-guards.test.ts | `guards.ts` resolveConnection; `index.ts` open_session, submit_request | enforced |
 | MCP_NEVER_ACTS_AS_ANONYMOUS | both | With no PEM the server calls as a key made at startup, held only in memory (2.31.0). Test: mcp-guards.test.ts | `index.ts` ephemeralIdentity, configure | enforced |
-| DANGEROUS_PRIMITIVES_DEFAULT_DENIED | EVM | sign_typed_data/admin tools default denied | `guards.ts:130-155`, `index.ts:1636-1645` | enforced |
-| GENERIC_CALL_IS_READ_ONLY | both | `call` limited to read-only allowlist/prefixes (M16 exception) | `guards.ts:228-292`, `index.ts:1556-1559` | enforced |
-| VOUCHER_BINDS_VERIFYING_CANISTER (client) | both | Voucher CBOR binds resolved cid | `voucher.ts:6-22`, `client.ts:326-329` | enforced |
+| DANGEROUS_PRIMITIVES_DEFAULT_DENIED | EVM | sign_typed_data/admin tools default denied | `guards.ts: resolveSecurityConfig`, `index.ts: adminTool` | enforced |
+| GENERIC_CALL_IS_READ_ONLY | both | `call` limited to read-only allowlist/prefixes (M16 exception) | `guards.ts: pickAmount`, `index.ts: call` | enforced |
+| VOUCHER_BINDS_VERIFYING_CANISTER (client) | both | Voucher CBOR binds resolved cid | `voucher.ts`, `client.ts: openSession` | enforced |
 | NO_CEILING_NO_PAYMENT (client) | both | Without a caller `maxAmount` (`call`, `submitServiceRequest`, `fetchX402`) or `maxDeposit` (`openSession`), a price is refused before any approve or signature; the counterparty's number is never the ceiling. `fetchX402` also pays only in the chain's USDC unless `asset` is named (2.31.0). Tests: client.test.ts, evm.test.ts | `client.ts` checkCeiling, openSession; `evm.ts` refuseOption | enforced |
 | EVM_OPEN_NEVER_APPROVES_ICP (client) | both | openSession on an `eip155:` network makes no ICRC-2 approval, and an authorization or evmTxHash without one is refused before anything is sent (2.31.0; before, only evmTxHash prevented the approval). Test: client.test.ts | `client.ts` openSession | enforced |
 | EXACT_EXPIRING_APPROVAL (client) | ICP | Approve exactly amount + icrc1_fee, expires_at now + 5 min (no fee query ⇒ legacy +100_000); a session approves the deposit pulled, min(suggested, maxDeposit) | `client.ts` approvalFor, openSession | enforced |
-| FRESH_VOUCHER_KEY_PER_SESSION | both | New Ed25519 keypair per session, never persisted | `index.ts:705-714` | enforced |
-| PAYMENT_HEADERS_ONLY_TO_VALIDATED_PUBLIC_TARGETS | EVM | Signed header/RPC only to SSRF-validated URLs | `index.ts:1095-1200,1279-1290` | **partial** |
+| FRESH_VOUCHER_KEY_PER_SESSION | both | New Ed25519 keypair per session, never persisted | `index.ts: open_session` | enforced |
+| PAYMENT_HEADERS_ONLY_TO_VALIDATED_PUBLIC_TARGETS | EVM | Signed header/RPC only to SSRF-validated URLs | `index.ts: fetch_x402, register_agent` | **partial** |
 
 ### 2.5 solvency
 
 | Invariant | Rail | Statement (short) | Site | Status |
 |---|---|---|---|---|
 | GLOBAL-ADMISSION-METERING | both | All unauthenticated `ecRecover` (~14M instructions since 2.29.0, 83M in 2.28 and 179M before; measured) metered by one global token bucket, taken right before the signature check; 2.26.0: after every cheap check, so a malformed request spends no token. `precheckEvmPayment` (cheap checks, no token) drops malformed payments in `inspect`. Test: noncebinding.test.mo (malformed spend none; the 61st well-formed check in a burst is refused; settle, verifyPayment, openSession) | `Gateway.settleCore` / `verifyPayment` / `precheckEvmPayment`, `Sessions.openEvmSession` | **partial**: un-keyed, so a flood of well-formed forgeries still exhausts it (availability residual; 2.28.0 halved the check's cost and 2.29.0 cut it by about six more, so the drain at a given rate fell with it); 2.27.0: its rate is the operator's (`setSignatureCheckRate`), bounding the drain's rate; parsing the payment header comes before it, limited per message by a size cap and in total only by the cycle floor |
-| session-accounting-identity | both | consumed==lastCumulative; remaining==deposited−consumed | `Sessions.mo:733-738` | enforced |
-| icp-deposit-pulled-into-per-session-subaccount | ICP | Deposit into per-session subaccount; pool-free | `Sessions.mo:299-310` | enforced |
-| pool-cap-bounds-total-allocations | EVM | totalAllocated+amount > cap ⇒ refuse (2.22.0: token addresses compared case-insensitively, so two spellings of one token share the cap) | `EvmEscrow.mo:44-51` | enforced |
-| one-allocation-per-session | EVM | ≤1 live allocation per sessionId | `EvmEscrow.mo:41-42` | enforced |
-| evm-deposit-confirmed-before-session-credit | EVM | Session created only after deposit `#confirmed` | `Sessions.mo:595-621` | enforced |
-| finalize-releases-pool-and-daily-reservations-exactly-once | EVM | Every `#closing`→`#closed` releases pool+daily once (2.22.0: `forceResolveSession` and `reconcileSession` refuse a session whose close is in flight, closing G21's path). Test: sessionguards.test.mo | `Sessions.mo:980-993,1213-1229` | enforced (2.22.0) |
-| session-and-allocation-state-survive-upgrades-consistently | both | Sessions + allocations round-trip; totals preserved | `Sessions.mo:1292-1358`, `EvmEscrow.mo:87-109` | enforced |
-| operator-funds-pool-at-cap | EVM | On-chain balance ≥ poolCap (documented operator contract) | `EvmEscrow.mo:26-30`, `docs/security-model.md:65-74` | enforced |
-| sweep-and-marketplace-not-reconciled-against-cap | EVM | sweep/marketplace outflows not checked vs totalAllocated | `example/main.mo:1160-1174`, `docs/security-model.md:67-74` | **partial** |
-| buyers-prepay-the-outbound-ledger-fee | both | Settled ≥ price+fee; outflows net of fee ⇒ pool nets ≥0 | `ServiceRegistry.mo:353-363,481` | enforced |
-| escrow-accounting-equals-actual-settlement | both | job.amount = receipt.amount, never the quote | `ServiceRegistry.mo:388` | enforced |
-| single-pool-custody-consistency | ICP | ICP settle/refund from config.recipient == deposit account | `ServiceRegistry.mo:283-304` | enforced |
-| per-job-payout-conservation | both | Total outflow per job ≤ job.amount | `ServiceRegistry.mo:789-817` | enforced |
-| same-rail-settlement (C3) | both | EvmRail job settles/refunds only on that rail; ICP else | `ServiceRegistry.mo:148-214,400-404` | **partial** |
-| zero-amount-transfers-are-a-no-op | ICP | amount==0 ⇒ `#ok(0)`, no ledger touch | `ServiceRegistry.mo:289` | enforced |
+| session-accounting-identity | both | consumed==lastCumulative; remaining==deposited−consumed | `Sessions.mo: consumeVoucher` | enforced |
+| icp-deposit-pulled-into-per-session-subaccount | ICP | Deposit into per-session subaccount; pool-free | `Sessions.mo: openSession` | enforced |
+| pool-cap-bounds-total-allocations | EVM | totalAllocated+amount > cap ⇒ refuse (2.22.0: token addresses compared case-insensitively, so two spellings of one token share the cap) | `EvmEscrow.mo: allocate` | enforced |
+| one-allocation-per-session | EVM | ≤1 live allocation per sessionId | `EvmEscrow.mo: allocate` | enforced |
+| evm-deposit-confirmed-before-session-credit | EVM | Session created only after deposit `#confirmed` | `Sessions.mo: openEvmSession` | enforced |
+| finalize-releases-pool-and-daily-reservations-exactly-once | EVM | Every `#closing`→`#closed` releases pool+daily once (2.22.0: `forceResolveSession` and `reconcileSession` refuse a session whose close is in flight, closing G21's path). Test: sessionguards.test.mo | `Sessions.mo: finalizeClosedSession, closeEvmSessionInternal` | enforced (2.22.0) |
+| session-and-allocation-state-survive-upgrades-consistently | both | Sessions + allocations round-trip; totals preserved | `Sessions.mo: recoverEscrow`, `EvmEscrow.mo: toStable` | enforced |
+| operator-funds-pool-at-cap | EVM | On-chain balance ≥ poolCap (documented operator contract) | `EvmEscrow.mo`, `docs/security-model.md:65-74` | enforced |
+| sweep-and-marketplace-not-reconciled-against-cap | EVM | sweep/marketplace outflows not checked vs totalAllocated | `example/main.mo: sweepEvm`, `docs/security-model.md:67-74` | **partial** |
+| buyers-prepay-the-outbound-ledger-fee | both | Settled ≥ price+fee; outflows net of fee ⇒ pool nets ≥0 | `ServiceRegistry.mo: validateSubmittable, submitResult` | enforced |
+| escrow-accounting-equals-actual-settlement | both | job.amount = receipt.amount, never the quote | `ServiceRegistry.mo: createJobFromReceipt` | enforced |
+| single-pool-custody-consistency | ICP | ICP settle/refund from config.recipient == deposit account | `ServiceRegistry.mo: payFromMainAccount` | enforced |
+| per-job-payout-conservation | both | Total outflow per job ≤ job.amount | `ServiceRegistry.mo: settleJob` | enforced |
+| same-rail-settlement (C3) | both | EvmRail job settles/refunds only on that rail; ICP else | `ServiceRegistry.mo: settleToOperator, createJobFromReceipt` | **partial** |
+| zero-amount-transfers-are-a-no-op | ICP | amount==0 ⇒ `#ok(0)`, no ledger touch | `ServiceRegistry.mo: payFromMainAccount` | enforced |
 
 ### 2.6 liveness
 
 | Invariant | Rail | Statement (short) | Site | Status |
 |---|---|---|---|---|
-| MALFORMED-BYTES-FAIL-GRACEFULLY | EVM | Byte fields length-validated inside verify; return false not trap | `Eip712.mo:181-186`, `EvmAddress.mo:50-57` | enforced |
-| V-FORM-NORMALIZATION-ROUND-TRIP | EVM | v 27/28→0/1 at ingress; 0/1→27/28 in calldata | `HttpHandler.mo:227,439`, `EvmSender.mo:96` | enforced |
+| MALFORMED-BYTES-FAIL-GRACEFULLY | EVM | Byte fields length-validated inside verify; return false not trap | `Eip712.mo: verifyAuthorization`, `EvmAddress.mo: ecRecover` | enforced |
+| V-FORM-NORMALIZATION-ROUND-TRIP | EVM | v 27/28→0/1 at ingress; 0/1→27/28 in calldata | `HttpHandler.mo: parseFacilitatorRequest, parseX402PaymentHeader`, `EvmSender.mo: buildTransferWithAuthorizationCalldata` | enforced |
 | ICP-SENDER-PARSE-SAFETY | ICP | malformed sender never traps settle: parsed without trapping, `#invalidSignature`, nonce left usable (2.22.0, G18). Test: icpcharge.test.mo | `Utils.principalFromText`, `Gateway.settleCore` | enforced (2.22.0) |
-| CYCLE-FLOOR-BEFORE-BROADCAST | EVM | Refuse broadcast below MIN_BROADCAST_CYCLES (120B) | `EvmSender.mo:170-174` | enforced |
-| voucher-payload-nat64-bounds | both | `#payloadOverflow` never traps on Nat64 overflow | `Sessions.mo:33-36,719-721` | enforced |
-| every-post-allocate-failure-deallocates | EVM | Every post-allocate failure deallocates exactly once | `Sessions.mo:581,589,601,609,616` | enforced |
-| tx-lock-always-released | EVM | txInProgress reset on every exit incl. trap (finally) | `EvmSender.mo:288-293` | enforced |
-| no-broadcast-without-fee-data | EVM | No base fee ⇒ pre-broadcast `#err`, never fabricate | `EvmSender.mo:220-227` | enforced |
-| fee-bounded-and-outlier-resistant | EVM | base fee clamped ≤10k gwei; lower-median under inconsistency | `EvmSender.mo:44-65` | enforced |
-| stored-buyers-are-refund-safe-strings | ICP | Stored buyer 0x or looksLikePrincipal; fromText never traps | `ServiceRegistry.mo:342-344,326-330` | enforced |
-| all-non-terminal-jobs-eventually-expire-and-refund | both | 60s timer expires+refunds; timeout>0 (2.22.0: a `#Submitted` `#BuyerConfirm` job with a window > 0 is settled to the operator when the window ends instead — row BUYERCONFIRM-WINDOW; a refund that keeps failing is retried at most hourly after 5 tries — row JOB-RETRIES-BOUNDED) | `ServiceRegistry.mo:950-988,1072-1076` | enforced |
-| services-never-deleted | both | Disable-only; serviceId lookups total | `ServiceRegistry.mo:219,244,256` | enforced |
-| 402-challenges-for-service-minted-in-update-context | both | query upgrades /service/ to update before minting nonce | `example/main.mo:290-302` | enforced |
-| session-priced-services-never-take-per-request-charge | both | `#Session` rejected on per-request paths before challenge/settle | `example/main.mo:454-457,884-891` | **partial** |
-| bounded-registry-state | both | Terminal jobs GC'd 24h; payout map capped 10k | `ServiceRegistry.mo:984-985,99-115` | enforced |
-| parked-funds-are-always-enumerable | EVM | jobCounts().parked spans all legs; controller-visible | `ServiceRegistry.mo:1047-1069` | enforced |
+| CYCLE-FLOOR-BEFORE-BROADCAST | EVM | Refuse broadcast below MIN_BROADCAST_CYCLES (120B) | `EvmSender.mo: sendTransaction` | enforced |
+| voucher-payload-nat64-bounds | both | `#payloadOverflow` never traps on Nat64 overflow | `Sessions.mo: encodeVoucherPayload, consumeVoucher` | enforced |
+| every-post-allocate-failure-deallocates | EVM | Every post-allocate failure deallocates exactly once | `Sessions.mo: openEvmSession` | enforced |
+| tx-lock-always-released | EVM | txInProgress reset on every exit incl. trap (finally) | `EvmSender.mo: sendTransaction` | enforced |
+| no-broadcast-without-fee-data | EVM | No base fee ⇒ pre-broadcast `#err`, never fabricate | `EvmSender.mo: sendTransaction` | enforced |
+| fee-bounded-and-outlier-resistant | EVM | base fee clamped ≤10k gwei; lower-median under inconsistency | `EvmSender.mo: feeFromBase` | enforced |
+| stored-buyers-are-refund-safe-strings | ICP | Stored buyer 0x or looksLikePrincipal; fromText never traps | `ServiceRegistry.mo: validateSubmittable, buyerIcpAccount` | enforced |
+| all-non-terminal-jobs-eventually-expire-and-refund | both | 60s timer expires+refunds; timeout>0 (2.22.0: a `#Submitted` `#BuyerConfirm` job with a window > 0 is settled to the operator when the window ends instead — row BUYERCONFIRM-WINDOW; a refund that keeps failing is retried at most hourly after 5 tries — row JOB-RETRIES-BOUNDED) | `ServiceRegistry.mo: expireJobs, startTimers` | enforced |
+| services-never-deleted | both | Disable-only; serviceId lookups total | `ServiceRegistry.mo: registerService, enableService, disableService` | enforced |
+| 402-challenges-for-service-minted-in-update-context | both | query upgrades /service/ to update before minting nonce | `example/main.mo: http_request` | enforced |
+| session-priced-services-never-take-per-request-charge | both | `#Session` rejected on per-request paths before challenge/settle | `example/main.mo: http_request_update, submitServiceRequest` | **partial** |
+| bounded-registry-state | both | Terminal jobs GC'd 24h; payout map capped 10k | `ServiceRegistry.mo: expireJobs, setEvmConfirm` | enforced |
+| parked-funds-are-always-enumerable | EVM | jobCounts().parked spans all legs; controller-visible | `ServiceRegistry.mo: jobCounts` | enforced |
 
 ### 2.7 other
 
 | Invariant | Rail | Statement (short) | Site | Status |
 |---|---|---|---|---|
 | NONCE-EXPIRY | both | Lockable only while now ≤ expiry; gc removes an expired nonce + its lock (gc runs once the table holds 100,000 live nonces or 220,000 have been issued, 2.33.0, so a locked nonce can outlive its expiry; a nonce holding a stored pending transfer is kept 24 h past expiry, 2.21.0, and so is one whose settlement is in flight, 2.22.0) | `Nonce.lock`, `Nonce.gcExpired` | enforced |
-| EIP3009-TIME-WINDOW | EVM | now ∈ [validAfter, validBefore] before processing | `Gateway.mo:580-582` | enforced |
+| EIP3009-TIME-WINDOW | EVM | now ∈ [validAfter, validBefore] before processing | `Gateway.mo: settleCore` | enforced |
 | EVM-PAYER-PRINCIPAL-IS-POLICY-ONLY | EVM | evm-derived principal for policy buckets only, not auth; 2.22.0: derived from the decoded, lower-cased address, so every hex-case spelling is one payer (build blocklist entries with `Ic402.evmPolicyPrincipal`). 2.31.0: an EVM session open asks the blocklist (only that) about it, before the signature check. Test: evmrail.test.mo | `Policy.evmPolicyPrincipal` / `isBlocked`, `Sessions.openEvmSession` | enforced |
 | ANONYMOUS-IS-NOT-A-PAYER | both | openSession refuses the anonymous principal as the payer on both rails, before the rate limiter and any await (2.31.0): every caller without an identity is that principal, so anyone could close its session. A session it opened before still closes. The example also refuses to sell it a content grant, before settling. Tests: evmrail.test.mo + replica (evm-outbound.test.ts) | `Sessions.openSession`, `example/main.mo` getContent | enforced |
 | UNKNOWN-LEDGER-REJECT-IS-NOT-UNPAID | ICP | A ledger reject not raised before execution never unlocks/retries: settle → #settlementPending (nonce locked); close settle leg → #closing until reconcileSession reads the escrow (2.20.0); session-open deposit → session parked #closing, consumed 0, until reconcileSession reads the escrow, and a short escrow with nothing consumed owes nothing (2.21.0) | `Utils.rejectedBeforeExecution`, `Gateway.settleCore`, `Sessions.openSession` / `closeIcpSession` / `reconcileIcpClose` | enforced |
@@ -320,10 +322,16 @@ citation set for every partial.
 | VERIFY-IS-READONLY-AND-MATCHES-SETTLE | EVM | verifyPayment mutates no state but the rate bucket; same checks as settle, including that the payment is to the canister's own derived EVM address, whatever `payTo` it is given (so a `settleToSplit` payment is refused here: `precheckEvmPayment` checks those). Test: gateway.test.mo, evmrail.test.mo | `Gateway.verifyPayment` | enforced |
 | FACILITATOR-REQUIREMENT-NOT-FROM-PAYER | EVM | parseFacilitatorRequest takes the price only from the body's own `paymentRequirements` member, and refuses a body unless that key occurs in it exactly once, anywhere, and the body's own keys are written without escapes. The payer writes the payment, so it could otherwise name its own price. Inside the requirement, which the server writes, each field is the first of its name at any depth. Test: httphandler.test.mo | `HttpHandler.parseFacilitatorRequest`, `Utils.jsonObjectMember` | enforced |
 | EIP3009-SIG-MATCHES-CHAIN | EVM | A payment signature passes only in a form USDC accepts: low s, v 27/28 (or 0/1), Ethereum's ecrecover (2.18.2) | `Eip712.recoverAuthorizationSigner`, `EvmAddress.ecRecoverEvm` | enforced |
-| RECEIPT-ID-UNIQUENESS | both | Monotonic `rcpt-N`, persisted across upgrades | `Gateway.mo:189-192,1112,1131` | **partial** |
+| RECEIPT-ID-UNIQUENESS | both | Monotonic `rcpt-N`, persisted across upgrades | `Gateway.mo: nextReceiptId, toStable, loadStable` | **partial** |
 | session-intent-expiry-enforced | both | openSession rejects now > intent.expiry pre-fund; 2.31.0: a deposit authorization this canister already broadcast is answered for that broadcast (pending, or already settled) whatever the intent's expiry, and is not sent again. Test: evmrail.test.mo | `Sessions.mo` openSession (ICP), openEvmSession (EVM) | enforced |
-| disputed-or-ignored-jobs-default-to-buyer-refund | both | Disputed job auto-refunds buyer at expiry; so does an ignored one, except (2.22.0) a `#BuyerConfirm` job with a window > 0, which settles to the operator when the window ends (row BUYERCONFIRM-WINDOW) | `ServiceRegistry.mo:955-958,732-771` | enforced |
-| result-binding-verification (HashMatch/ZK bindResult) | both | Pay only if SHA256(result) matches/attested | `ServiceRegistry.mo:532-588` | enforced |
+| disputed-or-ignored-jobs-default-to-buyer-refund | both | Disputed job auto-refunds buyer at expiry; so does an ignored one, except (2.22.0) a `#BuyerConfirm` job with a window > 0, which settles to the operator when the window ends (row BUYERCONFIRM-WINDOW) | `ServiceRegistry.mo: expireJobs, resolveDispute` | enforced |
+| result-binding-verification (HashMatch/ZK bindResult) | both | Pay only if SHA256(result) matches/attested | `ServiceRegistry.mo: verifyAndSettle` | enforced |
+| USED-BEFORE-IS-NOT-FAILED | EVM | A transfer whose simulation reverts sent nothing, but its authorization may have paid before an upgrade that forgot it. "Failed" is answered only when the revert itself, or the token's `authorizationState`, says it is unused; used or unreadable → `#settlementPending` (2.34.0) | `EvmSender.revertSaysUsed`, `Gateway.mo: usedBefore`, `Sessions.mo: openEvmSession` | enforced |
+| UNCONFIRMED-CHARGE-IS-LISTED | EVM | A charge that ends without a receipt although its funds may have moved is logged and listed (`unconfirmedCharges`) until about a day after its window; in memory (2.34.0) | `Gateway.mo: settleCore` (`unresolved`) | enforced |
+| REDELIVERY-NEEDS-THE-SERVER-NONCE | EVM | A settled receipt is handed out again (`settledReceipt`, one hour) only to a payment that is the same in every field that binds it and carries the server nonce it settled with. The authorization is public on chain; that nonce is not (2.34.0) | `Gateway.mo: SettledCharges`, `settledReceipt` | enforced |
+| PAUSE-STOPS-BEFORE-MONEY | both | While `pauseMoney(true)` holds, charges, opens, closes, recoveries, job payouts and refunds are refused before their first await, and the sweeps start none; whatever already runs is counted until it ends, also when it traps after an await (`finally`). Reconcile calls and `sweepIcp` still run, and are counted (2.34.0) | `MoneyOps.mo`, its callers in `Gateway.mo`, `Sessions.mo`, `ServiceRegistry.mo` | enforced |
+| JOB-LEDGER-FEE-IS-PREPAID | ICP | A job payout or refund sends at most the ledger fee its buyer prepaid (`ledgerFee`); a ledger that wants more is refused, with nothing sent, instead of taking it from the account all jobs share (2.34.0) | `ServiceRegistry.mo: payFromMainAccount` | enforced |
+| SWEPT-ESCROW-IS-NOBODYS | ICP | `sweepIcp(#session)` moves an escrow only once its session is `#closed` and its payer is owed nothing (`recoverEscrow` is theirs until `clearRefundOwed`) (2.34.0) | `Sessions.mo: sweepEscrow` | enforced |
 
 ---
 
@@ -335,149 +343,150 @@ directions are scope-only.
 ### HIGH
 
 #### G1 — `icp-refund-failure-leaves-funds-recoverable` (fund-stranding)
-- **Gap.** On ICP refund-leg failure the session is marked `#closed` (`Sessions.mo:862-864`) but `lastActivityAt` is NOT bumped (last set on voucher consume, `Sessions.mo:739`). `gcClosedSessions` deletes any `#closed`/`#expired` session once `now − lastActivityAt > 24h` (`Sessions.mo:1095-1109,1102`), and it runs every 60s (`Gateway.mo:960-964`). `recoverEscrow` needs the session record and returns "Session not found" once it is gone (`Sessions.mo:1286-1288`); no other API can move funds from the per-session subaccount.
+- **Gap.** On ICP refund-leg failure the session is marked `#closed` (`Sessions.mo: closeIcpSession`) but `lastActivityAt` is NOT bumped (last set on voucher consume, `Sessions.mo: consumeVoucher`). `gcClosedSessions` deletes any `#closed`/`#expired` session once `now − lastActivityAt > 24h` (`Sessions.mo: gcClosedSessions`), and it runs every 60s (`Gateway.mo: startTimers`). `recoverEscrow` needs the session record and returns "Session not found" once it is gone (`Sessions.mo: recoverEscrow`); no other API can move funds from the per-session subaccount.
 - **Violation path.** A long-maxDuration session idle >24h is expiry-closed, its refund leg fails → `#closed` with `lastActivityAt` already older than the retention window → the same (or next) timer tick GC-deletes the record → `recoverEscrow(sessionId)` returns "Session not found" → escrow remainder permanently stranded.
-- **Cite.** `Sessions.mo:862-864,1095-1109,1256-1290,739`, `Gateway.mo:960-964`.
+- **Cite.** `Sessions.mo: closeIcpSession, gcClosedSessions, recoverEscrow, consumeVoucher`, `Gateway.mo: startTimers`.
 - **Fix direction.** Bump `lastActivityAt` (or set a distinct "needs-recovery" timestamp) at close-time so retention is measured from close, and/or exclude refund-failed sessions from GC until recovered.
 - **v2.17.3: the first half is done.** The refund-failure arm and `finalizeClosedSession` refresh `lastActivityAt`, so a `#closed` session that still holds escrow always keeps the full 24 h retention from the moment it closed. **Residual:** after those 24 h the record is still GC'd with the funds in the subaccount and no in-band method can move them — recover promptly (runbook §3).
 - **v2.18.0: the second half.** A session whose close reported a failed refund leg is skipped by `gcClosedSessions` until `recoverEscrow` leaves one fee or less (row `owed-refund-record-outlives-gc`), and `sessionCounts().refundOwed` reports it. **Residual:** a session the operator `forceResolveSession`'d (the library cannot know whether its refund ran), a refund that failed before 2.18.0, and an owed refund across an upgrade on a consumer that does not persist `refundOwedToStable()` keep the 24 h window.
 - **v2.22.0.** `forceResolveSession` on an ICP session now records `deposited − consumed` as owed, so a forced session is kept until its payer recovers, and `gcClosedSessions` never deletes an `#expired` session. `recoverEscrow` now pays only against an entry (row RECOVERY-BOUNDED-BY-ENTRY), so the residuals above have **no** in-band recovery at all rather than a 24 h one: a refund that failed before 2.18.0, an ICP session forced before 2.22.0, and every owed refund across an upgrade on a consumer that does not persist the entries (persisting them is now required). The operator settles those by hand (runbook §3, §5).
 
 #### G2 — `job-buyer-identifies-actual-payer-and-rail-recorded` (pool insolvency + misdirected refund)
-- **Gap.** The Candid submit path stores `buyer = Principal.toText(msg.caller)` (`example/main.mo:905`) unconditionally, but the Candid 402 quote mints EVM-capable nonces (`requireAll`→`requireEvm`), so `gate.settle(sig,null)` can take the EVM branch and land funds on-chain while the stored buyer is a principal (never `0x`). `evmJobRail` is therefore never recorded (`ServiceRegistry.mo:402`), so settle/refund draw the ICP ckUSDC pool for an EVM-funded job and refund to `msg.caller` (not the payer).
-- **Violation path.** Client calls `submitServiceRequest(id, params, null)` → gets EVM PaymentRequirements → re-calls echoing an EVM nonce + EIP-3009 authz → `example/main.mo:902` settles on-chain → `createJobFromReceipt(Principal.toText(msg.caller), …)` stores a principal buyer with no rail → on settle/expire the operator is paid and buyer refunded from the ICP pool (drained; EVM funds stranded in the canister EVM address; refund misdirected).
-- **Cite.** `example/main.mo:890,902,905`, `Gateway.mo:570,706`, `ServiceRegistry.mo:402,149,187,203,971`.
+- **Gap.** The Candid submit path stores `buyer = Principal.toText(msg.caller)` (`example/main.mo: submitServiceRequest`) unconditionally, but the Candid 402 quote mints EVM-capable nonces (`requireAll`→`requireEvm`), so `gate.settle(sig,null)` can take the EVM branch and land funds on-chain while the stored buyer is a principal (never `0x`). `evmJobRail` is therefore never recorded (`ServiceRegistry.mo: createJobFromReceipt`), so settle/refund draw the ICP ckUSDC pool for an EVM-funded job and refund to `msg.caller` (not the payer).
+- **Violation path.** Client calls `submitServiceRequest(id, params, null)` → gets EVM PaymentRequirements → re-calls echoing an EVM nonce + EIP-3009 authz → `example/main.mo: submitServiceRequest` settles on-chain → `createJobFromReceipt(Principal.toText(msg.caller), …)` stores a principal buyer with no rail → on settle/expire the operator is paid and buyer refunded from the ICP pool (drained; EVM funds stranded in the canister EVM address; refund misdirected).
+- **Cite.** `example/main.mo: submitServiceRequest`, `Gateway.mo: settleCore`, `ServiceRegistry.mo: createJobFromReceipt, settleToOperator, refundOnRail, expireJobs`.
 - **Fix direction.** On the Candid submit path, bind the stored buyer/rail to the settle receipt (`receipt.sender` + `receipt.network`) as the HTTP path does, or reject EVM-rail settles when the caller is a principal.
 
 #### G3 — `maybesent-collapse-only-with-onchain-replay-protection` (latent double-pay footgun)
-- **Gap.** The published `Gateway.sendErc20Transfer` (`Gateway.mo:916-927`) collapses `#maybeSent→#err` on the **outbound, replay-unprotected** ERC-20 rail — exactly the collapse the invariant forbids off the inbound EIP-3009 path. Documented UNCONFIRMED; **no in-repo caller** (internal outbound paths use `sendErc20TransferConfirmed`, which parks `#maybeSent` as `#pending`).
+- **Gap.** The published `Gateway.sendErc20Transfer` (`Gateway.mo: sendErc20Transfer`) collapses `#maybeSent→#err` on the **outbound, replay-unprotected** ERC-20 rail — exactly the collapse the invariant forbids off the inbound EIP-3009 path. Documented UNCONFIRMED; **no in-repo caller** (internal outbound paths use `sendErc20TransferConfirmed`, which parks `#maybeSent` as `#pending`).
 - **Violation path.** An external consumer wires `Gateway.sendErc20Transfer` into an outbound settle/refund. A `#maybeSent` (post-dispatch error / `#Inconsistent` / `#NonceTooHigh`, and since 2.22.0 also `NonceTooLow` and consistent RPC errors) is reported as `#err`; since 2.22.0 its text reads "MAYBE SENT — do NOT retry; confirm tx <hash>", but a consumer that retries on any `#err` still re-broadcasts; with no on-chain replay protection the transfer executes twice.
-- **Cite.** `Gateway.mo:916-927`, `EvmSender.mo:188-190,271,279,283,335-357`.
+- **Cite.** `Gateway.mo: sendErc20Transfer`, `EvmSender.mo: sendTransaction, sendErc20TransferConfirmed`.
 - **Fix direction.** Deprecate/remove the public `#maybeSent→#err` outbound helper, or make it return `#pending` (park) like the confirmed variant, so no external caller can inherit the unsafe collapse.
 - **v2.22.0.** `sendErc20Transfer` is deprecated (it keeps the `#err` collapse for API compatibility, with the "MAYBE SENT" text above). Use `sendErc20TransferConfirmed`.
 
 #### G4 — `sweep-and-marketplace-not-reconciled-against-cap` (pool insolvency; documented residual)
-- **Gap (by design, documented).** The accounting cap is enforced only on session *opens* (`EvmEscrow.allocate`). `sweepEvm` (`example/main.mo:1166-1174`) and marketplace `settleToOperator`/`refundOnRail` (`ServiceRegistry.mo:148-214`) spend from the **same** shared EVM address via the same hook without consulting `totalAllocated`/`poolCap`.
+- **Gap (by design, documented).** The accounting cap is enforced only on session *opens* (`EvmEscrow.allocate`). `sweepEvm` (`example/main.mo: sweepEvm`) and marketplace `settleToOperator`/`refundOnRail` (`ServiceRegistry.mo: settleToOperator`) spend from the **same** shared EVM address via the same hook without consulting `totalAllocated`/`poolCap`.
 - **Violation path.** With open sessions holding allocations fully backed on-chain, a controller `sweepEvm` of an operator-chosen amount, or a burst of marketplace EVM outflows, drains the shared balance below `totalAllocated`; a later session-close refund fails/strands → insolvency for open sessions.
-- **Cite.** `example/main.mo:1166-1174,163,134`, `ServiceRegistry.mo:148-214`, `EvmEscrow.mo:40-57,60,77`, `docs/security-model.md:67-74`.
+- **Cite.** `example/main.mo: sweepEvm`, `ServiceRegistry.mo: settleToOperator`, `EvmEscrow.mo: allocate, deallocate, totalAllocated`, `docs/security-model.md:67-74`.
 - **Fix direction.** Add a system-wide on-chain-balance reservation (reconcile sweep + marketplace outflows against `totalAllocated`), or keep it an operator contract but surface a live "sweepable surplus = balance − totalAllocated" figure. (Currently an explicit operator responsibility.)
 
 ### MEDIUM
 
 #### G5 — `FAILED-MEANS-NO-FUNDS-MOVED` (fund-stranding + possible payer double-pay)
-- **Gap.** `executeTransferWithAuthorization` folds `#maybeSent→#err(m.reason)` (`EvmSender.mo:396`), discarding `m.txHash`. So `Gateway.settle`'s `#err` arm returns `#settlementFailed` with **no txHash** even though the inbound EIP-3009 tx may have been broadcast and could later mine.
+- **Gap.** `executeTransferWithAuthorization` folds `#maybeSent→#err(m.reason)` (`EvmSender.mo: executeTransferWithAuthorization`), discarding `m.txHash`. So `Gateway.settle`'s `#err` arm returns `#settlementFailed` with **no txHash** even though the inbound EIP-3009 tx may have been broadcast and could later mine.
 - **Violation path.** Ambiguous broadcast (`#Inconsistent` / post-dispatch exception / `NonceTooHigh`) → `#err` arm unlocks nonce + releases daily + returns `#settlementFailed` with no recovery handle → tx mines (payer→canister) → same-authz retry reverts, but a normally re-signed authz (fresh EIP-3009 nonce) double-pays; payer funds stranded with no poll hash. (Canister-side no-double-pay still holds via on-chain single-use nonce; receipt only on `#confirmed`.)
-- **Cite.** `Gateway.mo:688-693`, `EvmSender.mo:271,279,283,345,389-397`.
+- **Cite.** `Gateway.mo: settleCore`, `EvmSender.mo: sendTransaction, sendErc20TransferConfirmed, executeTransferWithAuthorization`.
 - **Fix direction.** Preserve `m.txHash` on the inbound `#maybeSent` collapse (surface a `#settlementPending`-style hash) so an ambiguously-broadcast-then-mined deposit is trackable/refundable rather than silently stranded.
 - **v2.6.1: fixed.** `#maybeSent` keeps its hash and is confirm-polled like an accepted broadcast, so `settle` reports `#settlementPending` with the hash instead of a hash-less `#settlementFailed`. The row is now enforced.
 
 #### G6 — `pending-evm-deposits-tracked-and-refunded-only-if-mined (M8)` (fund-stranding)
-- **Gap.** Refund-if-mined is correct, but the **tracking** half misses the `#maybeSent` case: `openEvmSession`'s `#err` arm deallocates and returns `#settlementFailed` with **no** `pendingEvmDeposits.put` and no txHash in the message (`Sessions.mo:586-593`), because `executeTransferWithAuthorization` dropped the hash (`EvmSender.mo:396`).
+- **Gap.** Refund-if-mined is correct, but the **tracking** half misses the `#maybeSent` case: `openEvmSession`'s `#err` arm deallocates and returns `#settlementFailed` with **no** `pendingEvmDeposits.put` and no txHash in the message (`Sessions.mo: openEvmSession`), because `executeTransferWithAuthorization` dropped the hash (`EvmSender.mo: executeTransferWithAuthorization`).
 - **Violation path.** Inbound session deposit ambiguously broadcast → `#err` arm → no tracker entry → deposit later mines into the shared pool → `reconcileEvmDeposit(txHash)` returns `#notFound` → payer funds stranded, no automatic refund.
-- **Cite.** `Sessions.mo:571-593,1070-1092`, `EvmSender.mo:389-398`.
+- **Cite.** `Sessions.mo: openEvmSession, reconcileEvmDeposit`, `EvmSender.mo: executeTransferWithAuthorization`.
 - **Fix direction.** Same root as G5 — carry the broadcast hash through the inbound collapse and record it in `pendingEvmDeposits` on the `#maybeSent` path too.
 - **v2.6.1: fixed** with G5: an ambiguously broadcast deposit is confirm-polled and, if still pending, tracked in `pendingEvmDeposits`. The row is now enforced.
 
 #### G7 — `GLOBAL-ADMISSION-METERING` (unmetered ecRecover DoS)
 - **Gap.** The three enumerated ecRecover paths are metered by one global bucket, but `ServiceRegistry.confirmJobEvm`/`disputeJobEvm` run attacker-controlled 65-byte ecRecover with **zero** admission metering (no admitRate/cycle-floor in the module).
 - **Violation path.** With any `#Submitted` job (predictable `job-N` id), an attacker loops `confirmJobEvm('job-N', garbageSig)`; each call runs unmetered keccak+secp256k1 recover; failed auth leaves status `#Submitted`, permitting unbounded repeats → cycle drain toward freeze on a rail the global bucket never touches. (Public in the library. Since 2.22.0 `example/main.mo` exposes both, behind `gate.facilitatorAdmit()`, the facilitator's shared rate limit and cycle floor.)
-- **Cite.** `ServiceRegistry.mo:671-687,700-723,377-378`, `Gateway.mo:104-122`.
+- **Cite.** `ServiceRegistry.mo: recoverBuyerActionSigner, confirmJobEvm, createJobFromReceipt`, `Gateway.mo: resolveEvmDomain`.
 - **Fix direction.** Route the ServiceRegistry EVM-buyer ecRecover through the same injected admit-rate hook used for `openEvmSession`.
 
 #### G8 — `daily-release-targets-open-day-bucket` (over-spend past daily cap)
-- **Gap.** `spendDay` is transient and reset to `policy.currentDay()` on load (`Sessions.mo:1338`), while `dailySpend` buckets persist with their original day keys. An upgrade crossing a UTC day boundary retargets the release to the wrong bucket.
+- **Gap.** `spendDay` is transient and reset to `policy.currentDay()` on load (`Sessions.mo: loadStable`), while `dailySpend` buckets persist with their original day keys. An upgrade crossing a UTC day boundary retargets the release to the wrong bucket.
 - **Violation path.** Day N: session opens, deposit reserved into `dailySpend[N]`, `spendDay=N`. Upgrade lands on day N+1 → `spendDay` rebuilt as N+1. On close, `releaseDaily(payer, N+1, D−C)` decrements the unrelated N+1 bucket (day-N reservation stranded) → frees up to `D−C` of day-N+1 headroom → payer over-spends past `maxPerDay`. Gated on `maxPerDay` being configured.
-- **Cite.** `Sessions.mo:343,632,1338`, `Types.mo:293-295,317-330`, `Policy.mo:35,182-187,404-421`.
+- **Cite.** `Sessions.mo: openSession, openEvmSession, loadStable`, `Types.mo`, `Policy.mo: dailyKey, releaseDaily, toStable`.
 - **Fix direction.** Persist `spendDay` in `StableSession` (or persist a stable open-day marker) so release always targets the day the reservation was recorded.
 
 #### G9 — `recipient-address-validated-pre-broadcast (M9/L21)` (fund loss on sign-only rail)
-- **Gap.** The two cited EvmSender sites are correct, but the sibling **sign-only** rail `EvmSigner.signErc20Transfer` decodes the recipient (`EvmSigner.mo:171`) with **no 20-byte check** before encoding it into `transfer()` calldata and signing; `signTransaction` validates only the *token* address, not the calldata recipient.
+- **Gap.** The two cited EvmSender sites are correct, but the sibling **sign-only** rail `EvmSigner.signErc20Transfer` decodes the recipient (`EvmSigner.mo: signErc20Transfer`) with **no 20-byte check** before encoding it into `transfer()` calldata and signing; `signTransaction` validates only the *token* address, not the calldata recipient.
 - **Violation path.** Call `signErc20Transfer` with a truncated even-length-hex recipient (e.g. 19 bytes) → `natToBytes(bytesToNat(...),32)` silently left-extends it into a shifted/zero wrong address → signed with the canister ECDSA key → broadcast → tokens sent to the wrong/zero address.
-- **Cite.** `EvmSigner.mo:161-180,171,175,179,133`, `EvmSender.mo:311-313`.
+- **Cite.** `EvmSigner.mo: signErc20Transfer, signTransaction`, `EvmSender.mo: sendErc20Transfer`.
 - **Fix direction.** Mirror the `EvmSender.sendErc20Transfer` 20-byte recipient guard into `EvmSigner.signErc20Transfer` before building calldata.
 
 #### G10 — `settled-amount-equals-the-quoted-total` & G11 `quote-challenge-…-price-coherence` (operator underpayment / price bypass)
-- **Gap (shared root).** The two service-rail settles pass `null` as `expectedAmount` (`example/main.mo:556,902`), so `Gateway.mo:549-557`'s cross-resource amount-equality guard is skipped; the nonce is bound only to (amount,network,token), not serviceId. `validateSubmittable` checks a caller-supplied constant, not the nonce-bound amount.
+- **Gap (shared root).** The two service-rail settles pass `null` as `expectedAmount` (`example/main.mo: http_request_update, submitServiceRequest`), so `Gateway.mo: settleCore`'s cross-resource amount-equality guard is skipped; the nonce is bound only to (amount,network,token), not serviceId. `validateSubmittable` checks a caller-supplied constant, not the nonce-bound amount.
 - **Violation path.** Attacker gets a cheap live nonce (cheap service's 402, or `/search` at 1_000) on the same network/token, then submits it to an expensive service. `validateSubmittable` passes (checks the correct expensive total constant); `settle(sig,null)` settles the cheap bound amount; `createJobFromReceipt` records `job.amount = cheap receipt.amount`. Buyer cannot over-pay (they chose the nonce), but the expensive job is escrowed/paid-out for less than price+fee → operator underpayment. Pool stays balanced (self-balancing), so severity is medium not high.
-- **Cite.** `example/main.mo:552,556,890,896,898,902`, `Gateway.mo:544-560,549-557`, `ServiceRegistry.mo:353-357,388,481`.
+- **Cite.** `example/main.mo: http_request_update, submitServiceRequest`, `Gateway.mo: settleCore`, `ServiceRegistry.mo: validateSubmittable, createJobFromReceipt, submitResult`.
 - **Fix direction.** Pass `?(svcPrice + CKUSDC_FEE)` (not `null`) to `gate.settle` on both service-rail sites, matching the `/content` and `/search` paths.
 
 #### G12 — `session-priced-services-never-take-per-request-charge` (per-request charge on a session service)
-- **Gap.** The HTTP 402 branch and the Candid no-signature branch reject `#Session`, but the Candid `?sig` arm (`example/main.mo:893-902`) has no `#Session` guard, and `validateSubmittable`'s `#Session` case is a no-op returning `#ok`. With `expectedAmount=null` the cross-resource nonce guard is disabled.
+- **Gap.** The HTTP 402 branch and the Candid no-signature branch reject `#Session`, but the Candid `?sig` arm (`example/main.mo: submitServiceRequest`) has no `#Session` guard, and `validateSubmittable`'s `#Session` case is a no-op returning `#ok`. With `expectedAmount=null` the cross-resource nonce guard is disabled.
 - **Violation path.** Buyer signs a payment for another resource, then submits it to `submitServiceRequest(sessionServiceId, params, ?sig)`; `validateSubmittable` `#ok`; `settle(sig,null)` locks/settles the other resource's nonce; `createJobFromReceipt` creates a job for the SESSION service → a per-request charge taken against a session-priced service. (Stock-EVM no-nonce case is safe → `#expired`.)
-- **Cite.** `example/main.mo:884-902`, `ServiceRegistry.mo:364,375`, `Gateway.mo:544-567`.
+- **Cite.** `example/main.mo: submitServiceRequest`, `ServiceRegistry.mo: validateSubmittable, createJobFromReceipt`, `Gateway.mo: settleCore`.
 - **Fix direction.** Add an `amount == 0 ⇒ #error(session billing)` guard in the `?sig` arm (mirror the null-branch guard), or make `validateSubmittable` reject `#Session`.
 
 #### G13 — `same-rail-settlement (C3)` (cross-rail draw / stranding on pre-1a migration)
-- **Gap.** Rail↔0x-buyer equivalence is set only at job creation and stored in a side map. EVM (0x) buyers existed (commit 319bb56) before the rail map (commit 4459ddc). `loadStable` decodes a pre-1a blob's absent `evmRails` to an empty map (`ServiceRegistry.mo:1099-1102`).
+- **Gap.** Rail↔0x-buyer equivalence is set only at job creation and stored in a side map. EVM (0x) buyers existed (commit 319bb56) before the rail map (commit 4459ddc). `loadStable` decodes a pre-1a blob's absent `evmRails` to an empty map (`ServiceRegistry.mo: loadStable`).
 - **Violation path.** Non-terminal 0x-buyer job carried across a pre-1a→current upgrade keeps its 0x buyer but has no rail entry. Settle takes the null-rail ICP branch → operator paid ICP from the pool for an EVM-funded job (C3 re-introduced); refund hits `buyerIcpAccount`→null→`#err` and strands. Bounded to the migration window.
-- **Cite.** `ServiceRegistry.mo:402-404,149-180,168-178,186-214,326-330,1099-1102`.
+- **Cite.** `ServiceRegistry.mo: createJobFromReceipt, settleToOperator, refundOnRail, buyerIcpAccount, loadStable`.
 - **Fix direction.** Add a one-shot migration that backfills `evmJobRail` for any stored `0x` buyer during load (needs human confirmation that a pre-1a deployment with in-flight EVM jobs exists — see §4).
 
 #### G14 — `REFUND_ONLY_ON_PROVEN_NO_SETTLE` (cap under-count → retry double-pay)
 - **Gap.** `settleMayHaveMoved` recognizes only a marker-tagged `Ic402Error`, but the MCP catch blocks catch *all* throws. A raw lost-response/timeout after the canister already committed the settle is neither an `Ic402Error` nor marker-tagged, so `refundSpend` runs and un-counts a spend that moved on-chain.
 - **Violation path.** Confirmed `submit_request`: gate commits reservation → `submitServiceRequest` settles (block index) and creates job, but response is lost → raw non-`Ic402Error` propagates → `settleMayHaveMoved(e)` false → `refundSpend(reservedAmount)` un-counts a real spend → retry re-probes with fresh nonce and settles again = double-pay past the cumulative cap.
-- **Cite.** `index.ts:112-114,744-746,1448-1455`, `client.ts:736-808`, `docs/decisions/settled-then-job-failed.md:64`.
+- **Cite.** `index.ts: open_session, submit_request`, `client.ts: submitServiceRequest`, `docs/decisions/settled-then-job-failed.md:64`.
 - **Fix direction.** On an unknown/untagged throw after the confirm gate, KEEP the reservation (fail toward over-counting) rather than refunding.
 
 #### G15 — `PAYMENT_HEADERS_ONLY_TO_VALIDATED_PUBLIC_TARGETS` (SSRF via redirect on register_agent RPC)
-- **Gap.** `fetch_x402` re-validates every redirect hop, but `register_agent`'s custom `rpcUrl` is validated once (`index.ts:1279-1290`) then handed to viem's `http(rpcUrl)` (`packages/client/src/evm.ts:480-483`), whose default fetch follows HTTP redirects with no per-hop re-validation or pinned IP.
+- **Gap.** `fetch_x402` re-validates every redirect hop, but `register_agent`'s custom `rpcUrl` is validated once (`index.ts: register_agent`) then handed to viem's `http(rpcUrl)` (`packages/client/src/evm.ts: createEvmClient`), whose default fetch follows HTTP redirects with no per-hop re-validation or pinned IP.
 - **Violation path.** Agent supplies a public attacker-controlled `rpcUrl`; the RPC answers the JSON-RPC POST with a 30x to `http://169.254.169.254/` (or internal host); viem follows it → getTransactionCount/getBlock/broadcastTransaction POSTed to an unvalidated internal/metadata target → MCP-host SSRF. (Not a payment fund loss; no signed header on this rail.)
-- **Cite.** `index.ts:1279-1290`, `packages/client/src/evm.ts:480-483,604-607,621`, `security.ts:161-185,195-219`.
+- **Cite.** `index.ts: register_agent`, `packages/client/src/evm.ts: createEvmClient, registerAgent`, `security.ts: assertResolvedHostIsPublic, safeFetch`.
 - **Fix direction.** Route register_agent RPC through a redirect-revalidating transport (manual redirect + `assertResolvedHostIsPublic` per hop), as the fetch_x402 `safeFetch` path already does.
+- **v2.34.0: the redirect is fixed.** `createEvmClient` refuses every redirect. **Residual:** the host name is resolved again when viem connects, so an attacker who controls its DNS can still point the second answer inside.
 
 ### LOW
 
 #### G16 — `CROSS-RESOURCE-AMOUNT-GUARD` (operator-visible underpayment)
-- **Gap.** Reference wiring does NOT always pass `?amount`: the two service-request settles pass `null` (`example/main.mo:556,902`), skipping the guard (`Gateway.mo:556` no-op). Same root as G10.
+- **Gap.** Reference wiring does NOT always pass `?amount`: the two service-request settles pass `null` (`example/main.mo: http_request_update, submitServiceRequest`), skipping the guard (`Gateway.mo: settleCore` no-op). Same root as G10.
 - **Violation path.** As G10; escrow self-balances so no insolvency/double-pay — residual is voluntary, visible operator underpayment on a cross-resource job.
-- **Cite.** `Gateway.mo:549-557`, `example/main.mo:556,902`, `ServiceRegistry.mo:388,481-488`.
+- **Cite.** `Gateway.mo: settleCore`, `example/main.mo: http_request_update, submitServiceRequest`, `ServiceRegistry.mo: createJobFromReceipt, submitResult`.
 - **Fix direction.** Same as G10 (pass `?amount`).
 
 #### G17 — `TWO-OF-N-RPC-CONSENSUS-FOR-TRUTH` (inaccurate citation + latent inconsistency)
-- **Gap.** The min=2 truth invariant holds on every *live* production RPC interaction. But two claimed details are wrong: `EvmVerify.verifyTransaction` passes `null` RpcConfig (not `#Threshold{min=2}`) at `EvmVerify.mo:104`, and its token/recipient/amount receipt checks are **not on the production path** (no callers; `docs/security-model.md:45`).
+- **Gap.** The min=2 truth invariant holds on every *live* production RPC interaction. But two claimed details are wrong: `EvmVerify.verifyTransaction` passes `null` RpcConfig (not `#Threshold{min=2}`) at `EvmVerify.mo: verifyTransaction`, and its token/recipient/amount receipt checks are **not on the production path** (no callers; `docs/security-model.md`).
 - **Violation path.** None today (verifyTransaction is dead code). If it were ever wired onto a fund path for a 2-provider chain, a single malicious provider could return a fabricated receipt and `verifyTransaction` would `#ok`.
-- **Cite.** `EvmVerify.mo:9,102-159`, `EvmSender.mo:114-119`.
+- **Cite.** `EvmVerify.mo: verifyTransaction`, `EvmSender.mo: buildTransferWithAuthorizationCalldata`.
 - **Fix direction.** Either give `verifyTransaction` the `#Threshold{min=2}` config or delete it, and correct the module header claiming it's "Used by Gateway.settle()".
 
 #### G18 — `ICP-SENDER-PARSE-SAFETY` (settle-message DoS via trap)
-- **Gap.** `Principal.fromText` **traps un-catchably** on bad input in Motoko; the `try/catch` at `Gateway.mo:754-759` cannot catch a trap (the codebase's own `ServiceRegistry.mo:306-311` uses a structural validator for exactly this reason). Only the length gate (`Gateway.mo:750`) is effective.
+- **Gap.** `Principal.fromText` **traps un-catchably** on bad input in Motoko; the `try/catch` at `Gateway.mo: settleCore` cannot catch a trap (the codebase's own `ServiceRegistry.mo: looksLikePrincipal` uses a structural validator for exactly this reason). Only the length gate (`Gateway.mo: settleCore`) is effective.
 - **Violation path.** settle with `network="icp:1"`, a valid nonce, configured ledger, and `sender` = any ≥5-char non-principal string (e.g. "hellox") → passes length gate → `Principal.fromText` traps → settle message rejects instead of returning `#invalidSignature`. State rolls back (no fund loss); liveness/contract violation only.
-- **Cite.** `Gateway.mo:750,754-759`, `ServiceRegistry.mo:306-311`, `base/Principal.mo:125`.
+- **Cite.** `Gateway.mo: settleCore`, `ServiceRegistry.mo: looksLikePrincipal`, `fromText` in `base/Principal.mo`.
 - **Fix direction.** Replace the try/catch with a structural principal validator (reuse `looksLikePrincipal`) before `Principal.fromText`.
 - **v2.22.0: fixed.** `settleCore` parses the sender with the non-trapping `Utils.principalFromText`; a malformed sender answers `#invalidSignature` and leaves the nonce usable (test: icpcharge.test.mo). The row is now enforced.
 
 #### G19 — `RECEIPT-ID-UNIQUENESS` (constant placeholder id on expiry sweep)
-- **Gap.** `closeSessionInternal` builds receipts with placeholder `id="rcpt-close"` (`Sessions.mo:887,1240`), meant to be re-stamped by `Gateway.closeSession`/`forceCloseSession`. But `Gateway.closeExpiredSessions` (`Gateway.mo:891-893`) and the timer forward the array unchanged, so timer/expiry-swept receipts all carry the literal `rcpt-close`.
+- **Gap.** `closeSessionInternal` builds receipts with placeholder `id="rcpt-close"` (`Sessions.mo: closeIcpSession, closeEvmSessionInternal`), meant to be re-stamped by `Gateway.closeSession`/`forceCloseSession`. But `Gateway.closeExpiredSessions` (`Gateway.mo: closeExpiredSessions`) and the timer forward the array unchanged, so timer/expiry-swept receipts all carry the literal `rcpt-close`.
 - **Violation path.** Call `closeExpiredSessions` with 2+ expired sessions (or let the timer fire) → returned receipts collide on `rcpt-close`, and every sweep across upgrades reuses it. Library doesn't key settlement on receipt.id, so no internal double-pay; risk is a downstream consumer keying on receipt.id.
-- **Cite.** `Gateway.mo:891-893,961,189-192`, `Sessions.mo:887,946,1240`.
+- **Cite.** `Gateway.mo: closeExpiredSessions, startTimers, nextReceiptId`, `Sessions.mo: closeIcpSession, closeExpiredSessions, closeEvmSessionInternal`.
 - **Fix direction.** Re-stamp each ok receipt via `nextReceiptId` inside `Gateway.closeExpiredSessions`, as the single-session paths do.
 
 #### G20 — `daily-spend-reserved-once-at-open-not-per-voucher` (bounded self-cap overshoot)
 - **Gap.** The open-vs-open serialization holds via the per-caller open lock, but the charge rail never touches `sessionOpenLocks` and the open path doesn't re-check the daily limit after its deposit await. A same-caller `Gateway.settle` during the open's deposit await writes the same per-caller daily bucket.
 - **Violation path.** maxPerDay=100, spend 0. openSession checks 0+60≤100, awaits deposit. During the await, caller's `Gateway.settle` records 60 → bucket=60. openSession resumes (no daily re-check) → records deposit 60 → bucket=120 > 100. Over-spend of the caller's own self-cap using their own funds; no theft/double-pay/insolvency.
-- **Cite.** `Sessions.mo:259,300,313-334,366`, `Gateway.mo:761,772`.
+- **Cite.** `Sessions.mo: openSession`, `Gateway.mo: settleCore`.
 - **Fix direction.** Re-check the daily limit after the deposit await (as maxConcurrent is), or have the charge rail respect the open lock.
 
 #### G21 — `finalize-releases-pool-and-daily-reservations-exactly-once` (bounded daily over-credit)
-- **Gap.** `releaseDaily` is non-idempotent (`Policy.mo:182-187`), but the EVM close success path does not re-fetch/re-check status after its settle/refund awaits before releasing (unlike `reconcileSession`, which does at `Sessions.mo:1024-1026`). Deallocate is idempotent, so pool stays solvent.
+- **Gap.** `releaseDaily` is non-idempotent (`Policy.mo: releaseDaily`), but the EVM close success path does not re-fetch/re-check status after its settle/refund awaits before releasing (unlike `reconcileSession`, which does at `Sessions.mo: reconcileSession`). Deallocate is idempotent, so pool stays solvent.
 - **ICP: the double credit is fixed in v2.17.3.** `closeSessionInternal` runs its final `#closed` + `releaseDaily` only if the session is still `#closing`, so a `forceResolveSession` during the close no longer double-credits when the close succeeds; its transfers still run. If its settle then fails, the close still reverts the session to `#open` (funds first, as before), so a double credit stays possible in that rare sub-case. `forceResolveSession` itself only gained the `lastActivityAt` refresh.
 - **EVM: still open.** The EVM violation path below is unchanged (out of scope for the 2.17.3 B1–B3 fixes).
 - **Violation path (EVM).** Payer closes an EVM session (`#closing`, suspends at settle await). Controller `forceResolveSession` runs during the await → finalizes (releaseDaily once, `#closed`). Close resumes and runs releaseDaily a second time (`Sessions.mo`) on the same `D−C` → payer's daily bucket over-credited → over-spend past the daily cap. Requires a trusted controller + precise timing.
-- **Cite.** `Sessions.mo` closeSessionInternal/closeEvmSessionInternal/forceResolveSession, `Policy.mo:182-187`, `EvmEscrow.mo:60-62`.
+- **Cite.** `Sessions.mo` closeSessionInternal/closeEvmSessionInternal/forceResolveSession, `Policy.mo: releaseDaily`, `EvmEscrow.mo: deallocate`.
 - **Fix direction (EVM).** Re-fetch + re-check `status == #closing` after the settle/refund awaits in `closeEvmSessionInternal` before deallocate/releaseDaily.
 - **v2.22.0: closed on both rails.** `forceResolveSession` and `reconcileSession` refuse a session whose close is in flight (E8: `evmClosesInFlight`, as `icpClosesInFlight` for ICP), so neither can finalize a session during a close's awaits; the ICP settle-fails sub-case above goes with it (test: sessionguards.test.mo). The row is now enforced.
 
 #### G22 — `FUNDS_MOVED_FLAG_FIDELITY` (marker missing on some post-settle arms)
-- **Gap.** The fund-safety half holds (refund guard relies only on the structured flag; guarded consumers emit the marker on their only moved-funds arm). But the *universal* claim is false: `getContent` has three post-`#ok`-settle arms omitting the marker (`example/main.mo:714,719,725`). Not consumed by any refund guard today (the generic call tool is read-only; `client.call` returns raw `#error` without setting fundsMoved).
-- **Violation path.** getContent settles (`example/main.mo:710`), content deleted concurrently, post-settle re-fetch returns null → `#error("Not found")` with no marker → a buyer's settled payment stranded with no delivery/refund. If ever surfaced via settleError, fundsMoved=false → over-refund.
-- **Cite.** `example/main.mo:706-725`, `client.ts:107,115,203`, `index.ts:113,1527-1559`.
+- **Gap.** The fund-safety half holds (refund guard relies only on the structured flag; guarded consumers emit the marker on their only moved-funds arm). But the *universal* claim is false: `getContent` has three post-`#ok`-settle arms omitting the marker (`example/main.mo: getContent`). Not consumed by any refund guard today (the generic call tool is read-only; `client.call` returns raw `#error` without setting fundsMoved).
+- **Violation path.** getContent settles (`example/main.mo: getContent`), content deleted concurrently, post-settle re-fetch returns null → `#error("Not found")` with no marker → a buyer's settled payment stranded with no delivery/refund. If ever surfaced via settleError, fundsMoved=false → over-refund.
+- **Cite.** `example/main.mo: getContent`, `client.ts: settleError, call`, `index.ts: call`.
 - **Fix direction.** Emit the "do NOT retry payment" marker on every getContent arm reached after `gate.settle` returns `#ok`; also convert openSession's `#err(_)` wildcard to an exhaustive match (as submit does).
 
 #### G23 — `TWO_PHASE_CONFIRM_ON_ALL_VALUE_MOVERS` (settle/broadcast reachable without confirm)
-- **Gap.** All enumerated tools enforce the gate, but the universal clause fails: the generic `call` tool reaches `getContent` via the `get`-prefix fallback (`guards.ts:285`; "getcontent" hits no block substring). `getContent(id, ?sig)` with a signature is a settling update (`example/main.mo:710` settles + on EVM broadcasts gas).
-- **Violation path.** MCP `call` → `isCallMethodAllowed` admits `getContent` via get-prefix → `actor.getContent(id, [sig])` with NO requireConfirmation/cap → settles + broadcasts. Low severity: pays INTO the operator's own canister, LLM can't forge the buyer signature, only operator gas cost, settle replay-protected. Documented (M16, `guards.ts:265-269`).
-- **Cite.** `index.ts:1550-1572`, `guards.ts:244-292,265-269`, `example/main.mo:691-742`.
+- **Gap.** All enumerated tools enforce the gate, but the universal clause fails: the generic `call` tool reaches `getContent` via the `get`-prefix fallback (`guards.ts: isCallMethodAllowed`; "getcontent" hits no block substring). `getContent(id, ?sig)` with a signature is a settling update (`example/main.mo: getContent` settles + on EVM broadcasts gas).
+- **Violation path.** MCP `call` → `isCallMethodAllowed` admits `getContent` via get-prefix → `actor.getContent(id, [sig])` with NO requireConfirmation/cap → settles + broadcasts. Low severity: pays INTO the operator's own canister, LLM can't forge the buyer signature, only operator gas cost, settle replay-protected. Documented (M16, `guards.ts: pickAmount`).
+- **Cite.** `index.ts: call`, `guards.ts: pickAmount`, `example/main.mo: getContent`.
 - **Fix direction.** Add `getContent` (dual-mode settling reads) to `CALL_BLOCK_SUBSTRINGS`/deny-list, or expose a dedicated capped+confirmed purchase tool and block the generic-call reach.
 
 ---
@@ -492,19 +501,19 @@ decision**, not a code fact:
    live depends on whether any deployed canister ran a pre-`4459ddc` (rail-map)
    build with in-flight EVM-buyer jobs and will upgrade forward. If no such
    deployment exists, G13 is theoretical. *Needs deployment-history confirmation.*
-   Cite: `ServiceRegistry.mo:1099-1102`.
+   Cite: `ServiceRegistry.mo: loadStable`.
 
 2. **Published `Gateway.sendErc20Transfer` footgun (G3).** No in-repo caller, but
    it is a public library API documented UNCONFIRMED. Decide whether to keep it
    (with a hard warning) or remove it — a library-consumer policy call.
-   Cite: `Gateway.mo:916-927`.
+   Cite: `Gateway.mo: sendErc20Transfer`.
 
 3. **`ServiceRegistry.confirmJobEvm`/`disputeJobEvm` exposure (G7).** Since 2.22.0
    the reference `example/main.mo` exposes the EVM variants, each behind
    `gate.facilitatorAdmit()` (the facilitator's shared rate limit and cycle floor),
    so the reference wiring meters them. The library methods themselves are still
    unmetered: a consumer that exposes them must gate them the same way.
-   Cite: `ServiceRegistry.mo:700-723`.
+   Cite: `ServiceRegistry.mo: confirmJobEvm`.
 
 4. **Operator-contract residuals (G4 and `operator-funds-pool-at-cap`).** Shared
    EVM pool solvency is a *documented operator invariant*, not code-enforced.
@@ -513,15 +522,15 @@ decision**, not a code fact:
 
 5. **Stale comments flagged during verification (non-fund-safety, but misleading
    for future auditors):**
-   - `ServiceRegistry.mo:564-565` — reservation comment claims `expireJobs`
+   - `ServiceRegistry.mo: verifyAndSettle` — reservation comment claims `expireJobs`
      touches only `#Submitted`, but it also times out `#Computing`
-     (`ServiceRegistry.mo:958`); enforcement still holds via concrete-status
+     (`ServiceRegistry.mo: expireJobs`); enforcement still holds via concrete-status
      guards, but the comment should be corrected. **Corrected in 2.22.0:** the
      comment now says the expiry sweep does act on a `#Computing` job past
      `expiresAt`, and that both arms re-check the status after the verifier await.
-   - `EvmVerify.mo:9` — header claims "Used by Gateway.settle()"; it is not on the
+   - `EvmVerify.mo` — header claims "Used by Gateway.settle()"; it is not on the
      production path (G17).
-   - `Gateway.mo:754-759` — the `try/catch` around `Principal.fromText` is dead
+   - `Gateway.mo: settleCore` — the `try/catch` around `Principal.fromText` is dead
      w.r.t. traps (G18); comment/impl should reflect that a trap is uncatchable.
      **Fixed in 2.22.0:** replaced by the non-trapping `Utils.principalFromText`.
 

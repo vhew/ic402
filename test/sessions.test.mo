@@ -2,6 +2,7 @@
 import Sessions "../src/ic402/Sessions";
 import Array "mo:base/Array";
 import Nat8 "mo:base/Nat8";
+import Text "mo:base/Text";
 import { test; suite } "mo:test";
 
 suite("Sessions", func() {
@@ -125,6 +126,14 @@ suite("Sessions", func() {
       switch (Sessions.sessionReconcileDecision(#reverted, #Settle, 0)) { case (#stay(_)) {}; case (_) { assert false } };
       switch (Sessions.sessionReconcileDecision(#reverted, #Refund, 100)) { case (#stay(_)) {}; case (_) { assert false } };
       switch (Sessions.sessionReconcileDecision(#err("rpc"), #Refund, 0)) { case (#stay(_)) {}; case (_) { assert false } };
+    });
+    test("a reverted leg says what is still owed: after a reverted refund the recipient was paid", func() {
+      // Mutation: one text for both legs (the operator sends the consumed part a second time).
+      func says(leg : { #Settle; #Refund }, part : Text) : Bool {
+        switch (Sessions.sessionReconcileDecision(#reverted, leg, 100)) { case (#stay(e)) { Text.contains(e, #text part) }; case (_) { false } };
+      };
+      assert says(#Settle, "no funds moved") and not says(#Settle, "do not pay that again");
+      assert says(#Refund, "do not pay that again") and not says(#Refund, "no funds moved");
     });
     // A confirmed REFUND always completes the close (settle already confirmed before refund ran).
     test("#confirmed #Refund -> finalizeClose for any refundOwed", func() {

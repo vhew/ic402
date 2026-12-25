@@ -72,7 +72,7 @@ served too, as an implementation convenience / for non‑browser tooling).
       "amount": "5000",                    // renamed from maxAmountRequired
       "asset": "0x036CbD…",                // token address
       "payTo": "0x…canister EVM address…",
-      "maxTimeoutSeconds": 120,            // derived from the real challenge expiry
+      "maxTimeoutSeconds": 300,            // the time left on the challenge (nonceExpirySeconds)
       "extra": {
         "name": "USDC", "version": "2",    // EIP-712 domain (load-bearing for sig verify)
         "assetTransferMethod": "eip3009",  // default method
@@ -92,6 +92,31 @@ Notes:
   spec‑sanctioned bag), so a stock client ignores them and is unaffected. The distinct key
   names (`ic402Nonce`, capital N) are deliberate: the canister reads headers with a flat
   JSON field scanner, and unique names guarantee no collision with `authorization.nonce`.
+- **How long a client has.** `maxTimeoutSeconds` is the time left on the challenge (`nonceExpirySeconds`,
+  300 by default), and stock clients sign `validBefore` = now + that. The canister refuses an
+  authorization with less than 120 seconds left, because a send takes time to be mined. So with the
+  default a stock client must deliver its payment within about 180 seconds of signing, and **with
+  `nonceExpirySeconds` at 120 or less no stock client can pay on EVM at all**. Use 300 or more there.
+- **How long a settle takes, and the gateway's deadline.** The answer to a paid EVM request comes only
+  once the transfer is confirmed on chain. That takes 6 to 12 calls to other subnets, one after another
+  (simulation, account nonce, fees, signature, send, up to 4 receipt reads): we estimate 30 to 80
+  seconds on a 13-node subnet and have not measured it on mainnet. The public HTTP gateway gives up
+  after 60 seconds (its default since December 2026) and answers 503, **while the canister carries on
+  and charges the payer**. So:
+  - **Clients** allow more than 60 seconds, and after a 503 or a timeout send the **same request with
+    the same payment header** again, never a new payment. The library does not charge twice for it. A
+    repeat that arrives while the first is still settling hears a 402 with `settlement_pending`: send
+    it again a little later. `@ic402/client` (`fetchX402`) and `@ic402/mcp` (`fetch_x402`) do this
+    after 5, 15 and 30 seconds. If there is still no answer, `fetchX402` returns the payment for
+    `resendX402`, and the next `fetch_x402` call for the same URL and chain sends it again.
+  - **Your routes** must answer that repeat with what was bought. `gate.settledReceipt(sig)` returns
+    the receipt when a repeat carries a payment this canister settled, with the server nonce it
+    settled under. The example's `/content`, `/search` and `/service` use it (2.34.0) and bind it to the
+    URL that was paid for. It works for an hour after the payment settled, or until an upgrade or
+    10,000 later payments if that comes first. A client that sent no server nonce hears
+    `settlement_pending` with the transaction instead, because everything else in its payment is
+    public on chain.
+  - Routes that take long payments seriously should offer the Candid method too, which has no such limit.
 - **Client generation matters:** ic402 speaks x402 **v2 only**. The stock npm client of the
   v1 generation (`x402-fetch@1.x` / `x402@1.x`) validates 402 bodies against the v1 schema
   (network name enums, `maxAmountRequired`, top‑level string `resource`) and rejects ic402's
@@ -215,8 +240,10 @@ Proven on‑chain: a clean‑EOA EIP‑3009 transfer against the **canonical Bas
 
 The fix (in the demo): sign with a **clean EOA** (default `IC402_DEMO_EVM_KEY`, or a deterministic
 no‑code demo key), with an EIP‑7702 **preflight** (`eth_getCode`) that refuses a code‑bearing
-payer and explains why. To get a green EVM settle on Base Sepolia, fund the demo payer with Base
-Sepolia USDC (faucet.circle.com); the canister's own EVM address pays gas.
+payer and explains why. To get a green EVM settle on Base Sepolia, create a key of your own, set it as
+`IC402_DEMO_EVM_KEY` and fund its address with Base Sepolia USDC (faucet.circle.com). Do not fund the
+default demo address: its key is public in this repository, so anyone can take what you send there. The
+canister's own EVM address pays gas.
 
 So: the v2 wire format, header transport, CORS/OPTIONS, and `PAYMENT‑SIGNATURE` reading are
 verified over HTTP on the local replica; the exact‑EVM scheme logic is unit‑tested; and the

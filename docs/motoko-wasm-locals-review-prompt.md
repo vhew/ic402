@@ -34,12 +34,21 @@ older local replicas install it — but a current replica (and mainnet) **reject
   everything from `ic0`). The IC does not turn that proposal on and acceptance can differ between
   replica versions, so keep the classic encoding.
 
+- `wasm-opt -O` can cause a second rejection. The IC also refuses a function whose **complexity** is
+  over 1,000,000 (*"Wasm module contains a function at index … with complexity …"*). `-O` inlines a
+  function that has one caller, whatever its size, so all of a canister's initialization can end up in
+  its start function, which then grows with every field. ic402's example reached 1,017,357 with a body
+  of 245,328 bytes; a body of about 241,000 bytes is the limit. Cap it with
+  `--one-caller-inline-max-function-size=2000`: the largest function is then 24,820 bytes and the
+  module is no bigger.
+
 ## Tasks
 1. **Reproduce / measure.** Build the canister Wasm (`mops`/`moc` or the project's build) and
    either (a) attempt `dfx deploy` / `icp deploy` against a **current** replica/pocket-ic and look
    for `IC0505`, or (b) measure the **max per-function locals** in the built `.wasm` (parse the
    Code section: for each function body, sum its local-decl counts; report the max + which
-   function). Flag any function **> ~1900** locals (cap is 2000; leave headroom).
+   function). Flag any function **> ~1900** locals (cap is 2000; leave headroom). Report the
+   largest function **body** in bytes too, and flag any over 120,000.
 2. **Find the sources.** Grep for unrolled-crypto deps and large straight-line functions:
    `mo:sha2`, `mo:sha3`, hand-written hash/cipher round expansions, big `let`-chains. List the
    import/call sites. Confirm whether Keccak/SHA-512/etc. are *also* near/over the cap.
@@ -60,8 +69,8 @@ older local replicas install it — but a current replica (and mainnet) **reject
    the class can't regress.
 
 ## Acceptance criteria (what "embedded" looks like)
-- The build emits an **optimized** Wasm whose **max per-function locals < ~1500** (comfortable
-  headroom), verified by measurement.
+- The build emits an **optimized** Wasm whose **max per-function locals < ~1500** and whose
+  **largest function body < 120,000 bytes** (comfortable headroom), verified by measurement.
 - CI **installs** the canister on a current replica and **fails on `IC0505`** (or any install
   rejection), not merely builds it.
 - Crypto/large functions are looped/decomposed or run through `wasm-opt`; the binaryen version is

@@ -77,6 +77,9 @@ module {
     /// never recomputed).
     public func setSecret(s : Blob) { secret := Blob.toArray(s) };
 
+    /// 2.34.0: whether setSecret was called: until then anyone can compute the nonces issued.
+    public func hasSecret() : Bool { secret.size() > 0 };
+
     /// Generate a nonce bound to a specific payment context.
     /// nonce = sha256(canisterPrincipal ++ counter ++ secret) (2.26.0: the secret; see setSecret).
     public func generate(expiry : Int, amount : Nat, network : Text, token : Text) : Blob {
@@ -222,8 +225,9 @@ module {
     // past its expiry (see gcExpired); any other at its expiry.
     // 2.26.0: so is a lock that ended unknown and records its payment (setHolder): the same
     // payment's re-send must keep hearing #settlementPending, not "expired, pay with a fresh nonce",
-    // for as long as the payment may still be found on chain. Only a broadcast (EVM) or a ledger
-    // reject (ICP) ends a payment unknown, so these cannot be created at will. A lock with no holder
+    // for as long as the payment may still be found on chain. Only a broadcast, or a
+    // simulation that reverted on a used authorization (EVM, SimulationBudget: 14,400 a day at most),
+    // or a ledger reject (ICP) ends a payment unknown, so there cannot be many of these. A lock with no holder
     // (one restored by loadStable, whose nonces before 2.26.0 were predictable) goes at expiry.
     func removable(nonce : Blob, expiry : Int, now : Int) : Bool {
       let isLocked = locked.get(nonce) != null;

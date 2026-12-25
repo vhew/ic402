@@ -17,13 +17,15 @@ The per-finding sections that follow are the **original v1.0.0 observations**, r
 | **H1–H14** (High) | ✅ Fixed in v2.0.0 | `c7e4307`; CHANGELOG v2.0.0 "High fixes" (H1 confirm-status + H4 day-bucket follow-ups in `40e561f`) |
 | **M1–M11** (Medium) | ✅ Fixed in v2.0.0 | CHANGELOG v2.0.0 "Medium fixes"; M3/M4 covered by the H8/H4 fixes; M2 re-hardened in `40e561f` |
 | **L1–L11 / I1–I6** (Low/Info) | ◻️ Deferred — not individually addressed | except **I1** (missing `authz.to` regression test), now covered by `test/gateway.test.mo`, and **I6**, fixed in 2.17.0 |
-| **Uncertain** — Sessions EVM close double-transfer (below) | ⚠️ Partially addressed by S16/S3 (`c5cdea2`, `7a032f8`) | but see the v2.1.0 open item below |
+| **Uncertain** — Sessions EVM close double-transfer (below) | ⚠️ Partially addressed by S16/S3 (`c5cdea2`, `7a032f8`) | the v2.1.0 item below, closed since |
 
 ### v2.0.0 re-audit + v2.1.0 hardening (not in the original v1.0.0 audit)
 
 A re-audit of the v2.0.0 fixes (`40e561f`) found and fixed **8 HIGH + 2 medium regressions** the fixes themselves introduced: nonce ring-buffer stale-blob leak; `releaseDaily` wrong day-bucket across UTC midnight; `resolveDispute` double-refund race; ContentStore salt-boundary re-key (M2 re-open); `confirmTransaction` treating a missing receipt status as confirmed (H1 re-open); client BigInt crash; `#Session requireAll(0)` trap. The v2.1.0 series added S-coded hardening with no original-audit entry: **S10** multi-provider RPC consensus (`c42bbec`), **S11/S21** rate-limit GC + voucher fixes (`c4ee58e`), **S13/S14** job GC + EVM-buyer signed confirm/dispute (`319bb56`), **S16** park failed EVM closes (`c5cdea2`), **S19/S20** patch-local hard-fail (`6e99338`), **S1/S2/S8/S9/S23** MCP SSRF + signing lockdown (`72b6eb5`), plus C6/C8/C9/A1.
 
-> ⚠️ **Open (introduced in v2.1.0, not from this audit):** the v2.1.0 EVM additions reintroduced an H1-class gap — marketplace settle/refund and EVM session close finalize state on an **unconfirmed** broadcast (no `confirmTransaction`), and v2.1.0 is **not in-place-upgrade-compatible** from v2.0.0. Tracked in `docs/production-readiness.md`.
+> ✅ **Closed since.** Marketplace payouts and EVM session closes finalize only on a confirmed transaction since v2.1.1 (`sendErc20TransferConfirmed`); see the [invariants catalog](docs/fund-safety-invariants.md) for the current state. The note as written at v2.1.0:
+>
+> **Open (introduced in v2.1.0, not from this audit):** the v2.1.0 EVM additions reintroduced an H1-class gap — marketplace settle/refund and EVM session close finalize state on an **unconfirmed** broadcast (no `confirmTransaction`), and v2.1.0 is **not in-place-upgrade-compatible** from v2.0.0. Tracked in `docs/production-readiness.md`.
 
 ---
 

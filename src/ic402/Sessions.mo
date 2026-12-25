@@ -5,6 +5,7 @@ import Escrow "Escrow";
 import EvmEscrow "EvmEscrow";
 import EvmSender "EvmSender";
 import Utils "Utils";
+import MoneyOps "MoneyOps";
 import RestoreGuard "RestoreGuard";
 import LedgerReads "LedgerReads";
 import EvmUtils "EvmUtils";
@@ -15,6 +16,7 @@ import Int "mo:base/Int";
 import Nat64 "mo:base/Nat64";
 import Text "mo:base/Text";
 import HashMap "mo:base/HashMap";
+import Buffer "mo:base/Buffer";
 import Iter "mo:base/Iter";
 import Array "mo:base/Array";
 import Nat8 "mo:base/Nat8";
@@ -71,6 +73,8 @@ module {
     y <= 1 or y + 1 >= p or y == y8 or y + y8 == p; // y + y8 == p: y == −y8, without a Nat subtraction
   };
 
+  let SETTLED_REMAINDER_OWED : Text = "Settle confirmed on-chain but the remainder refund is unsent — forceResolveSession + sweepEvm to return it";
+
   /// Pure decision for reconcileSession (module-level → unit-testable without a Sessions instance).
   /// An EVM session close is TWO-PHASE: settle consumed → operator, THEN refund remainder → payer.
   /// Rules (golden): finalize ONLY on #confirmed; never on #pending/#reverted/#err. A confirmed
@@ -101,14 +105,19 @@ module {
         };
         #stay("Parked " # (switch (leg) { case (#Settle) { "settle" }; case (#Refund) { "refund" } }) # " tx appears not to have landed (" # why # ") — verify on chain before forcing. Only if a block explorer shows it never landed: forceResolveSession, then sweepEvm what is owed: " # owed);
       };
-      case (#reverted) { #stay("Parked close tx reverted on-chain; no funds moved — use forceResolveSession") };
+      case (#reverted) {
+        #stay(switch (leg) {
+          case (#Settle) { "Parked close tx reverted on-chain; no funds moved — use forceResolveSession" };
+          case (#Refund) { "Parked refund tx reverted on-chain: the remainder is still here and owed to the payer. The consumed part was paid before it, so do not pay that again. sweepEvm the remainder to the payer, then forceResolveSession" };
+        });
+      };
       case (#err(e)) { #stay("Confirm RPC failed — stay parked: " # e) };
       case (#confirmed) {
         switch (leg) {
           case (#Refund) { #finalizeClose("Refund confirmed on-chain; session #closed") };
           case (#Settle) {
             if (refundOwed == 0) { #finalizeClose("Settle confirmed on-chain (no remainder); session #closed") } else {
-              #settleDoneRefundOwed("Settle confirmed on-chain but the remainder refund is unsent — forceResolveSession + sweepEvm to return it");
+              #settleDoneRefundOwed(SETTLED_REMAINDER_OWED);
             };
           };
         };
@@ -262,7 +271,9 @@ module {
     // Recovery: a session whose EVM close settle/refund parked (#pending) records the parked leg
     // + tx hash here so reconcileSession can re-poll it confirm-only. Transient (not in
     // StableSession; a parked session mid-upgrade falls under the B1 fresh-deploy waiver).
-    let closeParkedTxs = HashMap.HashMap<Text, { leg : { #Settle; #Refund }; txHash : Text }>(8, Text.equal, Text.hash);
+    // `settled`: a settle leg known to be paid while the remainder is still owed: kept so that every
+    // reconcileSession, and unfinishedSessions, can name its tx until the session is forced.
+    let closeParkedTxs = HashMap.HashMap<Text, { leg : { #Settle; #Refund }; txHash : Text; settled : Bool }>(8, Text.equal, Text.hash);
     // The txHash of a parked leg whose send call was rejected without reporting a hash: it may have
     // been broadcast (parkRejectedLeg). reconcileSession never polls it.
     let HASH_UNKNOWN : Text = "";
@@ -284,6 +295,7 @@ module {
     // Per-caller lock to prevent concurrent openSession TOCTOU.
     // Stores timestamp so stale locks (from failed async calls) auto-expire after 5 minutes.
     let sessionOpenLocks = HashMap.HashMap<Principal, Int>(8, Principal.equal, Principal.hash);
+    let OPEN_LOCK_NANOS : Int = 300_000_000_000; // a lock older than 5 minutes is stale
 
     // M8: transient tracker of INBOUND EVM deposits that were BROADCAST but not confirmed within
     // openEvmSession's poll budget — they MAY still mine into the shared pool. Keyed by tx hash.
@@ -313,6 +325,9 @@ module {
     /// pay from the session's own escrow account, which cannot pay twice, so they do not ask.
     public let restoreGuard = RestoreGuard.RestoreGuard(canisterPrincipal);
 
+    /// Counts what moves money, here and in the Gateway that owns these sessions, and pauses it.
+    public let moneyOps = MoneyOps.MoneyOps();
+
     let evmOpenLimiter : EvmOpenLimiter = EvmOpenLimiter();
     /// Set the limits on opening EVM sessions (Gateway.setEvmSessionLimits).
     public func setEvmOpenLimits(l : EvmOpenLimits) : { #ok; #err : Text } { evmOpenLimiter.set(l) };
@@ -337,7 +352,7 @@ module {
     // value bindings, so this class holds its OWN copy of the chain list — a Gateway that only
     // mutated its own binding would silently leave the session-open path on the construction-time
     // chains. Gateway.setEvmChains therefore updates BOTH in the same call. Transient like
-    // setAdmitRate/setPolicy: reverts to the constructor config on upgrade.
+    // setAdmitRate: reverts to the constructor config on upgrade.
     var liveEvmChains : [Types.EvmChainConfig] = config.evmChains;
 
     /// Replace the EVM chain set for session opens (injected by Gateway.setEvmChains — call
@@ -346,7 +361,7 @@ module {
     public func setEvmChains(chains : [Types.EvmChainConfig]) { liveEvmChains := chains };
 
     // Opt-in caller binding for ICP-rail sessions (see setRequireCallerBoundSessions). Transient
-    // by design — an operator-init setting like setAdmitRate/setPolicy, re-applied on upgrade.
+    // by design — an operator-init setting like setAdmitRate, re-applied on upgrade.
     var requireCallerBoundSessions : Bool = false;
 
     /// Opt-in (default OFF): require an ICP-rail session's Ed25519 voucher key to be the CALLER'S
@@ -510,10 +525,9 @@ module {
 
       // Prevent concurrent openSession calls for the same caller (TOCTOU protection).
       // Locks auto-expire after 5 minutes to prevent permanent deadlock from failed async.
-      let lockTimeout = 300_000_000_000; // 5 minutes in nanoseconds
       switch (sessionOpenLocks.get(caller)) {
         case (?lockTime) {
-          if (Time.now() - lockTime < lockTimeout) {
+          if (Time.now() - lockTime < OPEN_LOCK_NANOS) {
             return #err(#policyDenied("Session open already in progress for this caller — concurrent opens are serialized. Wait for the in-flight open to finish and retry; a lock stranded by a failed call auto-expires after 5 minutes."));
           };
           // Stale lock — expired, allow override
@@ -607,9 +621,14 @@ module {
       // it fails (most often a ledger stopped for an upgrade) the open is refused cleanly instead of
       // the deposit's reject parking a session. Parking is then left to the rare reject that follows
       // a fee query that succeeded.
-      try { ignore await* LedgerReads.fee(ledger, ledgerReadWait) } catch (e) {
+      let fee = try { await* LedgerReads.fee(ledger, ledgerReadWait) } catch (e) {
         sessionOpenLocks.delete(caller);
         return #err(#settlementFailed("Ledger fee query failed before the deposit (nothing moved; safe to retry): " # Error.message(e)));
+      };
+      // A deposit of one fee or less could never leave the escrow again, as payment or as refund.
+      if (deposit <= fee) {
+        sessionOpenLocks.delete(caller);
+        return #err(#depositBelowMinimum(fee + 1));
       };
 
       // Execute deposit via escrow. Inline (`await*`, 2.21.0), so a ledger reject arrives here with
@@ -654,16 +673,23 @@ module {
             // Refund the deposit. M7: the escrow subaccount holds exactly `deposit`, and
             // icrc1_transfer deducts the ledger fee ON TOP of the amount — so refund deposit−fee,
             // not the full `deposit` (which fails InsufficientFunds and strands the funds).
-            // Best-effort: if this transfer itself fails (transient ledger error) the funds need
-            // manual controller recovery, since no session record exists yet.
-            let fee : Nat = try { await ledger.icrc1_fee() } catch (_) { 10_000 };
-            let _refundResult = await* escrowManager.refundCore(
-              ledger, subaccount,
-              { owner = caller; subaccount = null },
-              Utils.satSub(deposit, fee),
-            );
+            let refund = try {
+              await* escrowManager.refundCore(ledger, subaccount, { owner = caller; subaccount = null }, Utils.satSub(deposit, fee));
+            } catch (e) { #err("Refund rejected, so whether it was paid is unknown: " # Error.message(e)) };
             sessionOpenLocks.delete(caller);
-            return #err(#policyDenied("Concurrent session limit reached while the deposit was in flight — no session was opened; the deposit was refunded minus the ledger fee. Close an existing session (or raise maxConcurrentSessions) and retry."));
+            switch (refund) {
+              case (#ok(_)) {
+                return #err(#policyDenied("Concurrent session limit reached while the deposit was in flight — no session was opened; the deposit was refunded minus the ledger fee. Close an existing session (or raise maxConcurrentSessions) and retry."));
+              };
+              case (#err(e)) {
+                // The deposit is still in escrow: keep a closed record with what is owed, so the
+                // payer can take it back with recoverEscrow. Without one nothing could find it.
+                sessions.put(sessionId, sessionRecord(#closed, effectivePolicy));
+                armExpiryTimer<system>(); // its clean-up, once the payer has recovered
+                refundOwed.put(sessionId, { escrow = deposit; fee });
+                return #err(#settlementPending("Concurrent session limit reached while the deposit was in flight, and the refund of the deposit failed (" # e # "). No session was opened. The deposit is in the escrow of session " # sessionId # ": take it back with recoverEscrow. Do not open another session for it."));
+              };
+            };
           };
         };
         case (null) {};
@@ -691,6 +717,19 @@ module {
       do ? {
         let nowSeconds = Int.abs(Time.now() / 1_000_000_000);
         evmSenderSource()!.broadcastAuthorizations.lookup(extractChainId(intent.network)!, intent.token, sig.authorization!, nowSeconds)!;
+      };
+    };
+
+    /// What openSession answers while money is paused. As Gateway.pausedAnswer: "nothing was sent" only
+    /// when no earlier attempt at this open was sent, or is still running.
+    public func pausedOpenAnswer(caller : Principal, intent : Types.SessionIntent, sig : Types.PaymentSignature) : Types.PaymentResult {
+      switch (rememberedDeposit(intent, sig), sessionOpenLocks.get(caller)) {
+        case (?#settled(tx), _) { #settlementPending(EvmSender.alreadySettledText(tx)) };
+        case (null, null) { #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+        case (null, ?since) {
+          if (Time.now() - since < OPEN_LOCK_NANOS) { #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT) } else { #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+        };
+        case (_, _) { #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT) };
       };
     };
 
@@ -744,10 +783,9 @@ module {
       };
 
       // Acquire lock
-      let lockTimeout = 300_000_000_000;
       switch (sessionOpenLocks.get(caller)) {
         case (?lockTime) {
-          if (Time.now() - lockTime < lockTimeout) {
+          if (Time.now() - lockTime < OPEN_LOCK_NANOS) {
             return #err(#policyDenied("Session open already in progress for this caller — concurrent opens are serialized. Wait for the in-flight open to finish and retry; a lock stranded by a failed call auto-expires after 5 minutes."));
           };
         };
@@ -1026,6 +1064,17 @@ module {
             evmOpenLimiter.giveBack(nowSeconds);
             ignore evmEscrowManager.deallocate(sessionId); // H3: pre-broadcast failure — release reservation.
             sessionOpenLocks.delete(caller);
+            // As in Gateway.settleCore: the authorization may have been used before an upgrade.
+            if (EvmSender.isSimulationRevert(msg)) {
+              let used = switch (EvmSender.revertSaysUsed(msg)) {
+                case (?u) { u };
+                case (null) { (try { await sender.authorizationState(chainId, intent.token, fromBytes, authNonceBytes) } catch (e) { #unknown(Error.message(e)) }) != #unused };
+              };
+              if (used) {
+                Debug.print(EvmSender.usedBeforeLog("session deposit", deposit, authz.from, authNonceBytes, chainId));
+                return #err(#settlementPending(EvmSender.authorizationUsedText(authz.from)));
+              };
+            };
             return #err(#settlementFailed("EIP-3009 execution failed: " # msg));
           };
           // G5/G6: ambiguous broadcast (may still mine) — keep its hash and route it into the confirm
@@ -1333,6 +1382,11 @@ module {
         return #settlementFailed("Session already closed or a close is in progress (#closing) — do not re-close. If it is stuck in #closing, the controller recovers it with reconcileSession (EVM: confirm-only re-poll of the parked tx; ICP: reads the escrow balance). forceResolveSession is a last resort: it moves no funds.");
       };
 
+      if (not moneyOps.enter()) {
+        if (session.status == #expired) { session.status := #open }; // the sweep closes it later
+        return #settlementFailed(MoneyOps.PAUSED_PAYOUT);
+      };
+
       // Dispatch: EVM sessions use tECDSA-signed ERC-20 transfers. 2.21.1: inline (`await*`), so
       // the guard above and closeEvmSessionInternal's `#closing` write run in the SAME message.
       // As a self-call they did not: two closes queued together both passed the guard, and the
@@ -1341,11 +1395,11 @@ module {
       // 2.22.0: marked in evmClosesInFlight for its duration, as ICP closes are in icpClosesInFlight.
       if (isEvmNetwork(session.network)) {
         evmClosesInFlight.put(sessionId, ());
-        return try { await* closeEvmSessionInternal(session) } finally { evmClosesInFlight.delete(sessionId) };
+        return try { await* closeEvmSessionInternal(session) } finally { evmClosesInFlight.delete(sessionId); moneyOps.leave() };
       };
 
       icpClosesInFlight.put(sessionId, ());
-      try { await* closeIcpSession(session) } finally { icpClosesInFlight.delete(sessionId) };
+      try { await* closeIcpSession(session) } finally { icpClosesInFlight.delete(sessionId); moneyOps.leave() };
     };
 
     // The ICP leg of closeSessionInternal, run with the session marked in icpClosesInFlight.
@@ -1624,6 +1678,7 @@ module {
     // The sweep's body, run inline by the timer (no self-call). Each session's close is still a
     // separate message (`await closeSessionInternal`), so a trap in one close fails only that close.
     func sweepExpiredSessions() : async* [Types.PaymentResult] {
+      if (moneyOps.paused()) { return [] };
       let now = Time.now();
       let buf = Iter.toArray(
         Iter.filter<(Text, Types.InternalSessionState)>(
@@ -1729,6 +1784,47 @@ module {
       { total; open = nOpen; closing = nClosing; closed = nClosed; expired = nExpired; refundOwed = nOwed };
     };
 
+    /// Every session that has not ended, or that ended owing its payer (Types.UnfinishedSession).
+    public func unfinishedSessions() : [Types.UnfinishedSession] {
+      let found = Buffer.Buffer<Types.UnfinishedSession>(8);
+      for ((id, s) in sessions.entries()) {
+        let owed = refundOwed.get(id);
+        if (s.status != #closed or owed != null) {
+          found.add({
+            id;
+            status = s.status;
+            network = s.network;
+            token = switch (s.evmDeposit) { case (?d) { d.tokenAddress }; case (null) { s.token } };
+            recipient = s.recipient;
+            payer = s.payer;
+            payerEvmAddress = switch (s.evmDeposit) { case (?d) { ?d.payerEvmAddress }; case (null) { null } };
+            deposited = s.deposited;
+            consumed = s.consumed;
+            escrowSubaccount = s.subaccount;
+            parked = switch (closeParkedTxs.get(id)) {
+              case (?p) { ?{ leg = p.leg; txHash = if (p.txHash == HASH_UNKNOWN) { null } else { ?p.txHash }; paid = p.settled } };
+              case (null) { null };
+            };
+            refundOwed = switch (owed) { case (?o) { ?o.escrow }; case (null) { null } };
+          });
+        };
+      };
+      Buffer.toArray(found);
+    };
+
+    /// Move `amount` out of the escrow of a session that no in-band path pays any more. Refused while
+    /// the session is not #closed, and while its payer is owed it (recoverEscrow; or clearRefundOwed first).
+    public func sweepEscrow(ledger : Types.LedgerActor, sessionId : Text, to : Types.Account, amount : Nat) : async* { #ok : Nat; #err : Text } {
+      switch (sessions.get(sessionId)) {
+        case (?s) { if (s.status != #closed) { return #err("Session " # sessionId # " has not ended (status: " # debug_show (s.status) # "): close or reconcile it first") } };
+        case (null) {};
+      };
+      if (refundOwed.get(sessionId) != null) {
+        return #err("The payer of session " # sessionId # " is owed this escrow and can take it with recoverEscrow. To pay it out by hand instead, call clearRefundOwed first");
+      };
+      await* escrowManager.refundCore(ledger, escrowManager.deriveSubaccount(sessionId), to, amount);
+    };
+
     /// Finalize a #closing session to terminal #closed, releasing BOTH canister-side reservations
     /// it still holds — the EVM escrow POOL ALLOCATION (deallocate) and the unconsumed DAILY-SPEND
     /// reservation (releaseDaily) — and clearing any parked close tx. Shared by every #closing→#closed
@@ -1758,7 +1854,8 @@ module {
     /// would leave the payer as owed (Types.RefundOwed): deposited − consumed, with `fee` 0 because
     /// this call cannot ask the ledger. recoverEscrow then pays the payer at most that in total, each
     /// recovery also paying the ledger's current fee out of it. If the settle never landed, the
-    /// recipient's `consumed` share stays in the escrow subaccount: no library call moves it.
+    /// recipient's `consumed` share stays in the escrow subaccount until sweepEscrow moves it, after
+    /// the payer recovered theirs.
     public func forceResolveSession(sessionId : Text) : { #ok; #err : Text } {
       switch (sessions.get(sessionId)) {
         case (null) { #err("Session not found") };
@@ -1822,6 +1919,7 @@ module {
         };
         return #err("Session is #closing with its " # name # " leg parked, but that leg's send was rejected and no tx hash came back: it may have been broadcast. Check the canister's EVM address on a block explorer for that transfer before forcing, then forceResolveSession and sweepEvm only what did not land of: " # owed);
       };
+      if (parked.settled) { return #err(SETTLED_REMAINDER_OWED # " (tx " # parked.txHash # ")") };
       let deposit = switch (session.evmDeposit) { case (null) { return #err("Session has no EVM deposit data") }; case (?d) { d } };
       let sender = switch (evmSenderSource()) { case (null) { return #err("EVM sender not configured") }; case (?s) { s } };
       // 2.22.0 (F1): reconcileTransaction also reports a parked tx that appears not to have landed (#dropped).
@@ -1836,9 +1934,9 @@ module {
           #ok(msg # " (tx " # parked.txHash # ")");
         };
         case (#settleDoneRefundOwed(msg)) {
-          // Settle confirmed; clear the (now-resolved) settle park so a re-reconcile doesn't loop.
           // The remainder refund is unsent — operator forceResolveSession + sweepEvm to return it.
-          closeParkedTxs.delete(sessionId);
+          // The park stays, marked, so that asking again gives this same answer.
+          closeParkedTxs.put(sessionId, { parked with settled = true });
           #err(msg # " (tx " # parked.txHash # ")");
         };
         case (#stay(err)) { #err(err # " (tx " # parked.txHash # ")") };
@@ -2079,7 +2177,7 @@ module {
     // providers refused it, but a third may have accepted it, so it is maybe sent. The session stays
     // #closing with the leg parked under its signed hash, for reconcileSession (confirm-only).
     func parkGasRefusedLeg(sessionId : Text, leg : { #Settle; #Refund }, hash : Text) : Types.PaymentResult {
-      closeParkedTxs.put(sessionId, { leg; txHash = hash });
+      closeParkedTxs.put(sessionId, { leg; txHash = hash; settled = false });
       let name = switch (leg) { case (#Settle) { "settle" }; case (#Refund) { "refund" } };
       // Logged (here and in parkRejectedLeg) because a timer close discards this result.
       Debug.print("ic402 session " # sessionId # ": " # name # " leg signed but refused for lack of gas (tx " # hash # "); not sent again — parked #closing for reconcileSession.");
@@ -2090,7 +2188,7 @@ module {
     // transfer may have gone out, and no hash came back. The leg is parked with HASH_UNKNOWN, so
     // reconcileSession tells the operator to check the chain instead of answering "no parked tx".
     func parkRejectedLeg(sessionId : Text, leg : { #Settle; #Refund }, why : Text) : Types.PaymentResult {
-      closeParkedTxs.put(sessionId, { leg; txHash = HASH_UNKNOWN });
+      closeParkedTxs.put(sessionId, { leg; txHash = HASH_UNKNOWN; settled = false });
       let name = switch (leg) { case (#Settle) { "settle" }; case (#Refund) { "refund" } };
       Debug.print("ic402 session " # sessionId # ": " # name # " leg send rejected (" # why # "), no hash; it may have been broadcast — parked #closing: check the chain (reconcileSession).");
       #settlementPending("EVM " # name # " send was rejected (" # why # "); it may have been broadcast, and no tx hash came back. Session parked — check the chain before any recovery (reconcileSession explains)");
@@ -2159,11 +2257,12 @@ module {
           case (#confirmed(hash)) { settleTxHash := ?hash };
           case (#reverted(hash)) {
             // Mined but reverted — no funds moved. Park in #closing; do NOT mark #closed.
+            closeParkedTxs.put(session.id, { leg = #Settle; txHash = hash; settled = false });
             return #settlementFailed("EVM settle reverted on-chain (session parked for recovery; tx " # hash # ")");
           };
           case (#pending(hash)) {
             // Broadcast but not confirmed — it MAY have landed; park for confirm-only recovery.
-            closeParkedTxs.put(session.id, { leg = #Settle; txHash = hash });
+            closeParkedTxs.put(session.id, { leg = #Settle; txHash = hash; settled = false });
             return #settlementPending("EVM settle broadcast but not confirmed (session parked — reconcileSession; tx " # hash # ")");
           };
           case (#err(msg)) {
@@ -2202,12 +2301,13 @@ module {
             // funds are not silently discarded. Recovery for an EVM session is MANUAL (an
             // admin re-drives the refund / re-polls; recoverEscrow handles ICP escrow only,
             // not the shared EVM balance). Do NOT mark #closed.
+            closeParkedTxs.put(session.id, { leg = #Refund; txHash = hash; settled = false });
             return #settlementFailed("EVM refund reverted on-chain (settle succeeded, session left in #closing; tx " # hash # ")");
           };
           case (#pending(hash)) {
             // Broadcast but not confirmed — park in #closing; the refund may have landed,
             // so recovery must re-poll the hash rather than re-broadcast.
-            closeParkedTxs.put(session.id, { leg = #Refund; txHash = hash });
+            closeParkedTxs.put(session.id, { leg = #Refund; txHash = hash; settled = false });
             return #settlementPending("EVM refund broadcast but not confirmed (settle succeeded, session parked — reconcileSession; tx " # hash # ")");
           };
           case (#err(msg)) {
@@ -2223,6 +2323,10 @@ module {
               session.status := #open;
               if (wasExpired) { noteUnsentClose(session.id, msg) };
               return #settlementFailed("EVM refund failed — nothing broadcast, session reopened (safe to retry): " # msg);
+            };
+            switch (settleTxHash) {
+              case (?hash) { closeParkedTxs.put(session.id, { leg = #Settle; txHash = hash; settled = true }) };
+              case (null) {};
             };
             Debug.print("ic402 session " # session.id # ": its settle was paid, its refund was not sent (" # msg # "); left #closing: forceResolveSession, then return the remainder with sweepEvm.");
             return #settlementFailed("EVM refund failed (settle succeeded, session left in #closing): " # msg);

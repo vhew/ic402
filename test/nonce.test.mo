@@ -12,6 +12,14 @@ suite("NonceManager", func() {
   let testNetwork = "icp:1";
   let testToken = "rrkah-fqaaa-aaaaa-aaaaq-cai";
 
+  test("hasSecret is false until the secret is set", func() {
+    // Mutation: always true (a receipt would be kept under a nonce that anyone can compute).
+    let mgr = Nonce.NonceManager(testPrincipal);
+    assert not mgr.hasSecret();
+    mgr.setSecret("a secret from raw_rand" : Blob);
+    assert mgr.hasSecret();
+  });
+
   test("generates unique nonces", func() {
     let mgr = Nonce.NonceManager(testPrincipal);
     let expiry = Time.now() + 300_000_000_000;

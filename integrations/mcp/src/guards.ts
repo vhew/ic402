@@ -131,7 +131,7 @@ const DANGEROUS_TOOLS = new Set(['sign_typed_data', 'delete_content']);
 
 /**
  * SEC-3: state-changing ADMIN tools — registering/enabling services, claiming + submitting job
- * results, uploading content, registering the agent on chain (the canister signs a transaction and
+ * results, setting the operator's payout address, uploading content, registering the agent on chain (the canister signs a transaction and
  * pays its gas, which no spend cap counts). They mutate canister state (and drive the value-moving
  * job lifecycle), so like the dangerous primitives they are now DEFAULT-DENIED and require an explicit operator
  * opt-in at startup. An in-band `confirm` flag alone is NOT sufficient — a prompt-injected LLM can
@@ -142,6 +142,7 @@ const ADMIN_TOOLS = new Set([
   'enable_service',
   'claim_job',
   'submit_job_result',
+  'set_evm_payout',
   'upload_content',
   'register_agent',
 ]);
@@ -163,7 +164,7 @@ export function toolDisabledText(toolName: string): string {
     `Tool "${toolName}" is disabled by default: it is a dangerous primitive (raw EIP-712 ` +
     `signing / destructive deletion) or a state-changing admin tool. An operator must ` +
     `enable it explicitly at startup — IC402_MCP_ALLOW_DANGEROUS_TOOLS=1 (signing/delete) ` +
-    `or IC402_MCP_ALLOW_ADMIN_TOOLS=1 (service/job/upload/registration admin).`
+    `or IC402_MCP_ALLOW_ADMIN_TOOLS=1 (service/job/payout/upload/registration admin).`
   );
 }
 
@@ -252,8 +253,9 @@ export function resolveTargetCanister(
  * Resolve the operator's startup security config from an optional JSON config file and the
  * environment. BOTH are out-of-band inputs the LLM cannot influence, so the security boundary
  * stays with the operator (audit S8). Precedence: built-in defaults < config file < env vars
- * (env wins, so an operator can override a file value at launch). Unparseable values fall back
- * to the lower-precedence source rather than throwing, so a typo can't crash the server.
+ * (env wins, so an operator can override a file value at launch). A cap that cannot be read throws,
+ * so the server does not start: falling back would replace the limit the operator meant with a
+ * looser one, and the banner that says so is on stderr, which most MCP clients hide.
  */
 export function resolveOperatorConfig(
   file: Record<string, unknown> | null,
@@ -272,9 +274,13 @@ export function resolveOperatorConfig(
     const raw = env[envKey] !== undefined ? env[envKey] : f[fileKey];
     if (raw === undefined) return dflt;
     try {
-      return parseAtomicAmount(raw, envKey);
+      return parseAtomicAmount(raw);
     } catch {
-      return dflt;
+      const source = env[envKey] !== undefined ? envKey : `"${fileKey}" in the config file`;
+      throw new Error(
+        `The spend cap ${source} is ${JSON.stringify(raw)}, which is not a whole number of atomic ` +
+          'units ("1000000" is 1.00 USDC). Correct it, or remove it to use the default.',
+      );
     }
   };
 
@@ -359,10 +365,9 @@ export const CALL_BLOCK_SUBSTRINGS = [
   'end',
 ];
 
-// M16 / I12 (posture note): `getContent` (and getAssetContent / getExternalContent) is dual-mode —
-// a 402 challenge with no PaymentSignature, but a SETTLING update when a signature is passed: it
-// spends an ICRC-2 allowance the payer already granted, with no spend cap and no confirmation. It
-// is the only content-purchase entry point over MCP (the demo buys content through it), so it stays
+// M16 / I12 (posture note): `getContent` is dual-mode — a 402 challenge with no PaymentSignature,
+// but a SETTLING update when a signature is passed: it spends an ICRC-2 allowance the payer already
+// granted, with no spend cap and no confirmation. It is the only content-purchase entry point over MCP (the demo buys content through it), so it stays
 // reachable via the get-prefix fallback below, and the `call` tool description says so instead of
 // claiming "no funds moved". A dedicated capped/confirmed `buy_content` tool is the right fix.
 

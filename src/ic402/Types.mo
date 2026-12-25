@@ -53,7 +53,7 @@ module {
     nonce : Blob;
     /// Absolute deadline in NANOSECONDS since epoch (Time.now() scale).
     expiry : Int;
-    /// EIP-712 domain name for 402 extra field. Null = "USD Coin".
+    /// EIP-712 domain name for 402 extra field. Null = Eip712.defaultTokenName.
     tokenName : ?Text;
     /// EIP-712 domain version for 402 extra field. Null = "2".
     tokenVersion : ?Text;
@@ -304,6 +304,30 @@ module {
   // ── Internal session state (extends public SessionState) ──
 
   /// Internal mutable session state (not exposed to clients).
+  /// A session that has not ended, or that ended owing its payer (Gateway.unfinishedSessions): what an
+  /// operator needs to settle it by hand.
+  public type UnfinishedSession = {
+    id : Text;
+    status : SessionStatus;
+    network : Text;
+    /// The ledger, or the token contract of an EVM session.
+    token : Text;
+    /// Who is paid the consumed part.
+    recipient : Text;
+    payer : Principal;
+    /// Who an EVM session's remainder goes back to.
+    payerEvmAddress : ?Text;
+    deposited : Nat;
+    consumed : Nat;
+    /// The canister's subaccount that holds an ICP session's deposit.
+    escrowSubaccount : Blob;
+    /// An EVM close that did not finish: its last leg, that leg's tx (null when the send was rejected
+    /// without one), and whether that leg is known to be paid. In memory: an upgrade forgets it.
+    parked : ?{ leg : { #Settle; #Refund }; txHash : ?Text; paid : Bool };
+    /// ICP: what recoverEscrow can still draw on (Types.RefundOwed).
+    refundOwed : ?Nat;
+  };
+
   public type InternalSessionState = {
     id : Text;
     payer : Principal;
@@ -433,7 +457,7 @@ module {
     address : Text;
     symbol : Text;
     decimals : Nat8;
-    name : ?Text;    // EIP-712 domain name (e.g. "USD Coin" mainnet, "USDC" Base Sepolia). Null = "USD Coin".
+    name : ?Text;    // EIP-712 domain name (e.g. "USD Coin" mainnet, "USDC" Base Sepolia). Null = Eip712.defaultTokenName.
     version : ?Text; // EIP-712 domain version. Null = "2".
   };
 

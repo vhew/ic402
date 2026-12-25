@@ -163,6 +163,18 @@ suite("HttpHandler", func() {
 
   // ── httpError ──
 
+  suite("httpErrorWithSettlement (2.34.0)", func() {
+    test("is httpError plus the PAYMENT-RESPONSE header", func() {
+      // Mutation: drop the header: a payer whose payment settled reads only an error.
+      let settlement = "{\"success\":true}";
+      let r = HttpHandler.httpErrorWithSettlement(404, "Content not found", settlement);
+      let plain = HttpHandler.httpError(404, "Content not found");
+      assert r.status_code == 404 and r.body == plain.body;
+      let b64 = Utils.base64Encode(Blob.toArray(Text.encodeUtf8(settlement)));
+      assert r.headers == Array.append(plain.headers, [("PAYMENT-RESPONSE", b64)]);
+    });
+  });
+
   suite("httpError", func() {
 
     test("404 status code", func() {
@@ -487,6 +499,18 @@ suite("HttpHandler", func() {
         tokenVersion = null;
       }]);
       assert(Text.contains(json, #text "\"name\":\"USDC\""));
+    });
+
+    test("2.34.0: the USDC of OP Sepolia and Ethereum Sepolia also falls back to \"USDC\"; a look-alike on another chain does not", func() {
+      // Mutation: key the default by the address alone, or by the chain alone.
+      func name(network : Text, token : Text) : Text {
+        HttpHandler.acceptsArrayJson([{ scheme = "exact"; network; token; amount = 1; recipient = PAY_TO; nonce = Blob.fromArray([]); expiry = 0; tokenName = null; tokenVersion = null }]);
+      };
+      let opUsdc = "0x5fd84259d66Cd46123540766Be93DFE6D43130D7";
+      assert Text.contains(name("eip155:11155420", opUsdc), #text "\"name\":\"USDC\"");
+      assert Text.contains(name("eip155:11155111", "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"), #text "\"name\":\"USDC\"");
+      assert Text.contains(name("eip155:10", opUsdc), #text "\"name\":\"USD Coin\"");
+      assert Text.contains(name("eip155:11155420", BASE_USDC), #text "\"name\":\"USD Coin\"");
     });
 
     test("configured tokenName always wins over the fallback", func() {

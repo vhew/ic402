@@ -22,7 +22,7 @@ import Debug "mo:base/Debug";
 import Prim "mo:⛔"; // rts_total_allocation, for the ed25519VerifyCost diagnostic only
 import IC "mo:base/ExperimentalInternetComputer";
 import Ed25519 "../src/ic402/Ed25519";
-import Array "mo:base/Array";
+import HashMap "mo:base/HashMap";
 import Utils "../src/ic402/Utils"; // escapeJsonString, for the JSON this file builds by hand
 
 persistent actor KnowledgeBase {
@@ -121,7 +121,8 @@ persistent actor KnowledgeBase {
     gasConfig = null;
   });
 
-  // Spending limits
+  // Spending limits of a fresh install. The policy is kept in stable state: on an upgrade the restored
+  // one replaces this, so change a running canister's limits with setPolicy, not here.
   do {
     gate.setPolicy(null, {
       maxPerTransaction = ?50_000;      // $0.05 USDC
@@ -177,6 +178,9 @@ persistent actor KnowledgeBase {
 
   // 1a: wire the marketplace's on-chain settlement/refund to the Gateway's tECDSA EVM sender,
   // so EVM-paid jobs are refunded/settled on their native rail instead of the ICP pool (C3).
+  // confirmJobEvm, disputeJobEvm and getJobResultEvm are below, so EVM payers can buy these services too.
+  registry.setEvmBuyerConfirm(true);
+
   registry.setEvmTransfer(
     func(chainId : Nat, token : Text, to : Text, amount : Nat) : async {
       #confirmed : Text;
@@ -385,7 +389,7 @@ persistent actor KnowledgeBase {
           case (#Upto(p)) { p + CKUSDC_FEE };
           case (#Session) { 0 };
         };
-        if (amt > 0 and not buyerConfirms(svc)) {
+        if (amt > 0) {
           items #= "," # Http.discoveryItemJson(
             Http.buildResourceUrl(request.headers, "/service/" # svc.id),
             "http",
@@ -402,7 +406,7 @@ persistent actor KnowledgeBase {
   // 2.26.0: the paid routes' answer below the cycle floor (Gateway.cyclesBelowFloor; for EVM
   // payments, the EVM floor in paymentBelowFloor). Nothing is checked or charged, so a flood of
   // payments cannot run the canister toward its freezing threshold.
-  let LOW_CYCLES = "The canister is low on cycles, so it is not taking payments right now. Nothing was charged; try again later.";
+  let LOW_CYCLES = "The canister is low on cycles, so it is not taking payments right now. This request charged nothing. If you sent this payment before, do not pay again: send it again later.";
 
   // The floor for a payment this message is about to settle or open a session with. An EVM
   // (eip155:*) payment must also clear the sender's inbound reserve, plus the cycles each local
@@ -418,7 +422,9 @@ persistent actor KnowledgeBase {
 
   // Map a settle PaymentResult to a v2 SettlementResponse JSON, mapping ic402's result variants
   // to the x402 v2 error-reason vocabulary. Used by HTTP resource settlement failures.
-  func settleResultJson(result : Ic402.PaymentResult, network : Text, payer : Text, amount : Nat) : Text {
+  func settleResultJson(result : Ic402.PaymentResult, sig : Ic402.PaymentSignature, amount : Nat) : Text {
+    let network = sig.network;
+    let payer = sig.sender;
     switch (result) {
       case (#ok(receipt)) { Http.settlementResponseJson(true, receipt.txHash, receipt.network, receipt.sender, receipt.amount, null) };
       case (#invalidSignature(_)) { Http.settlementResponseJson(false, null, network, payer, amount, ?"invalid_exact_evm_payload_authorization_signature") };
@@ -429,15 +435,15 @@ persistent actor KnowledgeBase {
       // 2.23.1: a refusal that sent nothing and invites the same payment again (its text says
       // "retry this same payment": busy, could not check with the chain, too many checks at once)
       // gets its own reason, so a client that can send the same payment again knows it may.
-      // @ic402/client cannot, and does not take the server's word for it: not retryable there.
+      // @ic402/client does that, but does not take the server's word that nothing was sent: a new
+      // payment is not "retryable" there.
       case (#policyDenied(r)) { Http.settlementResponseJson(false, null, network, payer, amount, ?(if (retrySamePayment(r)) "settlement_retry" else "unexpected_settle_error")) };
       case (#settlementFailed(r)) { Http.settlementResponseJson(false, null, network, payer, amount, ?(if (retrySamePayment(r)) "settlement_retry" else "invalid_transaction_state")) };
       // 2.20.0: the outcome is unknown (an EVM broadcast not yet confirmed, or an ICP ledger call
       // rejected after it may have run). A distinct reason so a client does not pay again:
       // @ic402/client and the MCP server map it to an error with fundsMoved = true.
-      // 2.31.0: with a tx, the payment had already settled there and got its receipt then. Same
-      // reason, so a client that knows only this one still does not pay again.
-      case (#settlementPending(r)) { Http.settlementResponseJson(false, Ic402.EvmSender.alreadySettledTx(r), network, payer, amount, ?"settlement_pending") };
+      // 2.34.0: with the tx whenever one was broadcast, so the payer can look it up.
+      case (#settlementPending(_)) { Http.settlementResponseJson(false, gate.paymentTx(sig), network, payer, amount, ?"settlement_pending") };
       // settlementFailed (on-chain revert / RPC) and any other variant.
       case (_) { Http.settlementResponseJson(false, null, network, payer, amount, ?"invalid_transaction_state") };
     };
@@ -459,6 +465,35 @@ persistent actor KnowledgeBase {
         } else { null };
       };
     };
+  };
+
+  // 2.34.0: what each HTTP payment bought, by receipt id. An EVM settle can take longer than the 60
+  // seconds the HTTP gateway waits, and the payer then has no answer to a payment that went through. It
+  // sends the same request again with the same payment: gate.settledReceipt knows the payment, and this
+  // knows what it was for, so the same thing is handed over again and nothing is charged. In memory,
+  // for at least the last 10,000 payments: a full map becomes the older one, and that one is dropped.
+  type HttpPaid = HashMap.HashMap<Text, { url : Text; jobId : ?Text }>;
+  func noHttpPaid() : HttpPaid { HashMap.HashMap<Text, { url : Text; jobId : ?Text }>(16, Text.equal, Text.hash) };
+  transient var httpPaid = noHttpPaid();
+  transient var httpPaidOlder = noHttpPaid();
+
+  func notePaid(receipt : Ic402.PaymentReceipt, url : Text, jobId : ?Text) {
+    if (httpPaid.size() >= 10_000) {
+      httpPaidOlder := httpPaid;
+      httpPaid := noHttpPaid();
+    };
+    httpPaid.put(receipt.id, { url; jobId });
+  };
+
+  // The receipt, and the job if it bought one, when this payment already bought this URL.
+  func paidBefore(sig : Ic402.PaymentSignature, url : Text) : ?{ receipt : Ic402.PaymentReceipt; jobId : ?Text } {
+    let ?receipt = gate.settledReceipt(sig) else return null;
+    let ?bought = (switch (httpPaid.get(receipt.id)) { case (null) { httpPaidOlder.get(receipt.id) }; case (found) { found } }) else return null;
+    if (bought.url == url) { ?{ receipt; jobId = bought.jobId } } else { null };
+  };
+
+  func settledJson(receipt : Ic402.PaymentReceipt) : Text {
+    Http.settlementResponseJson(true, receipt.txHash, receipt.network, receipt.sender, receipt.amount, null);
   };
 
   // The HTTP settle paths below use gate.settle — http_request_update has no caller (its
@@ -508,7 +543,6 @@ persistent actor KnowledgeBase {
                 case (null) { return Http.httpError(404, "Service not found") };
                 case (?svc) {
                   if (not svc.enabled) return Http.httpError(404, "Service not available");
-                  if (buyerConfirms(svc)) return Http.httpError(400, "This service pays out when the buyer confirms, which needs a payment with ICP: call submitServiceRequest on the canister");
                   switch (serviceCharge(svc)) {
                     // #Session is billed against an existing session deposit, not a
                     // per-request 402 charge — requireAll(0) would trap.
@@ -537,8 +571,11 @@ persistent actor KnowledgeBase {
         };
       };
     };
+    // A payment that already bought this URL is served below without a settle, so nothing that can
+    // refuse a new payment may answer it.
+    let already = paidBefore(sig, request.url);
     // Every paid route below goes on to settle, so an EVM payment is held to the EVM floor too.
-    if (paymentBelowFloor(sig.network, #settle)) { return Http.httpError(503, LOW_CYCLES) };
+    if (already == null and paymentBelowFloor(sig.network, #settle)) { return Http.httpError(503, LOW_CYCLES) };
 
     // Settle payment and serve content
     if (Text.startsWith(path, #text "/content/")) {
@@ -549,42 +586,53 @@ persistent actor KnowledgeBase {
       // M14/I7: verify the content is deliverable BEFORE settling — don't take payment for an
       // undeliverable resource (typo'd/nonexistent id, content deleted or replaced since the 402,
       // an unfinished upload, multi-chunk content) then return an error while keeping the funds.
-      switch (httpContentRefusal(contentId)) {
-        case (?refusal) { return refusal };
-        case (null) {};
+      let contentResult = switch (already) {
+        case (?paid) { #ok(paid.receipt) };
+        case (null) {
+          switch (httpContentRefusal(contentId)) {
+            case (?refusal) { return refusal };
+            case (null) {};
+          };
+          await gate.settle(sig, ?5_000);
+        };
       };
-      let contentResult = await gate.settle(sig, ?5_000);
       switch (contentResult) {
         case (#ok(receipt)) {
           // settle(sig, ?5_000) enforces the cross-resource amount internally, so receipt.amount == 5_000 here.
-          let settlement = Http.settlementResponseJson(true, receipt.txHash, receipt.network, receipt.sender, receipt.amount, null);
+          let settlement = settledJson(receipt);
+          notePaid(receipt, request.url, null);
+          // Deleted during the settle, or since: the header still tells the payer that it paid, and where.
           let metadata = switch (store.getMetadata(contentId)) {
-            case (null) { return Http.httpError(404, "Content not found") };
+            case (null) { return Http.httpErrorWithSettlement(404, "Content not found", settlement) };
             case (?m) { m };
           };
           if (metadata.chunkCount <= 1) {
             switch (store.get(contentId)) {
               case (?blob) { return Http.http200WithSettlement(blob, metadata.mimeType, settlement) };
-              case (null) { return Http.httpError(500, "Read failed") };
+              case (null) { return Http.httpErrorWithSettlement(500, "Read failed", settlement) };
             };
           } else {
-            // Reached only when the entry was replaced by multi-chunk content during the settle:
+            // Reached only when the entry was replaced by multi-chunk content during the settle or since:
             // httpContentRefusal turns chunked content away before any payment.
             return Http.http200JsonWithSettlement("{\"delivery\":\"chunked\",\"chunkCount\":" # Nat.toText(metadata.chunkCount) # ",\"receiptId\":\"" # receipt.id # "\"}", settlement);
           };
         };
         // v2: emit a SettlementResponse (success:false + error reason) on any settle failure.
-        case (_) { return Http.http402WithSettlement(settleResultJson(contentResult, sig.network, sig.sender, 5_000)) };
+        case (_) { return Http.http402WithSettlement(settleResultJson(contentResult, sig, 5_000)) };
       };
     };
 
     if (Text.startsWith(path, #text "/search")) {
       let q = switch (Http.getQueryParam(request.url, "q")) { case (?q) { q }; case (null) { "ic402" } };
-      let searchResult = await gate.settle(sig, ?1_000);
+      let searchResult = switch (already) {
+        case (?paid) { #ok(paid.receipt) };
+        case (null) { await gate.settle(sig, ?1_000) };
+      };
       switch (searchResult) {
         case (#ok(receipt)) {
           // settle(sig, ?1_000) enforces the cross-resource amount internally, so receipt.amount == 1_000 here.
-          let settlement = Http.settlementResponseJson(true, receipt.txHash, receipt.network, receipt.sender, receipt.amount, null);
+          let settlement = settledJson(receipt);
+          notePaid(receipt, request.url, null);
           let results = doSearch(q);
           var json = "[";
           for (i in results.keys()) {
@@ -594,7 +642,7 @@ persistent actor KnowledgeBase {
           };
           return Http.http200JsonWithSettlement("{\"results\":" # json # "]}", settlement);
         };
-        case (_) { return Http.http402WithSettlement(settleResultJson(searchResult, sig.network, sig.sender, 1_000)) };
+        case (_) { return Http.http402WithSettlement(settleResultJson(searchResult, sig, 1_000)) };
       };
     };
 
@@ -603,6 +651,11 @@ persistent actor KnowledgeBase {
       let serviceId = switch (Text.stripStart(path, #text "/service/")) {
         case (?id) { id };
         case (null) { return Http.httpError(400, "Missing service ID") };
+      };
+      func jobJson(jobId : Text) : Text { "{\"jobId\":\"" # jobId # "\",\"status\":\"pending\",\"pollUrl\":\"/job/" # jobId # "\"}" };
+      switch (already) {
+        case (?{ receipt; jobId = ?jobId }) { return Http.http200JsonWithSettlement(jobJson(jobId), settledJson(receipt)) };
+        case (_) {};
       };
       // M14: re-check the service exists and is enabled BEFORE settling — the 402 was minted
       // earlier and the service may have been disabled since, in which case submitRequest would
@@ -644,10 +697,10 @@ persistent actor KnowledgeBase {
           // Text — do NOT coerce to Principal (that trapped for EVM senders AFTER the transfer). With
           // validate-before-settle, createJobFromReceipt is infallible → a #ok settle always yields a job.
           let jobId = registry.createJobFromReceipt(receipt.sender, serviceId, request.body, receipt, null);
-          let settlement = Http.settlementResponseJson(true, receipt.txHash, receipt.network, receipt.sender, receipt.amount, null);
-          return Http.http200JsonWithSettlement("{\"jobId\":\"" # jobId # "\",\"status\":\"pending\",\"pollUrl\":\"/job/" # jobId # "\"}", settlement);
+          notePaid(receipt, request.url, ?jobId);
+          return Http.http200JsonWithSettlement(jobJson(jobId), settledJson(receipt));
         };
-        case (_) { return Http.http402WithSettlement(settleResultJson(serviceResult, sig.network, sig.sender, charge)) };
+        case (_) { return Http.http402WithSettlement(settleResultJson(serviceResult, sig, charge)) };
       };
     };
 
@@ -1006,12 +1059,6 @@ persistent actor KnowledgeBase {
     };
   };
 
-  // Whether the buyer must confirm the result. Such a service is not sold for an EVM payment
-  // (validateSubmittable), which is the only kind the HTTP routes take, so it is not offered there.
-  func buyerConfirms(svc : Ic402.ServiceDefinition) : Bool {
-    switch (svc.verification) { case (#BuyerConfirm(_)) { true }; case (_) { false } };
-  };
-
   // Paid: submit a service request (charge per request, then create job)
   public shared(msg) func submitServiceRequest(
     serviceId : Text,
@@ -1039,7 +1086,7 @@ persistent actor KnowledgeBase {
       // A1: quote price + ledger fee (matches quoteServiceRequest.total).
       case (null) {
         // Offer only what validateSubmittable accepts below.
-        #paymentRequired(Array.filter<Ic402.PaymentRequirement>(gate.requireAll(charge), func(r) { not (buyerConfirms(svc) and Text.startsWith(r.network, #text "eip155:")) }));
+        #paymentRequired(gate.requireAll(charge));
       };
       case (?sig) {
         if (paymentBelowFloor(sig.network, #settle)) { return #error(LOW_CYCLES) }; // 2.26.0; EVM floor: see paymentBelowFloor
@@ -1127,9 +1174,11 @@ persistent actor KnowledgeBase {
   // 2.22.0: an EVM-paid buyer (job.buyer is a 0x address) has no principal for confirmJob /
   // disputeJob, so it confirms or disputes with a signature instead — without these, its
   // BuyerConfirm job could only end with the operator paid when the dispute window closed.
-  // The buyer signs keccak256(buyerActionMessage(action, jobId)) as a RAW 32-byte digest (no
-  // EIP-191 "\x19Ethereum Signed Message" prefix) with the key of its 0x address; `signature` is
-  // r ‖ s ‖ v (65 bytes). The message binds the action, the job and this canister. Anyone may
+  // 2.34.0: the buyer signs EIP-712 typed data, as any wallet can, with the key of its 0x address
+  // (@ic402/client's buyerActionTypedData builds it; the library's buyerActionDigest describes it).
+  // Before, only keccak256(buyerActionMessage(action, jobId)) as a RAW 32-byte digest (no EIP-191
+  // "\x19Ethereum Signed Message" prefix), which most wallets refuse to sign; still accepted.
+  // `signature` is r ‖ s ‖ v (65 bytes). It binds the action, the job and this canister. Anyone may
   // relay the signature. Recovering the signer is costly, so these share the global admission gate
   // (the settle path's rate limit and cycle floor). 2.26.0: taken only after the
   // cheap checks (a 65-byte signature, a #Submitted job), so a malformed request spends no token.
@@ -1162,7 +1211,10 @@ persistent actor KnowledgeBase {
 
   public func disputeJobEvm(jobId : Text, signature : Blob, reason : Text) : async { #ok; #err : Text } {
     switch (evmBuyerActionPrecheck(jobId, signature)) { case (?refusal) { return #err(refusal) }; case (null) {} };
-    switch (evmBuyerAdmit()) { case (?refusal) { return #err(refusal) }; case (null) {} };
+    // Not the cycle floor: a dispute refused for it until the window closes pays the operator. For
+    // the same reason the rate limit is not the one payments use. Anyone can still use it up with bad
+    // signatures; a buyer who cannot get through asks a controller for resolveDispute.
+    if (not gate.admitSignatureCheck()) { return #err("Rate limited: too many disputes are being checked — retry shortly") };
     registry.disputeJobEvm(jobId, Blob.toArray(signature), reason);
   };
 
@@ -1181,7 +1233,7 @@ persistent actor KnowledgeBase {
 
   // 2.22.0: a job's params, result and proof are for its buyer, its assigned operator and the
   // controllers; anyone else gets null (job ids are sequential, so they are easy to guess). An
-  // EVM-paid buyer (a 0x address) has no principal to call as. getJobStatus stays public.
+  // EVM-paid buyer (a 0x address) has no principal to call as: getJobResultEvm. getJobStatus stays public.
   func canReadJob(caller : Principal, job : Ic402.Job) : Bool {
     job.buyer == Principal.toText(caller) or job.operator == ?caller or Principal.isController(caller);
   };
@@ -1191,6 +1243,11 @@ persistent actor KnowledgeBase {
       case (?job) { if (canReadJob(msg.caller, job)) { ?job } else { null } };
       case (null) { null };
     };
+  };
+
+  // 2.34.0: the result for the buyer of a job paid on an EVM chain, on its "read" signature.
+  public query func getJobResultEvm(jobId : Text, signature : Blob) : async { #ok : ?Blob; #err : Text } {
+    registry.getJobResultEvm(jobId, Blob.toArray(signature));
   };
 
   // Observability (controller-only): list a service's jobs, optionally filtered by status —
@@ -1681,6 +1738,9 @@ persistent actor KnowledgeBase {
     registry.resolveJob(jobId, terminal);
   };
 
+  // For an ICP session only after reconcileSession, with the ledger reachable, said that it cannot
+  // finish: forcing one leaves the recipient's consumed share in the escrow. sweepIcp moves it, but only once
+  // the payer has recovered what is owed to them (docs/recovery-runbook.md, "Moving ICP by hand").
   public shared(msg) func forceResolveSession(sessionId : Text) : async { #ok; #err : Text } {
     requireController(msg.caller);
     gate.forceResolveSession(sessionId);
@@ -1708,26 +1768,35 @@ persistent actor KnowledgeBase {
   };
 
   // Controller-only: every session that has not ended, to compare with the ledger and the chain.
-  public type UnfinishedSession = {
-    id : Text;
-    network : Text;
-    status : Ic402.SessionStatus;
-    payer : Principal;
-    payerEvmAddress : ?Text;
-    deposited : Nat;
-    consumed : Nat;
-    escrowSubaccount : Blob; // of the canister; ICP sessions
-  };
-  public shared query (msg) func listUnfinishedSessions() : async [UnfinishedSession] {
+  // 2.34.0: also those that ended owing their payer, and what an unfinished close last sent.
+  public shared query (msg) func listUnfinishedSessions() : async [Ic402.UnfinishedSession] {
     requireController(msg.caller);
-    var out : [UnfinishedSession] = [];
-    for (s in gate.toStable().sessions.values()) {
-      if (s.status != #closed) {
-        let payerEvmAddress = switch (s.evmDeposit) { case (?d) { ?d.payerEvmAddress }; case (null) { null } };
-        out := Array.append(out, [{ s with payerEvmAddress; escrowSubaccount = s.subaccount }]);
-      };
+    gate.unfinishedSessions();
+  };
+
+  // Controller-only: EVM charges that were sent but got no receipt. Check each tx on chain, then
+  // deliver or refund (sweepEvm). In memory: read it before an upgrade.
+  public shared query (msg) func listUnconfirmedCharges() : async [Ic402.EvmSender.UnconfirmedCharge] {
+    requireController(msg.caller);
+    gate.unconfirmedCharges();
+  };
+
+  // Controller-only: before an upgrade, stop starting anything that moves money, then wait until the
+  // counts are 0. docs/upgrade-safety.md has the steps. An upgrade ends the pause.
+  public shared (msg) func pauseMoney(on : Bool) : async () {
+    requireController(msg.caller);
+    gate.pauseMoney(on);
+    registry.pauseMoney(on);
+  };
+
+  public shared query (msg) func moneyInFlight() : async { paused : Bool; payments : Nat; jobPayouts : Nat; evmDeposits : Nat } {
+    requireController(msg.caller);
+    {
+      paused = gate.moneyPaused();
+      payments = gate.moneyMovesInFlight();
+      jobPayouts = registry.moneyMovesInFlight();
+      evmDeposits = gate.pendingEvmDepositCount();
     };
-    out;
   };
 
   // Controller-only: drop an owed-refund entry (health().sessions.refundOwed) whose escrow is in
@@ -1765,15 +1834,21 @@ persistent actor KnowledgeBase {
     await gate.sendErc20TransferConfirmed(chainId, token, to, amount);
   };
 
+  // The same for ICP-ledger money (controller-only): out of the account charges and jobs are paid into
+  // (#main), or out of the escrow of a session that has ended (#session). docs/recovery-runbook.md says
+  // when. The ledger's fee comes on top of `amount`.
+  public shared(msg) func sweepIcp(ledger : Principal, from : { #main; #session : Text }, to : Ic402.Account, amount : Nat) : async { #ok : Nat; #err : Text } {
+    requireController(msg.caller);
+    await gate.sweepIcp(ledger, from, to, amount);
+  };
+
   // ── M8: inbound EVM deposit drain + reconcile (controller-only) ──
   //
   // An inbound EVM session deposit that was broadcast but not confirmed within openSession's poll
   // budget is tracked so it can be refunded if it later mines, rather than stranding in the shared
-  // pool. UPGRADE RUNBOOK (the transient tracker does NOT survive an upgrade):
-  //   1. setEvmDrainMode(true)          — reject new EVM session opens
-  //   2. poll pendingEvmDepositCount()  — reconcileEvmDeposit(txHash) each straggler until it is 0
-  //   3. upgrade the canister
-  //   4. setEvmDrainMode(false)         — resume (drain mode auto-resets on upgrade too)
+  // pool. The tracker does NOT survive an upgrade: pauseMoney(true), then reconcileEvmDeposit(txHash)
+  // each straggler until moneyInFlight() is all 0 (docs/upgrade-safety.md). setEvmDrainMode(true) stops
+  // only new EVM session opens.
 
   public shared query (msg) func pendingEvmDepositCount() : async Nat {
     requireController(msg.caller);

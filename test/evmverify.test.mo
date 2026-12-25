@@ -54,6 +54,10 @@ suite("EvmVerify", func() {
 
     test("parses without 0x prefix", func() {
       assert(EvmVerify.hexToNat("ff") == 255);
+      // A leading zero is a digit, not half a prefix: it counts towards the 64.
+      assert(EvmVerify.hexToNat("0ff") == 255);
+      assert(EvmVerify.hexToNat("0000000000000000000000000000000000000000000000000000000000000001" # "0") == 1);
+      assert(EvmVerify.hexToNat("0x1x2") == 1);
     });
   });
 

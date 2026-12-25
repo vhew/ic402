@@ -37,10 +37,10 @@ export type Ic402ErrorKind =
  * `settlement_pending`: the canister could not tell whether the payment moved (an EVM broadcast not
  * yet confirmed, or an ICP ledger call rejected after it may have run). The caller must not pay
  * again or refund a spend reservation; the resulting Ic402Error carries `fundsMoved = true`.
- * 2.21.0: an HTTP payment that is pending stays pending (the canister keeps nothing to re-send for
- * HTTP payers). On a canister with `setLedgerDedup` on, a payment made through its Candid
- * `settleFrom` is resolved by calling `settleFrom` again with the SAME payment. A NEW payment is
- * still wrong either way. The SDK does not re-send automatically.
+ * A repeat of the SAME payment hears this while the first is still settling, so fetchX402 sends it
+ * again a few times (sendX402Payment). A NEW payment is still wrong. 2.21.0: on a canister with
+ * `setLedgerDedup` on, a payment made through its Candid `settleFrom` is resolved the same way, by
+ * calling `settleFrom` again; the SDK does not do that by itself.
  */
 export function isSettlementPendingBody(body: string): boolean {
   try {
@@ -75,8 +75,8 @@ export function paidRequestError(e: unknown): Ic402Error {
  * 2.23.1: true for a 402 body whose `errorReason` is `settlement_retry`: the server says it sent
  * nothing of the payment and asks for the SAME payment again shortly (the payer has another payment
  * still settling, the chain could not be checked, or too many payments are being checked at once).
- * That is the server's word only, and fetchX402 cannot re-send a payment, so it does not make the
- * error retryable (settlementError402).
+ * fetchX402 sends it again (sendX402Payment). That nothing was sent is the server's word only, so the
+ * error is still not `retryable` (settlementError402): a new payment would be a second one.
  */
 export function isSettlementRetryBody(body: string): boolean {
   try {
@@ -399,7 +399,32 @@ function extractJsonNat(text: string, field: string): bigint {
 export type FetchX402Result =
   | { status: 'ok'; code: number; body: string; paidAmount: bigint }
   | { status: 'free'; code: number; body: string }
-  | { status: 'error'; error: Ic402Error };
+  /** `payment` is there once a payment was signed and sent: resendX402 sends it again. */
+  | { status: 'error'; error: Ic402Error; payment?: X402Payment };
+
+/**
+ * A signed payment that was sent. Sending it again cannot charge twice, because the token contract
+ * takes an authorization once. Whoever has `header` can use it (to collect what it bought, for one),
+ * so keep it out of logs.
+ */
+export interface X402Payment {
+  /** The payment header, byte for byte as it was sent. */
+  header: string;
+  paidAmount: bigint;
+  /** Unix seconds until which it can still be charged. */
+  validBefore?: bigint;
+  /** A send of it ended without word that nothing was charged. It stays so whatever a later one hears. */
+  possiblyPaid: boolean;
+}
+
+/** What came of sending a signed payment. */
+export type X402PaymentResult = Exclude<FetchX402Result, { status: 'free' }>;
+
+/** When a payment without a verdict is sent again. */
+export interface X402ResendOptions {
+  /** The pause before each further send, in ms. Default: 5, 15 and 30 s. `[]` sends once. */
+  resendAfterMs?: readonly number[];
+}
 
 /**
  * Probe a URL for x402 payment requirements.
@@ -563,16 +588,108 @@ function refuseOption(
   return null;
 }
 
+const RESEND_AFTER_MS = [5_000, 15_000, 30_000];
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function pause(ms: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done);
+  });
+}
+
+/**
+ * Send a signed payment until the seller gives a verdict on it, a few times at most. Without one (no
+ * answer, HTTP 502/503/504, `settlement_pending`, `settlement_retry`) the SAME header goes again: the
+ * public HTTP gateway of an ic402 canister gives up after 60 s while the canister goes on and charges,
+ * and the canister then hands over what was bought to a repeat of the payment (Gateway.settledReceipt).
+ *
+ * `send` makes one request with the given headers; what it throws counts as no answer. `signal` ends
+ * the pauses and the sending.
+ */
+export async function sendX402Payment(
+  payment: X402Payment,
+  send: (headers: Record<string, string>) => Promise<{ status: number; body: string }>,
+  {
+    resendAfterMs = RESEND_AFTER_MS,
+    signal,
+  }: X402ResendOptions & { signal?: AbortSignal | null } = {},
+): Promise<X402PaymentResult> {
+  const headers = { 'X-Payment': payment.header, 'Payment-Signature': payment.header };
+  let { possiblyPaid } = payment;
+  for (let sent = 1; ; sent++) {
+    let error: Ic402Error;
+    let verdict = false;
+    try {
+      const { status, body } = await send(headers);
+      if (status >= 200 && status < 300) {
+        return { status: 'ok', code: status, body, paidAmount: payment.paidAmount };
+      }
+      if (status === 402) {
+        error = settlementError402(body, payment.validBefore);
+        verdict = !isSettlementPendingBody(body) && !isSettlementRetryBody(body);
+      } else {
+        // 2.22.0: any other status after paying says nothing about the payment: possibly paid.
+        const text = `HTTP ${status}: ${body.slice(0, 200)}`;
+        error = new Ic402Error('http_error', text, { code: status }, true);
+        verdict = ![502, 503, 504].includes(status);
+      }
+    } catch (e) {
+      // 2.22.0: the payment header may have reached the server: possibly paid, not retryable.
+      error = paidRequestError(e);
+    }
+    if (possiblyPaid && !error.fundsMoved) {
+      // This send was refused ("expired", "already used"), which is also what a payment that was
+      // charged by an earlier one hears.
+      const text = `${error.message} An earlier send of this payment got no clear answer, so it may have been charged.`;
+      error = new Ic402Error(error.kind, text, error.detail, true);
+    }
+    possiblyPaid = error.fundsMoved;
+    const failed = { status: 'error' as const, error, payment: { ...payment, possiblyPaid } };
+    if (verdict || sent > resendAfterMs.length) return failed;
+    await pause(resendAfterMs[sent - 1]!, signal);
+    if (signal?.aborted) return failed;
+  }
+}
+
+/**
+ * Go on with a payment that fetchX402 signed and got no content for: send `payment` (from its error
+ * result) again, with the same `init`. Nothing is signed. An ic402 canister hands over what it bought
+ * for an hour after it settled.
+ */
+export async function resendX402(
+  url: string,
+  payment: X402Payment,
+  init?: RequestInit,
+  { resendAfterMs }: X402ResendOptions = {},
+): Promise<X402PaymentResult> {
+  const send = async (paymentHeaders: Record<string, string>) => {
+    const headers = new Headers(init?.headers);
+    for (const [name, value] of Object.entries(paymentHeaders)) headers.set(name, value);
+    const response = await fetch(url, { ...init, headers });
+    return { status: response.status, body: await response.text() };
+  };
+  return sendX402Payment(payment, send, { resendAfterMs, signal: init?.signal });
+}
+
 /**
  * Complete x402 fetch: probe → check the terms against `limits` → sign via canister → retry with
- * payment header. A free URL needs no limits; a 402 is paid only within them.
+ * payment header, again while there is no verdict on the payment (sendX402Payment). A free URL needs
+ * no limits; a 402 is paid only within them. An error after the payment was sent carries it as
+ * `payment`: go on with resendX402, never with a second fetchX402, which signs a new one.
  *
  * @param url - The x402-gated URL
  * @param chainId - EVM chain to pay on
  * @param signPayment - Function that calls the canister's signX402Payment endpoint. It must sign for
  *   the `asset` and `network` it is given: those are the ones that were checked.
  * @param init - Optional fetch init (method, headers, body)
- * @param limits - What it may pay; `maxAmount` is required to pay at all
+ * @param limits - What it may pay; `maxAmount` is required to pay at all. And when to send again.
  */
 export async function fetchX402(
   url: string,
@@ -586,7 +703,7 @@ export async function fetchX402(
     network: string,
   ) => Promise<SignedAuthorization>,
   init?: RequestInit,
-  limits: X402PaymentLimits = {},
+  limits: X402PaymentLimits & X402ResendOptions = {},
 ): Promise<FetchX402Result> {
   // 1. Probe
   const asset = limits.asset ?? X402_USDC_BY_CHAIN[chainId];
@@ -636,40 +753,13 @@ export async function fetchX402(
       headerToSend = signed.header; // fall back to the canister-signed header as-is
     }
   }
-  let response: Response;
-  try {
-    const headers = new Headers(init?.headers);
-    headers.set('X-Payment', headerToSend);
-    headers.set('Payment-Signature', headerToSend);
-    response = await fetch(url, { ...init, headers });
-  } catch (e) {
-    // 2.22.0: the payment header may have reached the server: possibly paid, not retryable.
-    return { status: 'error', error: paidRequestError(e) };
-  }
-
-  let body: string;
-  try {
-    body = await response.text();
-  } catch (e) {
-    return { status: 'error', error: paidRequestError(e) };
-  }
-  if (response.ok) {
-    return { status: 'ok', code: response.status, body, paidAmount: signed.paidAmount };
-  }
-  if (response.status === 402) {
-    const validBefore = signed.authorization?.validBefore;
-    return { status: 'error', error: settlementError402(body, validBefore) };
-  }
-  // 2.22.0: any other status after paying gives no verdict on the payment: possibly paid.
-  return {
-    status: 'error',
-    error: new Ic402Error(
-      'http_error',
-      `HTTP ${response.status}: ${body.slice(0, 200)}`,
-      { code: response.status },
-      true,
-    ),
+  const payment = {
+    header: headerToSend,
+    paidAmount: signed.paidAmount,
+    validBefore: signed.authorization?.validBefore,
+    possiblyPaid: false,
   };
+  return resendX402(url, payment, init, limits);
 }
 
 // ── EVM RPC utilities ──
@@ -680,7 +770,10 @@ export async function fetchX402(
  */
 export function createEvmClient(chainId: number, rpcUrl?: string): PublicClient {
   const chain = chainForId(chainId, rpcUrl);
-  return createPublicClient({ chain, transport: http(rpcUrl) }) as PublicClient;
+  // No redirects: an RPC node does not send any, and following one would reach a host the caller never
+  // checked (the MCP server allows only public addresses).
+  const transport = http(rpcUrl, { fetchOptions: { redirect: 'error' } });
+  return createPublicClient({ chain, transport }) as PublicClient;
 }
 
 /**

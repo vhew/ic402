@@ -589,3 +589,11 @@ suite("Utils.findLedger", func() {
     assert(ledgerOf("unknown") == null);
   });
 });
+
+suite("retryDelaySeconds (2.34.0)", func() {
+  test("at once, then 5 seconds, doubling, never more than an hour", func() {
+    // Mutation: no cap (after a few days the next try is months away), or no wait at all.
+    let waits = Array.map<Nat, Nat>([0, 1, 2, 3, 10, 11, 1_000], Utils.retryDelaySeconds);
+    assert waits == [0, 5, 10, 20, 2_560, 3_600, 3_600];
+  });
+});

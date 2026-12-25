@@ -158,11 +158,13 @@ patch_evm_testnet() {
   fi
 
   # Patch EIP-712 token names where testnet differs from mainnet.
-  # Base Sepolia and Optimism Sepolia USDC use name="USDC" instead of "USD Coin".
+  # Base, Optimism and Ethereum Sepolia USDC use name="USDC" instead of "USD Coin"
+  # (test/usdc-domain.test.ts holds the result to each contract's DOMAIN_SEPARATOR()).
   echo "  Patching EIP-712 token names for testnet..."
   sedi \
     -e '/0x036CbD53842c5426634e7929541eC2318f3dCF7e/s/name = null/name = ?"USDC"/' \
     -e '/0x5fd84259d66Cd46123540766Be93DFE6D43130D7/s/name = null/name = ?"USDC"/' \
+    -e '/0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238/s/name = null/name = ?"USDC"/' \
     example/main.mo
 }
 

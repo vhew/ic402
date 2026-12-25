@@ -490,3 +490,61 @@ suite("Gateway.require recipient encoding", func() {
     assert (req.recipient == Principal.toText(subOwner));
   });
 });
+
+suite("2.34.0: Gateway.SettledCharges", func() {
+  func receipt(id : Text, timestamp : Int) : Types.PaymentReceipt = {
+    id; amount = 5; token = "t"; sender = "s"; recipient = "r"; network = "eip155:8453"; timestamp; txHash = ?"0x01"; sessionId = null; refunded = null;
+  };
+  func nonce(n : Nat) : Blob = Blob.fromArray([Nat8.fromNat(n)]);
+  let HOUR : Int = 3_600_000_000_000;
+
+  test("gives a receipt back to the same payment only, for an hour", func() {
+    // Mutations: ignore the payment's key (the nonce alone names it: somebody else's payment that was
+    // refused with that nonce collects); keep a payment that carried no nonce, which is public on
+    // chain; or never let one expire.
+    let c = Gateway.SettledCharges(10);
+    c.put(nonce(1), "mine", receipt("a", 0));
+    assert c.get(nonce(1), "mine") == ?receipt("a", 0);
+    assert c.get(nonce(1), "theirs") == null;
+    assert c.get(nonce(2), "mine") == null;
+    c.put(Blob.fromArray([]), "mine", receipt("b", 0));
+    assert c.size() == 1 and c.get(Blob.fromArray([]), "mine") == null;
+    c.put(nonce(3), "mine", receipt("old", -HOUR));
+    assert c.get(nonce(3), "mine") == null;
+  });
+
+  test("holds at most its capacity, dropping the oldest, and drops expired ones as new ones come", func() {
+    // Mutations: drop the newest; or keep expired ones until it is full.
+    let c = Gateway.SettledCharges(3);
+    for (n in Iter.range(1, 5)) { c.put(nonce(n), "k", receipt("r", 0)) };
+    assert c.size() == 3;
+    assert c.get(nonce(2), "k") == null and c.get(nonce(3), "k") != null and c.get(nonce(5), "k") != null;
+    let d = Gateway.SettledCharges(100);
+    for (n in Iter.range(1, 5)) { d.put(nonce(n), "k", receipt("r", -HOUR)) };
+    assert d.size() == 1;
+    d.put(nonce(6), "k", receipt("r", 0));
+    assert d.size() == 1 and d.get(nonce(6), "k") != null;
+  });
+});
+
+suite("2.34.0: EVM payments before the canister knows its address", func() {
+  let owner = Principal.fromText("aaaaa-aa");
+  let evm : Types.Config = {
+    recipient = { owner; subaccount = null }; tokens = [];
+    evmChains = [{ chainId = 8453; recipient = "0x0000000000000000000000000000000000000000"; tokens = [{ address = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"; symbol = "USDC"; decimals = 6; name = null; version = null }] }];
+    evmRpcCanister = null; ecdsaKeyName = null; nonceExpirySeconds = null;
+  };
+
+  test("are offered by a canister with a key only once its address is derived", func() {
+    // Mutation: offer them anyway: the 402 then names the configured placeholder, and a payer signs a
+    // transfer to an address nobody controls (settle refuses it, but only after the signature).
+    let keyed = Gateway.Gateway({ evm with ecdsaKeyName = ?"key_1" }, owner);
+    assert keyed.requireEvm(1_000).size() == 0;
+    assert keyed.describeAll(1_000).size() == 0;
+    keyed.loadStable({ keyed.toStable() with evmRecipient = ?"0x1111111111111111111111111111111111111111" });
+    assert keyed.requireEvm(1_000)[0].recipient == "0x1111111111111111111111111111111111111111";
+    assert keyed.describeAll(1_000).size() == 1;
+    // Without a key the configured address is the operator's own.
+    assert Gateway.Gateway(evm, owner).requireEvm(1_000).size() == 1;
+  });
+});

@@ -51,7 +51,8 @@
 ///                                            count (default 0: nothing ever mined)
 ///   setAuthStateMode(#unused | #used | #error)
 ///                                            the authorizationState eth_call's answer
-///   setSimulationMode(#ok | #reverted | #revertedInconsistent | #inconsistent | #error)
+///   setSimulationMode(#ok | #reverted | #revertedInconsistent | #revertedUsed | #revertedSilent |
+///                      #inconsistent | #error)
 ///                                            2.23.1: the answer to the eth_call that simulates
 ///                                            a transferWithAuthorization before signing
 ///                                            (told apart by its selector, 0xe3ee160e)
@@ -59,12 +60,15 @@
 ///                                            does not answer, so its caller stays in flight
 ///                                            (holding its payer slot) until set false (or
 ///                                            a minute passes)
-///   setLogsMode(#none | #cancelled | #executed v | #error | #inconsistent)
+///   setNonceReadFails(true | false)          while true, the providers disagree on the pending count
+///   setLogsMode(#none | #cancelled | #cancelledOther | #executed v | #error | #inconsistent)
 ///                                            the eth_getLogs answer (the token's EIP-3009 events,
 ///                                            read after a reverted transfer whose authorization
 ///                                            reads used). #none (default): no log matches.
 ///                                            #cancelled: one AuthorizationCanceled for the filter's
-///                                            (authorizer, nonce). #executed v: AuthorizationUsed,
+///                                            (authorizer, nonce). #cancelledOther: the same for
+///                                            another nonce, which says nothing about this one.
+///                                            #executed v: AuthorizationUsed,
 ///                                            then a Transfer of v from the authorizer to the
 ///                                            filter's payee at the next log index of the same tx.
 ///                                            #error: every provider errors. #inconsistent: one
@@ -86,6 +90,8 @@
 /// ============================================================================
 
 import EvmRpc "../../src/ic402/EvmRpc";
+import EvmAddress "../../src/ic402/EvmAddress";
+import EvmUtils "../../src/ic402/EvmUtils";
 import Nat "mo:base/Nat";
 import Array "mo:base/Array";
 import Text "mo:base/Text";
@@ -145,6 +151,7 @@ persistent actor EvmRpcMock {
   public type LogsMode = {
     #none;
     #cancelled;
+    #cancelledOther; // the cancellation of another authorization (its nonce is not the filter's)
     #executed : Nat;
     #error;
     #inconsistent;
@@ -152,11 +159,14 @@ persistent actor EvmRpcMock {
 
   // 2.23.1: what the simulation (eth_call of transferWithAuthorization) answers. #reverted: every
   // provider reports the same revert. #revertedInconsistent: every provider reverts, in different
-  // words. #inconsistent: one says it succeeds, one that it reverts. #error: no provider answers.
+  // words. #revertedUsed: every provider reverts because the authorization was used. #revertedSilent:
+  // every provider reverts and gives no reason. #inconsistent: one says it succeeds, one that it reverts. #error: no provider answers.
   public type SimulationMode = {
     #ok;
     #reverted;
     #revertedInconsistent;
+    #revertedUsed;
+    #revertedSilent;
     #inconsistent;
     #error;
   };
@@ -203,6 +213,7 @@ persistent actor EvmRpcMock {
   var lastReceiptHash : ?Text = null; // the tx hash of the last receipt read
   var nonceRereadMode : NonceRereadMode = #ok; // 2.27.0
   var holdReceipts : Bool = false; // 2.27.0
+  var nonceReadFails : Bool = false;
 
   // ── test hooks (open by design — see header warning) ──
 
@@ -231,6 +242,9 @@ persistent actor EvmRpcMock {
 
   public func setHoldReceipts(b : Bool) : async () { holdReceipts := b };
 
+  /// While true, the providers disagree on every #Pending count, also before the first send.
+  public func setNonceReadFails(b : Bool) : async () { nonceReadFails := b };
+
   // A held simulation waits one consensus round per check (raw_rand answers in the next round). A
   // self-call loop would also wait, but a replica can run many self-calls in one round, starving
   // the other canisters of execution.
@@ -258,6 +272,7 @@ persistent actor EvmRpcMock {
     lastReceiptHash := null;
     nonceRereadMode := #ok;
     holdReceipts := false;
+    nonceReadFails := false;
   };
 
   public query func getSentTxs() : async [Text] { sentTxs };
@@ -309,7 +324,7 @@ persistent actor EvmRpcMock {
       case (#insufficientFundsInconsistent) {
         #Inconsistent([(#Provider(1 : Nat64), #Ok(#InsufficientFunds)), (#Provider(2 : Nat64), #Err(#JsonRpcError({ code = -32000; message = "upstream request timed out" })))]);
       };
-      case (#ok) { #Consistent(#Ok(#Ok(?mockTxHash(sentTxs.size())))) };
+      case (#ok) { #Consistent(#Ok(#Ok(?EvmUtils.bytesToHex(EvmAddress.keccak256(EvmUtils.hexToBytes(rawTx)))))) };
     };
   };
 
@@ -319,6 +334,7 @@ persistent actor EvmRpcMock {
     args : EvmRpc.GetTransactionCountArgs,
   ) : async EvmRpc.MultiGetTransactionCountResult {
     switch (configError(services, config)) { case (?e) { return #Consistent(#Err(e)) }; case (null) {} };
+    if (args.block != #Latest and nonceReadFails) { return #Inconsistent([(#EthSepolia(#Sepolia), #Ok(7)), (#EthSepolia(#Ankr), #Ok(8))]) };
     // 2.27.0: once a tx has been sent, the pending nonce can be scripted unreadable.
     if (args.block != #Latest and sentTxs.size() > 0) {
       switch (nonceRereadMode) {
@@ -432,6 +448,8 @@ persistent actor EvmRpcMock {
       return switch (simulationMode) {
         case (#ok) { #Consistent(#Ok("0x")) };
         case (#reverted) { #Consistent(#Err(revert)) };
+        case (#revertedUsed) { #Consistent(#Err(#JsonRpcError({ code = 3 : Int64; message = "execution reverted: FiatTokenV2: authorization is used or canceled" }))) };
+        case (#revertedSilent) { #Consistent(#Err(#JsonRpcError({ code = 3 : Int64; message = "execution reverted" }))) };
         case (#revertedInconsistent) {
           #Inconsistent([
             (#EthSepolia(#Sepolia), #Err(revert)),
@@ -489,6 +507,7 @@ persistent actor EvmRpcMock {
     switch (logsMode) {
       case (#none) { #Consistent(#Ok([])) };
       case (#cancelled) { #Consistent(#Ok([cancel])) };
+      case (#cancelledOther) { #Consistent(#Ok([log([CANCELED, authorizer, LOG_TX], 7, "0x")])) };
       case (#executed(v)) { #Consistent(#Ok([log([USED, authorizer, nonceTopic], 7, "0x"), log([TRANSFER, authorizer, payee], 8, word(v))])) };
       case (#error) { #Consistent(#Err(#ProviderError(#NoPermission))) };
       case (#inconsistent) { #Inconsistent([(#EthSepolia(#Sepolia), #Ok([])), (#EthSepolia(#Ankr), #Ok([cancel]))]) };
@@ -537,14 +556,5 @@ persistent actor EvmRpcMock {
       gasUsed = 80_000;
       cumulativeGasUsed = 80_000;
     };
-  };
-
-  /// Deterministic 32-byte (64-hex) placeholder hash. The caller only uses this as
-  /// an opaque handle to poll the receipt for; the mock answers any hash, so the
-  /// exact value is irrelevant — only its stability per send matters.
-  func mockTxHash(n : Nat) : Text {
-    var s = Nat.toText(n);
-    while (s.size() < 64) { s := "0" # s };
-    "0x" # s;
   };
 };

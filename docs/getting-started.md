@@ -142,7 +142,8 @@ const authNonce = crypto.getRandomValues(new Uint8Array(32));
 const validAfter = 0n;
 const validBefore = BigInt(Math.floor(Date.now() / 1000) + 300);
 const signature = await account.signTypedData({
-  domain: usdcDomain(chainId, req.token), // req.tokenName/tokenVersion override the defaults if set
+  // The token's own EIP-712 name and version: USDC is "USDC" on Base Sepolia, "USD Coin" on Base.
+  domain: usdcDomain(chainId, req.token, req.tokenName[0], req.tokenVersion[0]),
   types: TRANSFER_WITH_AUTHORIZATION_TYPES,
   primaryType: 'TransferWithAuthorization',
   message: {
@@ -194,7 +195,7 @@ Two practical notes:
 
 | Doc | Read it when |
 |-----|--------------|
-| [`security-model.md`](security-model.md) | **Before mainnet.** The library is not secure-by-default — four access-control checks live only in `example/main.mo`, and the controller key is the whole trust root. |
+| [`security-model.md`](security-model.md) | **Before mainnet.** The library is not secure-by-default — six checks live only in `example/main.mo`, and the controller key is the whole trust root. |
 | [`costs-and-rails.md`](costs-and-rails.md) | Choosing ICP vs EVM vs sessions per payment size; the cycle buffer an operator must hold. |
 | [`x402-compliance.md`](x402-compliance.md) | x402 v2 conformance of the EVM rail; the facilitator library functions, for a trusted caller, and `/discovery/resources`. |
 | [`upgrade-safety.md`](upgrade-safety.md) | Upgrading a live canister that embeds ic402's stable state (and holds funds). |
