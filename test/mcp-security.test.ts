@@ -307,12 +307,13 @@ describe('shouldFetchRootKey (I8)', () => {
 // not report it as a plain (retryable) error.
 describe('sendPaidRequest (possibly paid after send)', () => {
   const PUBLIC_LOOKUP = async () => [{ address: '93.184.216.34', family: 4 }];
+  // 20 ms in all, so that no test waits for a second send (test/mcp-guards.test.ts has those).
   const send = (fetchImpl: (url: string, init?: RequestInit) => Promise<Response>) =>
     sendPaidRequest(
       'https://pay.example/',
-      { 'X-Payment': 'h' },
+      { header: 'h', paidAmount: 5n, possiblyPaid: false },
       { localDev: false, lookupImpl: PUBLIC_LOOKUP, fetchImpl },
-      120_000,
+      20,
     );
 
   // Fails on: a time limit the server sets with no floor or ceiling, or one it can turn off.
@@ -328,7 +329,7 @@ describe('sendPaidRequest (possibly paid after send)', () => {
 
   // Fails on: sendPaidRequest letting the error escape (the caller then reported kind "unknown",
   // with no possibly-paid hint, for a timeout or an oversized paid body).
-  it('a network error, an abort or an oversized body comes back possiblyPaid', async () => {
+  it('a network error, an abort or an oversized body comes back as possibly paid', async () => {
     const outcomes = [
       await send(async () => {
         throw new Error('fetch failed');
@@ -340,7 +341,9 @@ describe('sendPaidRequest (possibly paid after send)', () => {
         async () => new Response('x', { status: 200, headers: { 'content-length': '999999999' } }),
       ),
     ];
-    for (const o of outcomes) expect(o.kind).toBe('possiblyPaid');
+    for (const o of outcomes) {
+      expect(o).toMatchObject({ status: 'error', error: { fundsMoved: true, retryable: false } });
+    }
   });
 
   it('passes the payment header and returns the response', async () => {
@@ -350,6 +353,6 @@ describe('sendPaidRequest (possibly paid after send)', () => {
       return new Response('content', { status: 200 });
     });
     expect(header).toBe('h');
-    expect(o).toEqual({ kind: 'response', status: 200, ok: true, body: 'content' });
+    expect(o).toEqual({ status: 'ok', code: 200, body: 'content', paidAmount: 5n });
   });
 });

@@ -534,10 +534,14 @@ describe('MCP server (index.ts over an in-memory transport)', () => {
     await import('../integrations/mcp/src/index');
     const mcp = new Client({ name: 'test', version: '0' });
     await mcp.connect(mine);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const call = async (name: string, args: Record<string, unknown> = {}): Promise<any> => {
+    const call = async (
+      name: string,
+      args: Record<string, unknown> = {},
       // Longer than the SDK's 60 s, as a client that calls fetch_x402 should be set.
-      const res = await mcp.callTool({ name, arguments: args }, undefined, { timeout: 600_000 });
+      timeout = 600_000,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ): Promise<any> => {
+      const res = await mcp.callTool({ name, arguments: args }, undefined, { timeout });
       const text = (res.content as Array<{ text: string }>)[0].text;
       try {
         return JSON.parse(text);
@@ -829,7 +833,11 @@ describe('MCP server (index.ts over an in-memory transport)', () => {
 
     const { proposal } = await call('fetch_x402', { url });
     expect(proposal).toMatchObject({ amount: '10000', asset: usdc.toLowerCase(), chain: 84532 });
-    const res = await pay(call, 'fetch_x402', { url });
+    vi.useFakeTimers(); // it sends the payment again after 5, 15 and 30 s
+    const paying = pay(call, 'fetch_x402', { url });
+    await vi.advanceTimersByTimeAsync(60_000);
+    const res = await paying;
+    vi.useRealTimers();
     expect(signX402Payment.mock.calls).toHaveLength(1);
     expect(signX402Payment.mock.calls[0].slice(0, 4)).toEqual([
       84532,
@@ -1088,5 +1096,243 @@ describe('MCP server (index.ts over an in-memory transport)', () => {
       );
       expect(res.check).toContain('Do not pay again');
     }
+  });
+
+  describe('fetch_x402 keeps a payment until its content is handed over', () => {
+    const SECOND = 1000;
+    const url = 'https://8.8.8.8/paid';
+    type Answer = { status: number; body?: unknown; after?: number };
+    const refused = { status: 402, body: { errorReason: 'invalid_transaction_state' } };
+    const content = { status: 200, body: 'the goods' };
+
+    /**
+     * A server and a seller on fake time. A request without a payment gets the challenge; each paid
+     * one the next of `answers`, `after` that many seconds. The last answer repeats.
+     */
+    async function shop(answers: Answer[]) {
+      const accepts = [84532, 8453].map((chain) => ({
+        network: `eip155:${chain}`,
+        payTo: '0x' + '22'.repeat(20),
+        asset:
+          chain === 8453
+            ? '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
+            : '0x036CbD53842c5426634e7929541eC2318f3dCF7e',
+        amount: '10000',
+        extra: { name: 'USDC', version: '2', ic402Nonce: 'c0ffee' },
+      }));
+      const probes: string[] = [];
+      const slow = { probe: 0 }; // seconds
+      const paid: Array<{ url: string; header: string }> = [];
+      vi.stubGlobal('fetch', async (to: string, init?: RequestInit) => {
+        const header = new Headers(init?.headers).get('X-Payment');
+        if (!header) {
+          probes.push(String(to));
+          if (slow.probe) await new Promise((r) => setTimeout(r, slow.probe * SECOND));
+          return new Response(JSON.stringify({ accepts }), { status: 402 });
+        }
+        paid.push({ url: String(to), header });
+        const { status, body = '', after = 0 } = answers.length > 1 ? answers.shift()! : answers[0];
+        if (after) {
+          await new Promise((answer, fail) => {
+            setTimeout(answer, after * SECOND);
+            init!.signal!.addEventListener('abort', () => fail(init!.signal!.reason));
+          });
+        }
+        return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
+      });
+      const sign = vi.fn(async () => ({
+        ok: {
+          header: btoa(JSON.stringify({ payload: { n: sign.mock.calls.length } })),
+          paidAmount: 10_000n,
+          authorization: {
+            from: '0x' + '11'.repeat(20),
+            to: '0x' + '22'.repeat(20),
+            value: 10_000n,
+            validBefore: BigInt(Math.floor(Date.now() / 1000) + 300),
+            nonce: '0x' + '44'.repeat(32),
+          },
+        },
+      }));
+      const { call } = await start(OPERATOR, {
+        [CANISTER]: canister({ signX402Payment: sign }),
+        [CKUSDC]: ledger(),
+      });
+      await call('configure');
+      const { confirmWith } = await call('fetch_x402', { url });
+      vi.useFakeTimers();
+      /** The result of a call, with the time it needs passing meanwhile. */
+      const result = async (pending: Promise<unknown>, seconds = 60) => {
+        const settled = pending.catch((e) => e);
+        await vi.advanceTimersByTimeAsync(seconds * SECOND);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        return settled as Promise<any>;
+      };
+      const confirmed = { ...confirmWith, confirm: true };
+      return {
+        call,
+        sign,
+        paid,
+        probes,
+        slow,
+        confirmed,
+        result,
+        buy: () => result(call('fetch_x402', confirmed)),
+        again: (args = {}) => result(call('fetch_x402', { url, ...args })),
+      };
+    }
+
+    // Fails on: a second call that probes, has a second payment signed, counts it, or asks a human
+    // about it; a payment reused for another URL or chain; one kept after its content was handed over.
+    it('and the next call sends that payment again', async () => {
+      for (const confirm of [false, true]) {
+        const s = await shop([...Array(4).fill({ status: 503 }), content]);
+        const lost = await s.buy();
+        expect(lost.error).toMatchObject({ fundsMoved: true, retryable: false });
+        expect(lost.authorization).toMatchObject({ chain: 84532, value: '10000' });
+        expect(lost.check).toContain('sends this same payment again');
+        expect(s.paid).toHaveLength(4); // at once and after 5, 15 and 30 s
+        expect(JSON.stringify(lost)).not.toContain(s.paid[0].header);
+
+        for (const other of [{ url: `${url}?page=2` }, { chainId: 8453 }]) {
+          expect((await s.again(other)).status).toBe('confirmation_required');
+        }
+        expect(s.paid).toHaveLength(4);
+        const probes = s.probes.length;
+        expect(await s.again({ confirm })).toEqual({
+          status: 'ok',
+          code: 200,
+          body: 'the goods',
+          paidAmount: '10000',
+        });
+        expect(s.probes).toHaveLength(probes);
+        expect(s.sign).toHaveBeenCalledOnce();
+        expect(new Set(s.paid.map((p) => `${p.url} ${p.header}`)).size).toBe(1);
+        expect(await reserved(s.call)).toBe('10000');
+
+        expect((await s.again()).status).toBe('confirmation_required');
+        vi.useRealTimers();
+      }
+    });
+
+    // The canister that sells knows a repeat by the server nonce it reads anywhere in the header.
+    // Fails on: the seller's requirement not echoed whole.
+    it('with the server nonce of the challenge in it', async () => {
+      const s = await shop([content]);
+      expect((await s.buy()).body).toBe('the goods');
+      expect(atob(s.paid[0].header)).toContain('"ic402Nonce":"c0ffee"');
+    });
+
+    // Fails on: content that arrives after the client's 60 s dropped with the cancelled call, or a
+    // call made while the first is still being answered sending or signing anything.
+    it('also when the client gave up before the content came', async () => {
+      const late = await shop([{ ...content, after: 70 }]);
+      const gaveUp = await late.result(late.call('fetch_x402', late.confirmed, 60 * SECOND), 80);
+      expect(String(gaveUp)).toContain('timed out');
+      expect((await late.again()).body).toBe('the goods');
+      expect(late.paid).toHaveLength(1);
+      expect((await late.again()).status).toBe('confirmation_required');
+      vi.useRealTimers();
+
+      const during = await shop([{ ...content, after: 70 }]);
+      await during.result(during.call('fetch_x402', during.confirmed, 60 * SECOND), 61);
+      expect((await during.again()).body).toBe('the goods');
+      expect(during.paid).toHaveLength(1);
+      expect(during.sign).toHaveBeenCalledOnce();
+      expect((await during.again()).status).toBe('confirmation_required');
+    });
+
+    // Fails on: two payments signed for one URL by calls made together (only one could be kept).
+    it('and has one payment at a time signed for a URL', async () => {
+      const s = await shop([content]);
+      const [one, two] = await Promise.all([s.buy(), s.buy()]);
+      expect(s.sign).toHaveBeenCalledOnce();
+      expect(one.body).toBe('the goods');
+      expect(two.error.message).toContain('Nothing was signed for this one');
+      expect(await reserved(s.call)).toBe('10000');
+      vi.useRealTimers();
+
+      // Signed while the other call was still probing.
+      const t = await shop([{ status: 500 }, content]);
+      t.slow.probe = 10;
+      const slow = t.call('fetch_x402', t.confirmed);
+      await vi.advanceTimersByTimeAsync(SECOND);
+      t.slow.probe = 0;
+      expect((await t.result(t.call('fetch_x402', t.confirmed), 1)).error.kind).toBe('http_error');
+      expect((await t.result(slow, 10)).body).toBe('the goods');
+      expect(t.sign).toHaveBeenCalledOnce();
+    });
+
+    // Fails on: a payment forgotten at a refusal while it can still be charged (a new one could then
+    // be paid beside it), or kept after both.
+    it('until it is refused and has expired', async () => {
+      const s = await shop([refused]);
+      const first = await s.buy(); // takes 60 s of the 300 s
+      expect(first.error.fundsMoved).toBeUndefined();
+      expect(first.check).toContain('sends this same payment again');
+      expect((await s.again({ confirm: true })).error.message).toContain('invalid_transaction');
+      expect(s.paid).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(200 * SECOND);
+
+      const last = await s.again();
+      expect(s.paid).toHaveLength(3);
+      expect(last.check).toContain('asks for a new payment');
+      expect(last.authorization).toBeDefined();
+      expect((await s.again()).status).toBe('confirmation_required');
+      expect(s.paid).toHaveLength(3);
+      expect(s.sign).toHaveBeenCalledOnce();
+    });
+
+    // Fails on: every 402 read as a refusal. These two ask for the same payment again.
+    it('but not ended by a pending or a retry answer after it expired', async () => {
+      for (const errorReason of ['settlement_pending', 'settlement_retry']) {
+        const s = await shop([{ status: 402, body: { errorReason } }]);
+        await s.buy();
+        await vi.advanceTimersByTimeAsync(300 * SECOND);
+        const probes = s.probes.length;
+        for (let i = 0; i < 2; i++) {
+          expect((await s.again()).check).toContain('sends this same payment again');
+        }
+        expect(s.probes).toHaveLength(probes);
+        vi.useRealTimers();
+      }
+    });
+
+    // Fails on: what the first call could not tell forgotten by the next. "Already used" is what a
+    // payment hears that the seller charged and does not know as a repeat.
+    it('and stays possibly paid when a later call is refused', async () => {
+      const s = await shop([...Array(4).fill({ status: 503 }), refused]);
+      await s.buy();
+      const { error } = await s.again();
+      expect(error).toMatchObject({ kind: 'settlement_failed', fundsMoved: true });
+      expect(error.message).toContain('may have been charged');
+    });
+
+    // Fails on: expiry alone ending it (the seller may have charged it and still hand over the
+    // content), or a payment without a verdict kept for good.
+    it('or for an hour without a verdict', async () => {
+      const s = await shop([{ status: 500 }]);
+      await s.buy();
+      await vi.advanceTimersByTimeAsync(3_300 * SECOND);
+      for (const sends of [2, 3]) {
+        expect((await s.again()).error.fundsMoved).toBe(true);
+        expect(s.paid).toHaveLength(sends);
+      }
+      await vi.advanceTimersByTimeAsync(130 * SECOND);
+      expect((await s.again()).status).toBe('confirmation_required');
+      expect(s.paid).toHaveLength(3);
+    });
+
+    // Fails on: no bound, or one that forgets a payment to make room.
+    it('and signs no more once 100 are open', async () => {
+      const s = await shop([{ status: 500 }]);
+      const buy = (n: number) =>
+        s.result(s.call('fetch_x402', { ...s.confirmed, url: `${url}/${n}` }), 0);
+      for (let n = 0; n < 100; n++) expect((await buy(n)).error.kind).toBe('http_error');
+      expect((await buy(100)).error.message).toContain('Nothing was signed');
+      expect(s.sign).toHaveBeenCalledTimes(100);
+      expect(await reserved(s.call)).toBe('1000000');
+      expect((await buy(0)).error.kind).toBe('http_error');
+      expect(s.sign).toHaveBeenCalledTimes(100);
+    });
   });
 });

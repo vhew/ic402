@@ -8,8 +8,8 @@ import { Ed25519KeyIdentity } from '@icp-sdk/core/identity';
 import {
   Ic402Client,
   Ic402Error,
-  settlementError402,
-  paidRequestError,
+  isSettlementPendingBody,
+  isSettlementRetryBody,
   classifyNetworkError,
   findPaymentOption,
   applyVerbatimAccepted,
@@ -22,6 +22,8 @@ import type {
   PaymentReceipt,
   SignedAuthorization,
   VoucherSigner,
+  X402Payment,
+  X402PaymentResult,
 } from '@ic402/client';
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
@@ -150,6 +152,75 @@ function spendGuard(amountAtomic: bigint, opts: { commit?: boolean } = {}): void
 function refundSpend(amountAtomic: bigint): void {
   sessionSpentAtomic -= amountAtomic;
   if (sessionSpentAtomic < 0n) sessionSpentAtomic = 0n;
+}
+
+/**
+ * A payment fetch_x402 signed and has no content for yet. MCP clients often give up on a call after
+ * 60 s, and a settle can take longer: the next call then sends this payment again (collectPayment)
+ * instead of having a second one signed.
+ */
+interface OpenPayment {
+  url: string;
+  payment: X402Payment;
+  signedAt: number;
+  timeoutMs: number;
+  /** What was signed, and how to find out whether it was used. */
+  authorization: unknown;
+  check: string;
+  /** The sending under way: calls made meanwhile share it. */
+  sending?: Promise<X402PaymentResult>;
+  /** Content that came after the client had given up on the call. */
+  content?: Extract<X402PaymentResult, { status: 'ok' }>;
+}
+
+/** By signing canister, URL and chain. In memory only: a restart forgets them. */
+const openPayments = new Map<string, OpenPayment>();
+/** The keys of openPayments whose payment is being signed: one at a time, or one of two is lost. */
+const signingPayments = new Set<string>();
+/** An ic402 canister hands over what a payment bought for an hour (Gateway.settledReceipt). */
+const OPEN_PAYMENT_MS = 3_600_000;
+const MAX_OPEN_PAYMENTS = 100;
+
+function openPayment(key: string): OpenPayment | undefined {
+  for (const [k, { signedAt }] of openPayments) {
+    if (Date.now() - signedAt > OPEN_PAYMENT_MS) openPayments.delete(k);
+  }
+  return openPayments.get(key);
+}
+
+/** Send an open payment (again) and report what came of it. `caller` is aborted once nobody waits. */
+async function collectPayment(key: string, open: OpenPayment, caller: AbortSignal) {
+  if (!open.content) {
+    open.sending ??= sendPaidRequest(open.url, open.payment, ssrfOpts(), open.timeoutMs).finally(
+      () => (open.sending = undefined),
+    );
+    const result = await open.sending;
+    if (result.status === 'error') {
+      const { error, payment = open.payment } = result;
+      open.payment = payment;
+      // Only a refusal of a payment that can no longer be charged ends it. A new one then takes a new
+      // proposal and a new confirmation.
+      const answer = (error.detail as { body?: string } | undefined)?.body;
+      const refused =
+        error.kind === 'settlement_failed' &&
+        !isSettlementPendingBody(answer ?? '') &&
+        !isSettlementRetryBody(answer ?? '');
+      const lapsed = Date.now() / 1000 > Number(payment.validBefore ?? Infinity);
+      if (refused && lapsed) openPayments.delete(key);
+      const next =
+        refused && lapsed
+          ? 'It has expired, so the next call to fetch_x402 asks for a new payment.'
+          : 'Calling fetch_x402 again with this url and chainId sends this same payment again: nothing new is signed or counted, and no confirmation is needed.';
+      return errorResult(error, {
+        authorization: open.authorization,
+        check: `${open.check} ${next}`,
+      });
+    }
+    open.content = result;
+  }
+  // A cancelled call's result goes nowhere: keep the content for the next call.
+  if (!caller.aborted) openPayments.delete(key);
+  return textResult(serialize(open.content));
 }
 
 /** 2.22.0 (I8/D3): a tool's per-call canisterId override must name the configured canister. */
@@ -1299,6 +1370,9 @@ server.tool(
     'Only USDC on the supported chains is paid. A seller may settle on chain before it answers, so a ' +
     'paid call can take up to 5 minutes; if it fails after the payment was sent, the result carries ' +
     'the signed authorization and how to check whether it was used: never pay again before that. ' +
+    'After such a failure, or when your client gave up waiting, call it again with the same url and ' +
+    'chainId: for up to an hour that sends the SAME payment again, signs nothing new and needs no ' +
+    'confirmation. ' +
     'The URL and every redirect hop are SSRF-validated.',
   {
     url: z
@@ -1343,7 +1417,7 @@ server.tool(
       .optional()
       .describe('confirm:true only: the proposal chain exactly as returned.'),
   },
-  async ({ url, chainId, canisterId, confirm, amount, recipient, asset, chain }) => {
+  async ({ url, chainId, canisterId, confirm, amount, recipient, asset, chain }, { signal }) => {
     requireClient();
     requireAgent();
     const cid = targetCanister(canisterId);
@@ -1353,11 +1427,19 @@ server.tool(
     let target: URL;
     try {
       target = validateFetchUrl(url, ssrfOpts());
-      await assertResolvedHostIsPublic(target.hostname, ssrfOpts());
     } catch (e) {
       return errorResult(e);
     }
     const safeUrl = target.toString();
+    // Before anything that can fail or sign: a payment already out for this URL goes first.
+    const key = JSON.stringify([cid, safeUrl, chainId]);
+    const earlier = openPayment(key);
+    if (earlier) return collectPayment(key, earlier, signal);
+    try {
+      await assertResolvedHostIsPublic(target.hostname, ssrfOpts());
+    } catch (e) {
+      return errorResult(e);
+    }
 
     try {
       // 1. Probe (client-side HTTP, with 15s timeout). 2.22.0 (I11): through probeChallenge —
@@ -1407,6 +1489,22 @@ server.tool(
         if (mismatch) return errorResult(new Ic402Error('no_match', mismatch));
       }
 
+      // Signed by another call during the probe above.
+      const meanwhile = openPayment(key);
+      if (meanwhile) return collectPayment(key, meanwhile, signal);
+      if (signingPayments.has(key)) {
+        throw new Ic402Error(
+          'config_error',
+          'Another call is having a payment for this URL signed. Nothing was signed for this one. Call fetch_x402 again: it sends that same payment.',
+        );
+      }
+      if (confirm && openPayments.size >= MAX_OPEN_PAYMENTS) {
+        throw new Ic402Error(
+          'config_error',
+          `${MAX_OPEN_PAYMENTS} payments signed in the last hour have no answer yet, and forgetting one could pay for it twice. Collect them with fetch_x402, or wait. Nothing was signed.`,
+        );
+      }
+
       // C2 + H13: cap + confirmation gate BEFORE signing. The canister signs
       // from its own EVM address, so an attacker-chosen recipient/amount must
       // be capped and explicitly confirmed by the human.
@@ -1431,14 +1529,20 @@ server.tool(
 
       // 2. Sign via canister (direct actor call)
       const actor = actorFactory(cid);
-      const signResult = (await actor.signX402Payment(
-        optionChainId,
-        opt.asset,
-        opt.recipient,
-        opt.amount,
-        opt.tokenName,
-        opt.tokenVersion,
-      )) as Record<string, unknown>;
+      signingPayments.add(key);
+      let signResult: Record<string, unknown>;
+      try {
+        signResult = (await actor.signX402Payment(
+          optionChainId,
+          opt.asset,
+          opt.recipient,
+          opt.amount,
+          opt.tokenName,
+          opt.tokenVersion,
+        )) as Record<string, unknown>;
+      } finally {
+        signingPayments.delete(key);
+      }
       if (!signResult || 'err' in signResult) {
         // SEC-0: signing failed after the reservation — release it.
         refundSpend(opt.amount);
@@ -1449,24 +1553,27 @@ server.tool(
       const signed = signResult.ok as SignedAuthorization;
       // Echo the external server's advertised requirement VERBATIM as the v2 `accepted` (the
       // canister reconstructs it; this makes a strict facilitator's accepted check pass). The
-      // `accepted` is not EIP-712-signed, so rewriting it is safe.
+      // `accepted` is not EIP-712-signed, so rewriting it is safe. It also carries an ic402 seller's
+      // server nonce (`extra.ic402Nonce`), without which that seller does not recognise a repeat.
       const headerToSend = applyVerbatimAccepted(signed.header, opt.rawRequirement);
 
       // SEC-0: the spend was reserved against the cumulative cap at confirm time (the reservation
       // is kept now that signing succeeded — a later retry failure does not un-count the payment,
       // matching the prior commit-after-sign semantics).
 
-      // 3. Retry with payment header (client-side HTTP, time limit, capped body). 2.22.0: a failure
-      // from here on is possibly paid (fundsMoved, not retryable) — a retry signs a second payment.
-      const paid = await sendPaidRequest(
-        safeUrl,
-        { 'X-Payment': headerToSend, 'Payment-Signature': headerToSend },
-        ssrfOpts(),
-        paidRequestTimeoutMs(opt.rawRequirement),
-      );
-      // What was signed, so that whoever gets the error can find out whether it was used.
+      // 3. Send it (client-side HTTP, time limit, capped body), and keep it until its content is
+      // handed over: whatever happens from here on, the seller may have charged it.
       const { from, to, value, nonce, validBefore } = signed.authorization ?? {};
-      const sent = {
+      const open: OpenPayment = {
+        url: safeUrl,
+        payment: {
+          header: headerToSend,
+          paidAmount: signed.paidAmount,
+          validBefore,
+          possiblyPaid: false,
+        },
+        signedAt: Date.now(),
+        timeoutMs: paidRequestTimeoutMs(opt.rawRequirement),
         authorization: serialize({
           chain: optionChainId,
           asset: opt.asset,
@@ -1482,38 +1589,8 @@ server.tool(
           `the payment was used, and a block explorer shows it as a token transfer from ${from} to ` +
           `${to}. While it answers false, the payment can still go through until unix time ${validBefore}.`,
       };
-      if (paid.kind === 'possiblyPaid') return errorResult(paidRequestError(paid.error), sent);
-      const body = paid.body;
-
-      if (paid.ok) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify(
-                {
-                  status: 'ok',
-                  code: paid.status,
-                  body,
-                  paidAmount: serialize(signed.paidAmount),
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-      if (paid.status === 402) {
-        // 2.20.0: a `settlement_pending` 402 (outcome unknown) becomes an error with
-        // fundsMoved = true, which errorResult shows the agent: do not pay again.
-        return errorResult(settlementError402(body, validBefore), sent);
-      }
-      // 2.22.0: any other status after paying gives no verdict on the payment: possibly paid.
-      return errorResult(
-        new Ic402Error('http_error', `HTTP ${paid.status}: ${body.slice(0, 200)}`, undefined, true),
-        sent,
-      );
+      openPayments.set(key, open);
+      return await collectPayment(key, open, signal);
     } catch (e) {
       return errorResult(e);
     }
