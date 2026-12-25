@@ -7,7 +7,7 @@ name: Release
 # version already on a registry is skipped, so "Re-run failed jobs" on the tag's run is safe. There
 # is no manual trigger: from a branch it would publish code that no tag names.
 #
-# One credential per job, and no job that holds one installs or runs a dependency:
+# One credential per job, and only the mops job runs third-party code beside its credential:
 #   guard           reads GitHub: the tag, the versions, master and CI must agree
 #   build           nothing: tests, builds, packs, and proves the pair installs (release-build.yml)
 #   github-release  contents: write
