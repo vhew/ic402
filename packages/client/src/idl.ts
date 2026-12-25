@@ -1,5 +1,6 @@
 /// Candid IDL factory for ic402 example canister.
 /// Embedded following engramx pattern — no .did file dependency.
+/// scripts/check-idl-did.mjs holds it to example/example.did in CI.
 import { IDL } from '@icp-sdk/core/candid';
 
 const PaymentRequirement = IDL.Record({
@@ -312,7 +313,11 @@ const SchnorrSignResult = IDL.Variant({ ok: IDL.Vec(IDL.Nat8), err: IDL.Text });
 const ServiceType = IDL.Variant({ Sync: IDL.Null, Async: IDL.Null });
 const PricingScheme = IDL.Variant({ Exact: IDL.Nat, Upto: IDL.Nat, Session: IDL.Null });
 const VerificationMethod = IDL.Variant({
-  ZkGroth16: IDL.Record({ verificationKey: IDL.Vec(IDL.Nat8), verifierCanister: IDL.Principal }),
+  ZkGroth16: IDL.Record({
+    verificationKey: IDL.Vec(IDL.Nat8),
+    verifierCanister: IDL.Principal,
+    bindResult: IDL.Bool,
+  }),
   HashMatch: IDL.Null,
   BuyerConfirm: IDL.Record({ disputeWindowSeconds: IDL.Nat }),
   AutoSettle: IDL.Null,
@@ -346,6 +351,15 @@ const JobStatusVariant = IDL.Variant({
   Refunded: IDL.Null,
 });
 
+// The on-chain transfer a job waits on while it is #Settling.
+const ParkedTx = IDL.Record({
+  chainId: IDL.Nat,
+  leg: IDL.Variant({ Refund: IDL.Null, Settle: IDL.Null, UptoRemainder: IDL.Null }),
+  parkedAt: IDL.Int,
+  token: IDL.Text,
+  txHash: IDL.Text,
+});
+
 const JobRecord = IDL.Record({
   id: IDL.Text,
   serviceId: IDL.Text,
@@ -362,6 +376,7 @@ const JobRecord = IDL.Record({
   expiresAt: IDL.Int,
   completedAt: IDL.Opt(IDL.Int),
   deliveryCallback: IDL.Opt(IDL.Text),
+  parkedTx: IDL.Opt(ParkedTx),
 });
 
 export const exampleIdlFactory = () =>
@@ -373,7 +388,9 @@ export const exampleIdlFactory = () =>
     openSession: IDL.Func([SessionConfig, PaymentSignature], [OpenSessionResult], []),
     sessionQuery: IDL.Func([Voucher, IDL.Text], [SessionQueryResult], []),
     endSession: IDL.Func([IDL.Text], [PaymentResult], []),
-    // Pattern 1: In-canister content (ContentStore)
+    // The payer takes back what a close whose refund failed left in escrow (capped at what is owed).
+    recoverEscrow: IDL.Func([IDL.Text, IDL.Nat], [IDL.Variant({ ok: IDL.Nat, err: IDL.Text })], []),
+    // In-canister content (ContentStore)
     uploadContent: IDL.Func([IDL.Text, IDL.Text, IDL.Vec(IDL.Nat8)], [ContentStoreResult], []),
     uploadContentInit: IDL.Func([IDL.Text, IDL.Text, IDL.Nat, IDL.Nat], [ContentStoreResult], []),
     uploadContentChunk: IDL.Func([IDL.Text, IDL.Nat, IDL.Vec(IDL.Nat8)], [ContentStoreResult], []),
@@ -381,10 +398,6 @@ export const exampleIdlFactory = () =>
     listContent: IDL.Func([], [IDL.Vec(ContentEntry)], ['query']),
     getContent: IDL.Func([IDL.Text, IDL.Opt(PaymentSignature)], [GetContentResult], []),
     getChunk: IDL.Func([AccessGrant, IDL.Nat], [IDL.Opt(IDL.Vec(IDL.Nat8))], ['query']),
-    // Pattern 2: Asset canister
-    getAssetContent: IDL.Func([IDL.Text, IDL.Opt(PaymentSignature)], [GetContentResult], []),
-    // Pattern 3: External (S3/IPFS/Arweave)
-    getExternalContent: IDL.Func([IDL.Text, IDL.Opt(PaymentSignature)], [GetContentResult], []),
     // Identity (ERC-8004)
     getAgentCard: IDL.Func([], [AgentCard], ['query']),
     getAgentId: IDL.Func([], [IDL.Opt(IDL.Nat)], ['query']),
@@ -565,6 +578,20 @@ export const exampleIdlFactory = () =>
     ),
     confirmJob: IDL.Func([IDL.Text], [IDL.Variant({ ok: IDL.Null, err: IDL.Text })], []),
     disputeJob: IDL.Func([IDL.Text, IDL.Text], [IDL.Variant({ ok: IDL.Null, err: IDL.Text })], []),
+    // A buyer who paid on an EVM chain signs buyerActionMessage; anyone may relay the signature.
+    buyerActionMessage: IDL.Func([IDL.Text, IDL.Text], [IDL.Text], ['query']),
+    confirmJobEvm: IDL.Func(
+      [IDL.Text, IDL.Vec(IDL.Nat8)],
+      [IDL.Variant({ ok: IDL.Null, err: IDL.Text })],
+      [],
+    ),
+    disputeJobEvm: IDL.Func(
+      [IDL.Text, IDL.Vec(IDL.Nat8), IDL.Text],
+      [IDL.Variant({ ok: IDL.Null, err: IDL.Text })],
+      [],
+    ),
+    // Where the calling operator is paid for jobs bought on an EVM chain.
+    setEvmPayout: IDL.Func([IDL.Text], [IDL.Variant({ ok: IDL.Null, err: IDL.Text })], []),
     getJobStatus: IDL.Func([IDL.Text], [IDL.Opt(JobStatusVariant)], ['query']),
     getJob: IDL.Func([IDL.Text], [IDL.Opt(JobRecord)], ['query']),
     getJobResult: IDL.Func([IDL.Text], [IDL.Opt(IDL.Vec(IDL.Nat8))], ['query']),
