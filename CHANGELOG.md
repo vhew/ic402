@@ -1,6 +1,9 @@
 # Changelog
 
-## v2.33.0 — 2026-12-25
+## v2.33.1 — 2026-12-25
+
+The v2.33.0 tag was never published: its release job stopped before the first upload. v2.33.1 is the same
+code with that job fixed.
 
 **Security release. Upgrade the canister and the MCP server, in any order.** It fixes the problems from
 our audit of 2.30.0 that needed a design decision: an EVM session could be opened and closed for free at
@@ -40,7 +43,7 @@ change.
   job payout and job refund, the library now reads the canister's own change history from the management
   canister (about 6M cycles). When that shows a loaded snapshot, those payouts stop until a controller has
   closed what was already paid and calls `resumePayouts`. ICP session closes go on, since each pays only
-  from its own escrow account. It needs 2.33.0 or later in the snapshot itself, and does not cover a
+  from its own escrow account. It needs 2.33.1 or later in the snapshot itself, and does not cover a
   reinstall with an old copy of the state.
 - **An operator could deliver a job after its expiry,** while its buyer was already due a refund.
 - **One provider could price a transaction.** When the EVM RPC providers disagree on the base fee, the
