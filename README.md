@@ -15,7 +15,7 @@ mops add ic402
 ```
 
 ```motoko
-import Ic402 "mo:ic402";
+import Ic402 "mo:ic402/ic402/lib";
 import Principal "mo:base/Principal";
 
 persistent actor MyService {
