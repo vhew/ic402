@@ -361,8 +361,11 @@ module {
         }, {
           // The third provider, so 2-of-3 consensus tolerates one provider being down, as on the
           // testnets below. It was avax.meowrpc.com, whose host stopped resolving: that left this
-          // chain on two providers that both had to answer and agree. Same vendor as Fuji's third.
-          url = "https://avalanche.drpc.org";
+          // chain on two providers that both had to answer and agree. Not drpc.org, as on Fuji:
+          // its free plan refuses an eth_getLogs over more than 100 blocks, api.avax.network does
+          // too, and the authorization read asks for 500 (EvmSender.AUTHORIZATION_LOG_WINDOW_BLOCKS),
+          // so two providers could never agree on it.
+          url = "https://avalanche-mainnet.gateway.tenderly.co";
           headers = null;
         }];
       });

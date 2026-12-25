@@ -208,13 +208,20 @@ a `#pending`/`#reverted`/RPC-`#err` outbound leg now parks the job in `#Settling
 - [x] **Avalanche mainnet's third provider had stopped resolving — FIXED (unreleased, 2026-12).**
   `avax.meowrpc.com` no longer resolves (probed 2026-12-24; DefiLlama/chainlist#3249 reported it in
   2026-10), which left chain 43114 on two providers that both had to answer and agree, the state
-  the entry above removed from the testnets. Replaced with `avalanche.drpc.org`, the vendor of
-  Fuji's third provider. On the day of the change the three providers returned identical JSON
-  for a recent block, two receipts, a nonce and a fee history; consensus through the EVM RPC
-  canister on mainnet was not exercised. The table is static, so the fix reaches a canister only
+  the entry above removed from the testnets. Replaced with
+  `avalanche-mainnet.gateway.tenderly.co`. Compared directly on 2026-12-25, it agreed with
+  PublicNode on every receipt and block field the library's types carry (11 receipts, 5 blocks),
+  and on a nonce, a fee history and a 500-block log read; consensus through the EVM RPC canister
+  on mainnet was not exercised. The table is static, so the fix reaches a canister only
   with a release and an upgrade. `test/evmrail.test.mo` pins both Avalanche lists, and
   `scripts/probe-evm-rpc-providers.sh` asks every endpoint in the table for its chain id; run it
   before a release, since no CI job contacts them.
+- [ ] **The 500-block log read on Avalanche has no margin — OPEN (low).** After a reverted transfer
+  the library reads the authorization's events over 500 blocks. `api.avax.network`,
+  `api.avax-test.network` and every `drpc.org` endpoint refuse more than 100 blocks (probed
+  2026-12-25). On Avalanche mainnet two of three providers answer it, so both must; on Fuji and
+  Base Sepolia only one does, so it always ends as unknown there. Unknown is the cautious answer: the payment is reported as
+  possibly arrived. The probe script prints which providers refuse the range.
 - [ ] **Base, Optimism and Arbitrum mainnet: the EVM RPC canister's defaults — WAITING ON UPSTREAM.**
   ic402 asks for the canister's default providers on those chains (3 queried, 2 must agree). On
   evm_rpc v2.9.0 the fixed default order for the three L2s starts with LlamaRPC, which returns

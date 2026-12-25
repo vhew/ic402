@@ -9,14 +9,15 @@
   DefiLlama/chainlist#3249 reported it in 2026-10). ic402 queries all three providers and needs
   two to agree, so with one gone every Avalanche mainnet read and send needed both remaining
   providers to answer and agree: one of them failing parked the payment (it failed closed; no
-  funds were at risk). The third provider is now `https://avalanche.drpc.org`, the vendor of
-  Fuji's third provider.
+  funds were at risk). The third provider is now `https://avalanche-mainnet.gateway.tenderly.co`.
   - **A library source change, one string.** No type, Candid or stored-state change. The
     provider table is static, so a canister gets the fix when it is upgraded to a build with
     this version.
-  - On the day of the change the three providers returned identical JSON for a recent block, two
-    receipts, a nonce and a fee history. Consensus through the EVM RPC canister on mainnet was
-    not exercised.
+  - Compared directly, it agrees with PublicNode on every receipt and block field the library's
+    types carry, and on a nonce, a fee history and a 500-block log read. That log read is why it
+    is not `avalanche.drpc.org`: the free dRPC endpoints and `api.avax.network` refuse more than
+    100 blocks, so two providers could never have agreed on it. Consensus through the EVM RPC
+    canister on mainnet was not exercised.
   - A test pins both Avalanche lists, and `scripts/probe-evm-rpc-providers.sh`, in the
     pre-release checklist, asks every provider in the table for its chain id. Nothing contacted
     them before.

@@ -722,7 +722,7 @@ await suite("2.23.1: the EVM-RPC consensus config names a total for default prov
       services = [
         api("https://api.avax.network/ext/bc/C/rpc"),
         api("https://avalanche-c-chain-rpc.publicnode.com"),
-        api("https://avalanche.drpc.org"),
+        api("https://avalanche-mainnet.gateway.tenderly.co"),
       ];
     });
     let fuji : ?EvmRpc.RpcServices = ?#Custom({
