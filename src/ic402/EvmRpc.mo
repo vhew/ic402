@@ -359,7 +359,10 @@ module {
           url = "https://avalanche-c-chain-rpc.publicnode.com";
           headers = null;
         }, {
-          url = "https://avax.meowrpc.com";
+          // The third provider, so 2-of-3 consensus tolerates one provider being down, as on the
+          // testnets below. It was avax.meowrpc.com, whose host stopped resolving: that left this
+          // chain on two providers that both had to answer and agree. Same vendor as Fuji's third.
+          url = "https://avalanche.drpc.org";
           headers = null;
         }];
       });

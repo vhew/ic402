@@ -709,6 +709,33 @@ await suite("2.23.1: the EVM-RPC consensus config names a total for default prov
     assert threshold(EvmRpc.consensusConfig(#BaseMainnet(?[#Ankr]))) == ?{ total = null; min = 2 };
     assert EvmRpc.rpcServices(8453) == ?#BaseMainnet(null); // what the sender passes for Base
   });
+
+  await test("Avalanche: three providers on mainnet and on Fuji, pinned", func() : async () {
+    // The provider table is static and compiled into every consumer, and nothing in CI contacts
+    // these endpoints: the third mainnet provider had stopped resolving and nobody saw it. This
+    // pins both lists so that an edit is deliberate; scripts/probe-evm-rpc-providers.sh asks each
+    // endpoint for its chain id before a release.
+    // Mutation: any URL changed, or a list cut to two (2-of-2: one provider down parks the chain).
+    let api = func(url : Text) : EvmRpc.RpcApi { { url; headers = null } };
+    let mainnet : ?EvmRpc.RpcServices = ?#Custom({
+      chainId = 43114 : Nat64;
+      services = [
+        api("https://api.avax.network/ext/bc/C/rpc"),
+        api("https://avalanche-c-chain-rpc.publicnode.com"),
+        api("https://avalanche.drpc.org"),
+      ];
+    });
+    let fuji : ?EvmRpc.RpcServices = ?#Custom({
+      chainId = 43113 : Nat64;
+      services = [
+        api("https://api.avax-test.network/ext/bc/C/rpc"),
+        api("https://avalanche-fuji-c-chain-rpc.publicnode.com"),
+        api("https://avalanche-fuji.drpc.org"),
+      ];
+    });
+    assert EvmRpc.rpcServices(43114) == mainnet;
+    assert EvmRpc.rpcServices(43113) == fuji;
+  });
 });
 
 await suite("2.23.2: a chain the canister cannot pay gas on", func() : async () {

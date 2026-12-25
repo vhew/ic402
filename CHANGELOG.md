@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Avalanche mainnet: the third RPC provider had stopped resolving.** `EvmRpc.rpcServices(43114)`
+  listed `https://avax.meowrpc.com`, whose host no longer resolves (probed 2026-12-24;
+  DefiLlama/chainlist#3249 reported it in 2026-10). ic402 queries all three providers and needs
+  two to agree, so with one gone every Avalanche mainnet read and send needed both remaining
+  providers to answer and agree: one of them failing parked the payment (it failed closed; no
+  funds were at risk). The third provider is now `https://avalanche.drpc.org`, the vendor of
+  Fuji's third provider.
+  - **A library source change, one string.** No type, Candid or stored-state change. The
+    provider table is static, so a canister gets the fix when it is upgraded to a build with
+    this version.
+  - On the day of the change the three providers returned identical JSON for a recent block, two
+    receipts, a nonce and a fee history. Consensus through the EVM RPC canister on mainnet was
+    not exercised.
+  - A test pins both Avalanche lists, and `scripts/probe-evm-rpc-providers.sh`, in the
+    pre-release checklist, asks every provider in the table for its chain id. Nothing contacted
+    them before.
+
 ## v2.30.0 — 2026-12-04
 
 Minor. Two additions, requested by EngramX: the cycle floor can be judged on a balance the caller
