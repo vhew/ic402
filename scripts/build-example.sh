@@ -7,7 +7,8 @@ set -euo pipefail
 # Compiles example/main.mo with moc, then runs `wasm-opt -O` to coalesce locals.
 # This is REQUIRED, not cosmetic: moc unrolls SHA-256 (mo:sha2) into ~2081 locals
 # in one function, over the IC's 2000-per-function install limit (IC0505); the
-# optimize pass drops it to <150. Finally it asserts headroom via
+# optimize pass drops it to <150. The inlining cap below keeps the start function
+# under the IC's complexity limit. Finally it asserts headroom on both via
 # check-wasm-locals.js so a regression fails the build instead of the install.
 #
 # Used by scripts/setup.sh (then `icp canister install --wasm <out>`) and by CI
@@ -63,19 +64,26 @@ echo "  wasm-opt -O -> $OUT" >&2
 # file, so acceptance is not something to rely on and can differ between replica versions. The
 # classic encoding is read everywhere, so the build keeps it; check-wasm-locals.js below fails the
 # build if the import section is anything else.
-"$WASM_OPT" -O --all-features --disable-compact-imports "$RAW" -o "$OUT"
+#
+# --one-caller-inline-max-function-size: by default `-O` inlines every function that has one caller,
+# whatever its size. The actor's init code is such a chain, so all of it ended up in the module's
+# start function: 240 kB in v2.33.1, 245 kB with the code of v2.34.0, which the IC refuses at
+# install ("function … with complexity 1017357 which exceeds the maximum complexity 1000000").
+# With the cap the largest function is about 25 kB, and the module is no bigger.
+INLINE_CAP=(--one-caller-inline-max-function-size=2000)
+"$WASM_OPT" -O "${INLINE_CAP[@]}" --all-features --disable-compact-imports "$RAW" -o "$OUT"
 # The self-test below optimizes the raw module a second time; its trap removes the directory.
 [ "$SELF_TEST" = 1 ] || rm -f "$RAW"
 
-# Guardrail: fail loudly if any function still exceeds the locals budget, or if the import
-# section is not in the classic encoding.
+# Guardrail: fail loudly if any function still exceeds the locals budget or the size budget, or if
+# the import section is not in the classic encoding.
 node scripts/check-wasm-locals.js "$OUT" "$LOCALS_BUDGET"
 
 if [ "$SELF_TEST" = 1 ]; then
   # The guardrail must refuse what it exists to refuse, on this exact moc and binaryen.
   # 1. The same module optimized WITHOUT --disable-compact-imports: refused for its imports.
   BAD="$SELF_TEST_DIR/compact-imports.wasm"
-  "$WASM_OPT" -O --all-features "$RAW" -o "$BAD"
+  "$WASM_OPT" -O "${INLINE_CAP[@]}" --all-features "$RAW" -o "$BAD"
   if msg="$(node scripts/check-wasm-locals.js "$BAD" "$LOCALS_BUDGET" 2>&1)"; then
     echo "✗ self-test: a module with compact imports PASSED the check" >&2
     exit 1
@@ -95,7 +103,19 @@ if [ "$SELF_TEST" = 1 ]; then
     *) echo "✗ self-test: the budget-1 run failed for another reason:" >&2
        echo "$msg" >&2; exit 1 ;;
   esac
-  echo "✓ self-test passed: the check refuses compact imports and an over-budget function." >&2
+  # 3. The same module optimized WITHOUT the inlining cap: refused for its start function's size.
+  BIG="$SELF_TEST_DIR/uncapped.wasm"
+  "$WASM_OPT" -O --all-features --disable-compact-imports "$RAW" -o "$BIG"
+  if msg="$(node scripts/check-wasm-locals.js "$BIG" "$LOCALS_BUDGET" 2>&1)"; then
+    echo "✗ self-test: a module with an oversized function PASSED the check" >&2
+    exit 1
+  fi
+  case "$msg" in
+    *"a function body is "*) ;;
+    *) echo "✗ self-test: the uncapped module failed for another reason:" >&2
+       echo "$msg" >&2; exit 1 ;;
+  esac
+  echo "✓ self-test passed: the check refuses compact imports, too many locals and an oversized function." >&2
   exit 0
 fi
 

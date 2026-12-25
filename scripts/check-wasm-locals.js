@@ -8,6 +8,12 @@
 // offender — a `wasm-opt -O` build step coalesces it far under the cap. See
 // docs/motoko-wasm-locals-review-prompt.md and scripts/build-example.sh.
 //
+// Also fails if a function body is larger than MAX_BODY_BYTES. The IC refuses a function whose
+// complexity is over 1,000,000 ("Wasm module contains a function … with complexity …"). It weighs
+// instructions, which this script does not; measured on a moc module, that limit was about 241,000
+// bytes of body, so the budget is half of it. The usual offender is the start function, into which
+// `wasm-opt -O` inlines all init code unless --one-caller-inline-max-function-size is set.
+//
 // Also fails if the import section is not in the classic encoding (one module name, field
 // name and descriptor per import). binaryen version_132 and later write a compact encoding
 // under `--all-features` unless `--disable-compact-imports` is passed. The IC does not turn
@@ -20,10 +26,13 @@ if (!file) {
   console.error('usage: check-wasm-locals.js <wasm> [budget]');
   process.exit(2);
 }
+const MAX_BODY_BYTES = 120_000;
 const w = fs.readFileSync(file);
 let p = 8; // skip magic (4) + version (4)
 let max = 0,
   maxFn = -1,
+  maxBody = 0,
+  maxBodyFn = -1,
   fn = 0;
 function leb() {
   let r = 0,
@@ -81,6 +90,10 @@ while (p < w.length) {
     for (let i = 0; i < n; i++) {
       const bodySize = leb(); // read size first — `p + leb()` would use the pre-advance p
       const bodyEnd = p + bodySize;
+      if (bodySize > maxBody) {
+        maxBody = bodySize;
+        maxBodyFn = fn;
+      }
       const decls = leb();
       let locals = 0;
       for (let d = 0; d < decls; d++) {
@@ -107,6 +120,17 @@ const fail = max > budget;
 console.log(
   `${file}: max per-function locals = ${max} (code fn #${maxFn}); budget ${budget} -> ${fail ? 'FAIL' : 'ok'}`,
 );
+const tooBig = maxBody > MAX_BODY_BYTES;
+console.log(
+  `${file}: largest function = ${maxBody} bytes (code fn #${maxBodyFn}); budget ${MAX_BODY_BYTES} -> ${tooBig ? 'FAIL' : 'ok'}`,
+);
+if (tooBig) {
+  console.error(
+    `ERROR: a function body is ${maxBody} bytes (> ${MAX_BODY_BYTES}). The IC refuses to install a ` +
+      `function over its complexity limit. Pass --one-caller-inline-max-function-size=2000 to ` +
+      `wasm-opt (see scripts/build-example.sh).`,
+  );
+}
 if (fail) {
   console.error(
     `ERROR: a function has ${max} locals (> ${budget}). The IC rejects install at >2000 ` +
@@ -120,4 +144,4 @@ if (importsBad) {
       `--disable-compact-imports to wasm-opt (see scripts/build-example.sh).`,
   );
 }
-process.exit(fail || importsBad ? 1 : 0);
+process.exit(fail || tooBig || importsBad ? 1 : 0);
