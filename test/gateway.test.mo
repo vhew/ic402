@@ -4,6 +4,7 @@
 /// `asset` — which on a multi-token chain made a valid signature fail to verify.
 import Gateway "../src/ic402/Gateway";
 import EvmUtils "../src/ic402/EvmUtils";
+import HttpHandler "../src/ic402/HttpHandler";
 import Types "../src/ic402/Types";
 import Principal "mo:base/Principal";
 import Blob "mo:base/Blob";
@@ -42,6 +43,12 @@ suite("Gateway.verifyPayment", func() {
   };
 
   let payTo = "0x1111111111111111111111111111111111111111";
+  // A gateway whose derived EVM address is payTo, the only recipient verifyPayment accepts.
+  func gateway() : Gateway.Gateway {
+    let g = Gateway.Gateway(config, owner);
+    g.loadStable({ g.toStable() with evmRecipient = ?payTo });
+    g;
+  };
   let b32 = Blob.fromArray(Array.tabulate<Nat8>(32, func(_ : Nat) : Nat8 { 1 }));
 
   // A well-formed (but cryptographically bogus) EVM payment authorization that
@@ -68,7 +75,7 @@ suite("Gateway.verifyPayment", func() {
   };
 
   test("rejects an asset the canister does not configure (unsupported_asset)", func() {
-    let gate = Gateway.Gateway(config, owner);
+    let gate = gateway();
     let v = gate.verifyPayment(sig(), 5000, payTo, "0xcccccccccccccccccccccccccccccccccccccccc");
     assert(not v.isValid);
     assert(v.invalidReason == ?"unsupported_asset");
@@ -78,14 +85,14 @@ suite("Gateway.verifyPayment", func() {
     // token2 is the SECOND token; the old code resolved tokens[0]'s name/version.
     // With the fix the lookup recognizes token2 and proceeds to signature
     // verification (which fails on the dummy sig) rather than rejecting the asset.
-    let gate = Gateway.Gateway(config, owner);
+    let gate = gateway();
     let v = gate.verifyPayment(sig(), 5000, payTo, token2.address);
     assert(not v.isValid);
     assert(v.invalidReason == ?"invalid_exact_evm_payload_authorization_signature");
   });
 
   test("rejects an unconfigured chain (invalid_network)", func() {
-    let gate = Gateway.Gateway(config, owner);
+    let gate = gateway();
     let other : Types.PaymentSignature = { sig() with network = "eip155:99999" };
     let v = gate.verifyPayment(other, 5000, payTo, token1.address);
     assert(not v.isValid);
@@ -93,7 +100,7 @@ suite("Gateway.verifyPayment", func() {
   });
 
   test("rejects a value that does not equal the expected amount (before the token lookup)", func() {
-    let gate = Gateway.Gateway(config, owner);
+    let gate = gateway();
     let v = gate.verifyPayment(sig(), 9999, payTo, token1.address);
     assert(not v.isValid);
     assert(v.invalidReason == ?"invalid_exact_evm_payload_authorization_value_mismatch");
@@ -117,7 +124,7 @@ suite("Gateway.verifyPayment", func() {
     { base with sender = signer; authorization = ?{ a with from = signer; nonce; v; r; s } };
   };
   func verifyWith(nonce : Blob, v : Nat8, r : Blob, s : Blob) : { isValid : Bool; invalidReason : ?Text } {
-    let res = Gateway.Gateway(config, owner).verifyPayment(signedWith(nonce, v, r, s), 5000, payTo, token1.address);
+    let res = gateway().verifyPayment(signedWith(nonce, v, r, s), 5000, payTo, token1.address);
     { isValid = res.isValid; invalidReason = res.invalidReason };
   };
   func verify(v : Nat8, s : Blob) : { isValid : Bool; invalidReason : ?Text } = verifyWith(b32, v, realR, s);
@@ -139,6 +146,41 @@ suite("Gateway.verifyPayment", func() {
       assert not res.isValid;
       assert res.invalidReason == ?"invalid_exact_evm_payload_authorization_signature";
     };
+  });
+
+  // The facilitator path as a host would wire it, over the same real signature: the posted body,
+  // parsed, checked, and answered in x402 v2's words. (The example served it as POST /verify.)
+  func facilitatorBody(amount : Text) : Text {
+    "{\"x402Version\":2,\"paymentPayload\":{\"x402Version\":2,\"payload\":{\"signature\":\"0xa5c642f694f8c9a6401f3f5a343eb3e108096cdc509a745a0e5afd8a90bc17da3d4668f36cee6112718e6d84883a841dd1bc4601d1007b00c35a05addcb65ef01b\",\"authorization\":{\"from\":\"" # signer # "\",\"to\":\"" # payTo # "\",\"value\":\"5000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"0x0101010101010101010101010101010101010101010101010101010101010101\"}}},"
+    # "\"paymentRequirements\":{\"scheme\":\"exact\",\"network\":\"eip155:84532\",\"amount\":\"" # amount # "\",\"asset\":\"" # token1.address # "\",\"payTo\":\"" # payTo # "\"}}";
+  };
+  func verdict(body : Text) : Text {
+    let ?p = HttpHandler.parseFacilitatorRequest(body) else return "unreadable";
+    let v = gateway().verifyPayment(p.sig, p.amount, p.payTo, p.asset);
+    HttpHandler.verifyResponseJson(v.isValid, v.invalidReason, v.payer);
+  };
+
+  test("a facilitator request, from its body to its answer: a correctly signed payment is valid", func() {
+    assert verdict(facilitatorBody("5000")) == "{\"isValid\":true,\"payer\":\"" # signer # "\"}";
+  });
+
+  test("a facilitator request for another amount than was signed is refused with the v2 reason", func() {
+    assert verdict(facilitatorBody("4999")) == "{\"isValid\":false,\"invalidReason\":\"invalid_exact_evm_payload_authorization_value_mismatch\",\"payer\":\"" # signer # "\"}";
+  });
+
+  // settle pays only this canister's address, so a verdict of valid for another recipient would be
+  // a payment that can never settle. The signature is genuine and pays 0x1111….
+  test("a payTo that is not this canister's derived EVM address is refused, valid signature or not", func() {
+    // Red if verifyPayment compares `to` with the caller's payTo only: both answer isValid.
+    let other = Gateway.Gateway(config, owner);
+    other.loadStable({ other.toStable() with evmRecipient = ?"0x9999999999999999999999999999999999999999" });
+    let foreign = other.verifyPayment(signedWith(b32, 27, realR, realS), 5000, payTo, token1.address);
+    assert not foreign.isValid;
+    assert foreign.invalidReason == ?"invalid_exact_evm_payload_recipient_mismatch";
+    assert foreign.payer == ?signer;
+    let underived = Gateway.Gateway(config, owner).verifyPayment(signedWith(b32, 27, realR, realS), 5000, payTo, token1.address);
+    assert not underived.isValid;
+    assert underived.invalidReason == ?"evm_address_not_derived";
   });
 
   test("v other than 0, 1, 27, 28 is refused: it would reach the chain as neither 27 nor 28", func() {
@@ -378,6 +420,7 @@ suite("Gateway.setEvmChains", func() {
 
   test("verifyPayment resolves chains from the live set (new chain past invalid_network; old chain rejected)", func() {
     let gate = Gateway.Gateway(cfg, owner);
+    gate.loadStable({ gate.toStable() with evmRecipient = ?recip }); // verifyPayment needs it derived
     // Pre-swap: chain B is unknown.
     let pre = gate.verifyPayment(sigFor("eip155:8453", tokB.address), 5000, recip, tokB.address);
     assert (not pre.isValid);

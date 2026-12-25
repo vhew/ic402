@@ -46,6 +46,7 @@ export {
 } from './eip712.js';
 export {
   Ic402Error,
+  X402_USDC_BY_CHAIN,
   isSettlementPendingBody,
   isSettlementRetryBody,
   settlementError402,
@@ -63,4 +64,10 @@ export {
   parseAgentRegisteredEvent,
   registerAgent,
 } from './evm.js';
-export type { Ic402ErrorKind, PaymentOption, FetchX402Result, ProbeResult } from './evm.js';
+export type {
+  Ic402ErrorKind,
+  PaymentOption,
+  FetchX402Result,
+  ProbeResult,
+  X402PaymentLimits,
+} from './evm.js';

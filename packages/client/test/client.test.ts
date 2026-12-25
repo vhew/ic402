@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Ic402Client, type Ic402ClientConfig } from '../src/client.js';
-import { Ic402Error } from '../src/evm.js';
+import { Ic402Error, X402_USDC_BY_CHAIN } from '../src/evm.js';
 import type { Job, ServiceDefinition } from '../src/types.js';
 
 function makeConfig(overrides?: Partial<Ic402ClientConfig>): Ic402ClientConfig {
@@ -14,6 +14,8 @@ function makeConfig(overrides?: Partial<Ic402ClientConfig>): Ic402ClientConfig {
     ...overrides,
   };
 }
+
+const BASE_SEPOLIA_USDC = X402_USDC_BY_CHAIN[84532]!;
 
 // openSession requires a signer (2.17.0); a real-looking, non-zero key.
 const testSigner = {
@@ -108,7 +110,7 @@ describe('Ic402Client', () => {
         }),
       );
 
-      const result = await client.call('paidMethod', [[]]);
+      const result = await client.call('paidMethod', [[]], undefined, { maxAmount: 5_000n });
       // S3 (2.17.0): this ledger has no icrc1_fee → the legacy +100_000 is kept, no crash
       expect(approvedAmount).toBe(5_000n + 100_000n);
       expect(retried).toBe(true);
@@ -141,7 +143,7 @@ describe('Ic402Client', () => {
         }),
       );
       const now = BigInt(Date.now()) * 1_000_000n;
-      await client.call('paidMethod', [[]]);
+      await client.call('paidMethod', [[]], undefined, { maxAmount: 1_000n });
       expect(seen[0]!.amount).toBe(11_000n);
       expect(seen[0]!.expires_at).toHaveLength(1);
       expect(seen[0]!.expires_at[0]!).toBeGreaterThan(now);
@@ -228,7 +230,7 @@ describe('Ic402Client', () => {
         },
       };
       const client = new Ic402Client(makeConfig({ actorFactory: mockActorFactory(mockActor) }));
-      const handle = await client.openSession(undefined, testSigner);
+      const handle = await client.openSession({ maxDeposit: 10_000n }, testSigner);
       expect(handle.consumed).toBe(0n);
 
       await expect(handle.call('useService', [])).rejects.toThrow('transient RPC failure');
@@ -245,7 +247,7 @@ describe('Ic402Client', () => {
         useService: async () => ({ error: 'Budget exhausted' }),
       };
       const client = new Ic402Client(makeConfig({ actorFactory: mockActorFactory(mockActor) }));
-      const handle = await client.openSession(undefined, testSigner);
+      const handle = await client.openSession({ maxDeposit: 10_000n }, testSigner);
 
       await expect(handle.call('useService', [])).rejects.toThrow('Budget exhausted');
       expect(handle.consumed).toBe(0n);
@@ -270,7 +272,7 @@ describe('Ic402Client', () => {
         actorFactory: () => sessionActor,
       };
       const client = new Ic402Client(makeConfig({ actorFactory: mockActorFactory(clientActor) }));
-      const handle = await client.openSession(undefined, signer);
+      const handle = await client.openSession({ maxDeposit: 10_000n }, signer);
       await handle.call('sessionQuery', ['q']);
       await handle.callForContent('sessionContent', ['c']);
       await handle.close();
@@ -287,7 +289,7 @@ describe('Ic402Client', () => {
         useService: async () => ({ ok: 'served' }),
       };
       const client = new Ic402Client(makeConfig({ actorFactory: mockActorFactory(mockActor) }));
-      const handle = await client.openSession(undefined, testSigner);
+      const handle = await client.openSession({ maxDeposit: 10_000n }, testSigner);
 
       const r = await handle.call('useService', []);
       expect(r).toBe('served');
@@ -341,6 +343,137 @@ describe('Ic402Client', () => {
     });
   });
 
+  // The canister writes the delivery: which URL is fetched, which method is called, how often.
+  describe('fetchContent holds the delivery to limits', () => {
+    const client = new Ic402Client(makeConfig());
+    const deliver = (delivery: unknown) =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ({ grant: { grantId: 'g1' }, delivery }) as any;
+    // It answers after a tick, as a check that resolves the host would.
+    const noLoopback = vi.fn(async (url: string) => {
+      await new Promise((r) => setTimeout(r, 0));
+      if (/^(127\.|localhost$)/.test(new URL(url).hostname)) throw new Error(`blocked ${url}`);
+    });
+    const asset = { canisterId: 'aaaaa-aa', path: '/a.txt' };
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      noLoopback.mockClear();
+    });
+
+    // Fails on: validateUrl not called, not awaited, or called after the fetch.
+    it('asks validateUrl before fetching an httpUrl or assetCanister delivery', async () => {
+      const fetched = vi.fn(async () => new Response('bytes'));
+      vi.stubGlobal('fetch', fetched);
+      const options = { validateUrl: noLoopback };
+      await expect(
+        client.fetchContent(deliver({ httpUrl: 'http://127.0.0.1:8080/admin' }), options),
+      ).rejects.toThrow('blocked');
+      expect(fetched).not.toHaveBeenCalled();
+
+      const got = await client.fetchContent(deliver({ httpUrl: 'https://cdn.example/a' }), options);
+      expect(new TextDecoder().decode(got)).toBe('bytes');
+      await client.fetchContent(deliver({ assetCanister: asset }), options);
+      expect(noLoopback).toHaveBeenLastCalledWith('https://aaaaa-aa.icp0.io/a.txt');
+    });
+
+    // Fails on: fetch called with its default redirect mode (it follows, past validateUrl).
+    it('refuses a redirect instead of following it', async () => {
+      const fetched = vi.fn(async (_url: string, init?: RequestInit): Promise<Response> =>
+        init?.redirect === 'manual'
+          ? new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/admin' } })
+          : new Response('followed'),
+      );
+      vi.stubGlobal('fetch', fetched);
+      for (const d of [{ httpUrl: 'https://cdn.example/a' }, { assetCanister: asset }]) {
+        await expect(client.fetchContent(deliver(d), { validateUrl: noLoopback })).rejects.toThrow(
+          'redirect',
+        );
+      }
+      expect(fetched).toHaveBeenCalledTimes(2);
+    });
+
+    // Fails on: the body read without a cap (this one never ends).
+    it('stops reading a body over maxBytes', async () => {
+      const endless = new ReadableStream({
+        pull(c) {
+          c.enqueue(new Uint8Array(1024));
+        },
+      });
+      vi.stubGlobal('fetch', async () => new Response(endless));
+      await expect(
+        client.fetchContent(deliver({ httpUrl: 'https://cdn.example/a' }), { maxBytes: 10_000 }),
+      ).rejects.toThrow('maxBytes (10000)');
+    });
+
+    // Fails on: a cap off by one, or none on a response without a body stream (React Native), which
+    // used to come back as 0 bytes and no error.
+    it('returns a body of exactly maxBytes, streamed or not, and refuses one byte more', async () => {
+      const bytes = new Uint8Array(1_000).fill(7);
+      const noStream = { ok: true, status: 200, arrayBuffer: async () => bytes.buffer };
+      for (const respond of [() => new Response(bytes), () => noStream]) {
+        vi.stubGlobal('fetch', async () => respond());
+        const read = (maxBytes: number) =>
+          client.fetchContent(deliver({ httpUrl: 'https://cdn.example/a' }), { maxBytes });
+        expect(await read(1_000)).toEqual(bytes);
+        await expect(read(999)).rejects.toThrow('maxBytes (999)');
+      }
+    });
+
+    // Fails on: no default cap (the 112 MiB body is then returned).
+    it('caps a body at 100 MiB when no maxBytes is given', async () => {
+      const chunk = new Uint8Array(16 * 1024 * 1024);
+      let sent = 0;
+      const body = new ReadableStream({
+        pull(c) {
+          if (++sent > 7) c.close();
+          else c.enqueue(chunk);
+        },
+      });
+      vi.stubGlobal('fetch', async () => new Response(body));
+      // Only the length: a failing run must not print 112 MiB.
+      const read = client.fetchContent(deliver({ httpUrl: 'https://cdn.example/a' }));
+      await expect(read.then((bytes) => bytes.length)).rejects.toThrow('maxBytes (104857600)');
+    });
+
+    const query = (method: string, chunkCount: bigint) =>
+      deliver({ canisterQuery: { method, chunkCount } });
+
+    // Fails on: actor[method] called with whatever name the canister sent.
+    it('calls only an allowed chunk method', async () => {
+      const actor = {
+        getChunk: vi.fn(async () => [new Uint8Array([1])]),
+        endSession: vi.fn(),
+        readPart: vi.fn(async () => [new Uint8Array([2])]),
+      };
+      const options = { canisterId: 'c', actorFactory: mockActorFactory(actor) };
+      await expect(client.fetchContent(query('endSession', 1n), options)).rejects.toThrow(
+        'endSession',
+      );
+      expect(actor.endSession).not.toHaveBeenCalled();
+      await expect(client.fetchContent(query('readPart', 1n), options)).rejects.toThrow();
+      const named = { ...options, chunkMethods: ['readPart'] };
+      expect(await client.fetchContent(query('readPart', 1n), named)).toEqual(new Uint8Array([2]));
+    });
+
+    // Fails on: the chunkCount cap dropped (it would loop 2^62 times); the byte cap dropped.
+    it('refuses a huge chunkCount before any call, and stops over maxBytes', async () => {
+      let calls = 0;
+      const getChunk = async () => {
+        if (++calls > 20_000) throw new Error('ran away');
+        return [new Uint8Array(100)];
+      };
+      const options = { canisterId: 'c', actorFactory: mockActorFactory({ getChunk }) };
+      await expect(client.fetchContent(query('getChunk', 2n ** 62n), options)).rejects.toThrow(
+        'exceeds the limit',
+      );
+      expect(calls).toBe(0);
+      await expect(
+        client.fetchContent(query('getChunk', 10_000n), { ...options, maxBytes: 250 }),
+      ).rejects.toThrow('maxBytes (250)');
+      expect(calls).toBe(3);
+    });
+  });
+
   describe('fetchX402', () => {
     let originalFetch: typeof globalThis.fetch;
 
@@ -372,7 +505,7 @@ describe('Ic402Client', () => {
             network: 'eip155:8453',
             payTo: '0xRecipient',
             amount: '1000',
-            asset: '0xUSDC',
+            asset: BASE_SEPOLIA_USDC,
           },
         ],
       });
@@ -382,7 +515,7 @@ describe('Ic402Client', () => {
       // chainId 1 (ethereum) won't match the eip155:8453 option
       const client = new Ic402Client(makeConfig({ network: 'eip155:1' }));
 
-      const result = await client.fetchX402('https://example.com/paid');
+      const result = await client.fetchX402('https://example.com/paid', { maxAmount: 100n });
       expect(result.status).toBe('error');
       if (result.status === 'error') {
         expect(result.error.kind).toBe('no_match');
@@ -396,7 +529,7 @@ describe('Ic402Client', () => {
             network: 'eip155:84532',
             payTo: '0xRecipient',
             amount: '100',
-            asset: '0xUSDC',
+            asset: BASE_SEPOLIA_USDC,
             extra: { name: 'USD Coin', version: '2' },
           },
         ],
@@ -441,7 +574,7 @@ describe('Ic402Client', () => {
         }),
       );
 
-      const result = await client.fetchX402('https://example.com/paid');
+      const result = await client.fetchX402('https://example.com/paid', { maxAmount: 100n });
       expect(result.status).toBe('ok');
       if (result.status === 'ok') {
         expect(result.body).toBe('paid content');
@@ -452,12 +585,44 @@ describe('Ic402Client', () => {
       expect(callCount).toBe(2);
     });
 
+    // Fails on: the class method not passing the caller's limits on, or signing for a chain or
+    // token other than the option that was checked.
+    it('signs the checked option, and nothing outside maxAmount, asset or payTo', async () => {
+      const payTo = '0x' + '11'.repeat(20);
+      const body = JSON.stringify({
+        accepts: [{ network: 'eip155:84532', payTo, amount: '100', asset: BASE_SEPOLIA_USDC }],
+      });
+      globalThis.fetch = vi
+        .fn()
+        .mockImplementation(async () => new Response(body, { status: 402 }));
+      const sign = vi.fn(async (..._args: unknown[]) => ({ err: 'stop here' }));
+      const client = new Ic402Client(
+        makeConfig({
+          network: 'eip155:84532',
+          actorFactory: mockActorFactory({ signX402Payment: sign }),
+        }),
+      );
+      const url = 'https://example.com/paid';
+      for (const limits of [
+        undefined,
+        { maxAmount: 99n },
+        { maxAmount: 100n, asset: '0x' + '22'.repeat(20) },
+        { maxAmount: 100n, payTo: '0x' + '22'.repeat(20) },
+      ]) {
+        const r = await client.fetchX402(url, limits);
+        expect(r.status === 'error' && r.error.paymentNotSent).toBe(true);
+      }
+      expect(sign).not.toHaveBeenCalled();
+      await client.fetchX402(url, { maxAmount: 100n, asset: BASE_SEPOLIA_USDC, payTo });
+      expect(sign.mock.calls).toEqual([[84532, BASE_SEPOLIA_USDC, payTo, 100n, 'USD Coin', '2']]);
+    });
+
     it('returns config_error when no chainId available', async () => {
       const client = new Ic402Client(
         makeConfig({ network: 'icp:1' }), // non-EVM network
       );
 
-      const result = await client.fetchX402('https://example.com/paid');
+      const result = await client.fetchX402('https://example.com/paid', { maxAmount: 100n });
       expect(result.status).toBe('error');
       if (result.status === 'error') {
         expect(result.error.kind).toBe('config_error');
@@ -470,7 +635,9 @@ describe('Ic402Client', () => {
     // body-read failure escaping, or a non-402 status after paying without fundsMoved.
     it('a failure after the paid request is sent is possibly paid, never retryable', async () => {
       const challenge = JSON.stringify({
-        accepts: [{ network: 'eip155:84532', payTo: '0xR', amount: '100', asset: '0xUSDC' }],
+        accepts: [
+          { network: 'eip155:84532', payTo: '0xR', amount: '100', asset: BASE_SEPOLIA_USDC },
+        ],
       });
       const actor = {
         signX402Payment: vi.fn().mockResolvedValue({
@@ -498,7 +665,7 @@ describe('Ic402Client', () => {
           .mockImplementation(async () =>
             ++n === 1 ? new Response(challenge, { status: 402 }) : answer(),
           );
-        const r = await client.fetchX402('https://example.com/paid');
+        const r = await client.fetchX402('https://example.com/paid', { maxAmount: 100n });
         expect(r.status).toBe('error');
         if (r.status === 'error') {
           expect(r.error.fundsMoved).toBe(true);
@@ -514,7 +681,7 @@ describe('Ic402Client', () => {
             network: 'eip155:84532',
             payTo: '0xRecipient',
             amount: '100',
-            asset: '0xUSDC',
+            asset: BASE_SEPOLIA_USDC,
           },
         ],
       });
@@ -534,7 +701,7 @@ describe('Ic402Client', () => {
         }),
       );
 
-      const result = await client.fetchX402('https://example.com/paid');
+      const result = await client.fetchX402('https://example.com/paid', { maxAmount: 100n });
       expect(result.status).toBe('error');
       if (result.status === 'error') {
         expect(result.error.kind).toBe('sign_failed');
@@ -573,7 +740,9 @@ describe('Ic402Client', () => {
         }),
       );
 
-      const result = await client.submitServiceRequest('svc-1', new Uint8Array([1]));
+      const result = await client.submitServiceRequest('svc-1', new Uint8Array([1]), {
+        maxAmount: 50n,
+      });
       expect(result).toEqual({ jobId: 'job-1', paidAmount: 50n });
       expect(ledgerActor.icrc2_approve).toHaveBeenCalledOnce();
       expect(ledgerActor.icrc2_approve.mock.calls[0]![0].expires_at).toHaveLength(1);
@@ -934,6 +1103,216 @@ describe('Ic402Client', () => {
     });
   });
 
+  // The canister names the price, so with no ceiling it would choose what the payer approves.
+  describe('no ceiling, no payment', () => {
+    const cid = 'aaaaa-aa';
+    const nonce = new Uint8Array(32).fill(7);
+    const make = (actor: Record<string, unknown>, extra: Partial<Ic402ClientConfig> = {}) => {
+      const approve = vi.fn().mockResolvedValue({ Ok: 1n });
+      const client = new Ic402Client(
+        makeConfig({
+          canisterId: cid,
+          autoPayment: true,
+          ledger: cid,
+          approvalFeeBuffer: 0n,
+          actorFactory: mockActorFactory(actor),
+          ledgerActorFactory: () => ({ icrc2_approve: approve }),
+          ...extra,
+        }),
+      );
+      return { client, approve };
+    };
+
+    // Fails on: checkCeiling letting an undefined maxAmount through, or testing only `=== undefined`
+    // (5000n > NaN is false).
+    it('call() and submitServiceRequest() refuse a price when maxAmount is missing', async () => {
+      const priced = vi.fn().mockResolvedValue({ paymentRequired: [{ amount: 5_000n, nonce }] });
+      const { client, approve } = make({ paid: priced, submitServiceRequest: priced });
+      const nan = { maxAmount: NaN } as unknown as { maxAmount: bigint };
+      for (const attempt of [
+        () => client.call('paid', [[]]),
+        () => client.call('paid', [[]], undefined, nan),
+        () => client.submitServiceRequest('svc', new Uint8Array([1])),
+        () => client.submitServiceRequest('svc', new Uint8Array([1]), nan),
+      ]) {
+        const e = await attempt().catch((x) => x);
+        expect(e).toBeInstanceOf(Ic402Error);
+        expect(e.kind).toBe('config_error');
+        expect(e.message).toContain('asks 5000');
+        expect(e.message).toContain('nothing was paid');
+        expect(e.message).toContain('maxAmount');
+        expect(e.paymentNotSent).toBe(true);
+        expect(e.retryable).toBe(false);
+      }
+      expect(approve).not.toHaveBeenCalled();
+      expect(priced).toHaveBeenCalledTimes(4); // the unpaid request only, never a paid one
+    });
+
+    // Fails on: maxDeposit falling back to the canister's suggestedDeposit.
+    it('openSession() refuses without a maxDeposit from the call or config.sessions', async () => {
+      const openSession = vi.fn().mockResolvedValue({ ok: { id: 's', deposited: 10_000n } });
+      const actor = { requestSession: async () => ({ suggestedDeposit: 10_000n }), openSession };
+      const { client, approve } = make(actor);
+      const e = await client.openSession({}, testSigner).catch((x) => x);
+      expect(e).toBeInstanceOf(Ic402Error);
+      expect(e.kind).toBe('config_error');
+      expect(e.message).toContain('suggests a deposit of 10000');
+      expect(e.message).toContain('nothing was paid');
+      expect(e.message).toContain('maxDeposit');
+      expect(e.paymentNotSent).toBe(true);
+      expect(approve).not.toHaveBeenCalled();
+      expect(openSession).not.toHaveBeenCalled();
+
+      const capped = make(actor, { sessions: { maxDeposit: 4_000n } });
+      await capped.client.openSession({}, testSigner);
+      expect(capped.approve.mock.calls[0]![0].amount).toBe(4_000n);
+      expect(openSession.mock.calls[0]![0].maxDeposit).toBe(4_000n);
+    });
+  });
+
+  // The canister picks the rail by the network alone. An EVM session is paid by the EIP-3009
+  // authorization, and an ICRC-2 approval beside it would stand as a second deposit; on an ICP
+  // network the canister ignores the EVM fields and pulls an ICP deposit instead.
+  describe('openSession takes the rail from the network', () => {
+    const authorization = {
+      from: '0x1',
+      to: '0x2',
+      value: 10_000n,
+      validAfter: 0n,
+      validBefore: 9n,
+      nonce: [0],
+      v: 27,
+      r: [0],
+      s: [0],
+    };
+    const evmNetwork = 'eip155:8453';
+    const make = (network: string) => {
+      const approve = vi.fn().mockResolvedValue({ Ok: 1n });
+      const openSession = vi.fn().mockResolvedValue({ ok: { id: 's', deposited: 10_000n } });
+      const client = new Ic402Client(
+        makeConfig({
+          canisterId: 'aaaaa-aa',
+          network,
+          autoPayment: true,
+          ledger: 'aaaaa-aa',
+          actorFactory: mockActorFactory({
+            requestSession: async () => ({ network: 'icp:1', suggestedDeposit: 10_000n }),
+            openSession,
+          }),
+          ledgerActorFactory: () => ({ icrc1_fee: async () => 10n, icrc2_approve: approve }),
+        }),
+      );
+      return { client, approve, openSession };
+    };
+
+    // Fails on: the rail read from evmTxHash alone (the first three approve), or the network from
+    // only one of its two places.
+    it('approves nothing on the ICP ledger for an EVM session', async () => {
+      for (const [prefs, network] of [
+        [{ evmNetwork, evmSender: '0x1', authorization }, 'icp:1'],
+        [{ authorization }, evmNetwork],
+        [{}, evmNetwork],
+        [{ evmNetwork, authorization, evmTxHash: '0xabc' }, 'icp:1'],
+      ] as const) {
+        const { client, approve, openSession } = make(network);
+        await client.openSession({ ...prefs, maxDeposit: 10_000n }, testSigner);
+        expect(approve).not.toHaveBeenCalled();
+        const sig = openSession.mock.calls[0]![1];
+        expect(sig.network).toBe(evmNetwork);
+        expect(sig.authorization).toHaveLength('authorization' in prefs ? 1 : 0);
+        expect(new TextDecoder().decode(new Uint8Array(sig.signature))).toBe(
+          'evmTxHash' in prefs ? '0xabc' : '',
+        );
+      }
+    });
+
+    // Fails on: only maxDeposit checked, while the canister can take the whole signed value.
+    it('refuses an authorization for more than maxDeposit', async () => {
+      for (const value of [10_001n, '10001']) {
+        const { client, openSession } = make(evmNetwork);
+        const e = await client
+          .openSession(
+            { authorization: { ...authorization, value } as never, maxDeposit: 10_000n },
+            testSigner,
+          )
+          .catch((x) => x);
+        expect(e).toBeInstanceOf(Ic402Error);
+        expect(e.message).toContain('above maxDeposit 10000');
+        expect(e.paymentNotSent).toBe(true);
+        expect(openSession).not.toHaveBeenCalled();
+      }
+    });
+
+    // Fails on: a demand for 0 paid, which costs two ledger fees each time and passes maxAmount 0n.
+    it('refuses a demand for a payment of 0', async () => {
+      const approve = vi.fn().mockResolvedValue({ Ok: 1n });
+      const zero = async () => ({ paymentRequired: [{ amount: 0n, nonce: new Uint8Array(32) }] });
+      const client = new Ic402Client(
+        makeConfig({
+          canisterId: 'aaaaa-aa',
+          autoPayment: true,
+          ledger: 'aaaaa-aa',
+          actorFactory: mockActorFactory({ buy: zero, submitServiceRequest: zero }),
+          ledgerActorFactory: () => ({ icrc1_fee: async () => 10n, icrc2_approve: approve }),
+        }),
+      );
+      for (const run of [
+        () => client.call('buy', [], undefined, { maxAmount: 0n }),
+        () => client.submitServiceRequest('svc', new Uint8Array(), { maxAmount: 5n }),
+      ]) {
+        const e = await run().catch((x) => x);
+        expect(e.message).toContain('asks for a payment of 0');
+        expect(e.paymentNotSent).toBe(true);
+      }
+      expect(approve).not.toHaveBeenCalled();
+    });
+
+    // Fails on: an ICP approval left standing beside an EVM-network payment the canister refuses.
+    it('call() and submitServiceRequest() approve nothing while the network is EVM', async () => {
+      const approve = vi.fn().mockResolvedValue({ Ok: 1n });
+      const paid = vi
+        .fn()
+        .mockResolvedValue({ paymentRequired: [{ amount: 5n, nonce: new Uint8Array(32) }] });
+      const client = new Ic402Client(
+        makeConfig({
+          canisterId: 'aaaaa-aa',
+          network: evmNetwork,
+          autoPayment: true,
+          ledger: 'aaaaa-aa',
+          actorFactory: mockActorFactory({ buy: paid, submitServiceRequest: paid }),
+          ledgerActorFactory: () => ({ icrc1_fee: async () => 10n, icrc2_approve: approve }),
+        }),
+      );
+      for (const run of [
+        () => client.call('buy', [], undefined, { maxAmount: 5n }),
+        () => client.submitServiceRequest('svc', new Uint8Array(), { maxAmount: 5n }),
+      ]) {
+        paid.mockClear();
+        const e = await run().catch((x) => x);
+        expect(e.message).toContain('Automatic payment is ICP only');
+        expect(e.paymentNotSent).toBe(true);
+        expect(paid).toHaveBeenCalledTimes(1);
+      }
+      expect(approve).not.toHaveBeenCalled();
+    });
+
+    // Fails on: either field sent with an ICP network, where it opens an ICP session.
+    it('refuses an authorization or evmTxHash without an EVM network', async () => {
+      for (const prefs of [{ authorization }, { evmTxHash: '0xabc' }]) {
+        const { client, approve, openSession } = make('icp:1');
+        const e = await client
+          .openSession({ ...prefs, maxDeposit: 10_000n }, testSigner)
+          .catch((x) => x);
+        expect(e).toBeInstanceOf(Ic402Error);
+        expect(e.kind).toBe('config_error');
+        expect(e.message).toContain('Pass evmNetwork');
+        expect(e.paymentNotSent).toBe(true);
+        expect(approve).not.toHaveBeenCalled();
+        expect(openSession).not.toHaveBeenCalled();
+      }
+    });
+  });
+
   // 2.22.0 (I5): the MCP releases a spend reservation only on errors raised BEFORE the paying call.
   describe('paymentNotSent marks refusals before the paying call (I5)', () => {
     const cid = 'aaaaa-aa';
@@ -969,14 +1348,14 @@ describe('Ic402Client', () => {
       const approveErr = await make(vi.fn().mockResolvedValue(required), {
         Err: { InsufficientFunds: null },
       })
-        .submitServiceRequest('svc', new Uint8Array([1]))
+        .submitServiceRequest('svc', new Uint8Array([1]), { maxAmount: 50n })
         .catch((e) => e);
       expect(approveErr.paymentNotSent).toBe(true);
 
       const unpaid = await make(vi.fn().mockResolvedValue({ error: 'Service disabled' }), {
         Ok: 1n,
       })
-        .submitServiceRequest('svc', new Uint8Array([1]))
+        .submitServiceRequest('svc', new Uint8Array([1]), { maxAmount: 50n })
         .catch((e) => e);
       expect(unpaid.paymentNotSent).toBe(true);
 
@@ -985,7 +1364,7 @@ describe('Ic402Client', () => {
         .mockResolvedValueOnce(required)
         .mockResolvedValueOnce({ error: 'Payment expired' });
       const paid = await make(paidSubmit, { Ok: 1n })
-        .submitServiceRequest('svc', new Uint8Array([1]))
+        .submitServiceRequest('svc', new Uint8Array([1]), { maxAmount: 50n })
         .catch((e) => e);
       expect(paid).toBeInstanceOf(Ic402Error);
       expect(paid.paymentNotSent).toBe(false);
@@ -1007,13 +1386,13 @@ describe('Ic402Client', () => {
           }),
         );
       const approveErr = await make({ Err: { TemporarilyUnavailable: null } }, vi.fn())
-        .openSession(undefined, testSigner)
+        .openSession({ maxDeposit: 10_000n }, testSigner)
         .catch((e) => e);
       expect(approveErr).toBeInstanceOf(Ic402Error);
       expect(approveErr.paymentNotSent).toBe(true);
 
       const openErr = await make({ Ok: 1n }, async () => ({ err: 'Insufficient allowance' }))
-        .openSession(undefined, testSigner)
+        .openSession({ maxDeposit: 10_000n }, testSigner)
         .catch((e) => e);
       expect(openErr.paymentNotSent).toBe(false);
     });
@@ -1043,7 +1422,7 @@ describe('Ic402Client', () => {
         error:
           'Settlement pending — do NOT retry payment with a new nonce: ledger call rejected after it may have run',
       })
-        .call('paidMethod', [[]])
+        .call('paidMethod', [[]], undefined, { maxAmount: 10n })
         .catch((e) => e);
       expect(err).toBeInstanceOf(Ic402Error);
       expect(err.fundsMoved).toBe(true);
@@ -1053,7 +1432,7 @@ describe('Ic402Client', () => {
     it('throws on a fresh paymentRequired after paying, and pays only once', async () => {
       const approve = vi.fn().mockResolvedValue({ Ok: 1n });
       const err = await paying({ paymentRequired: [{ amount: 10n, nonce }] }, approve)
-        .call('paidMethod', [[]])
+        .call('paidMethod', [[]], undefined, { maxAmount: 10n })
         .catch((e) => e);
       expect(err).toBeInstanceOf(Ic402Error);
       expect(err.kind).toBe('settlement_failed');
@@ -1061,11 +1440,12 @@ describe('Ic402Client', () => {
     });
   });
 
-  // 2.22.0 (C2 follow-up): the canister answers a payment whose settlement is merely in flight with
-  // #policyDenied("…already in progress — retry this same payment…"). Retryable with the same
-  // payment; neither funds-moved nor a refusal before payment (the MCP keeps its reservation).
-  // Fails on: settleError not recognising the in-progress text (kind sign_failed, retryable false).
-  it('a settlement already in progress is retryable, not fundsMoved, not paymentNotSent', async () => {
+  // The canister's busy answer (2.22.0: #policyDenied("…already in progress — retry this same
+  // payment…")) invites the SAME payment again, which the SDK cannot send: a retry approves and pays
+  // anew. Only the canister vouches that nothing moved, so its text must not make a paid call
+  // retryable; neither flag is set (the MCP keeps its reservation).
+  // Fails on: settleError mapping "retry this same payment" to a transient error.
+  it('a busy answer to a paid call is not retryable, and neither flag is set', async () => {
     const nonce = new Uint8Array(32).fill(7);
     const submit = vi
       .fn()
@@ -1083,9 +1463,11 @@ describe('Ic402Client', () => {
         ledgerActorFactory: () => ({ icrc2_approve: vi.fn().mockResolvedValue({ Ok: 1n }) }),
       }),
     );
-    const err = await client.submitServiceRequest('svc', new Uint8Array([1])).catch((e) => e);
+    const err = await client
+      .submitServiceRequest('svc', new Uint8Array([1]), { maxAmount: 50n })
+      .catch((e) => e);
     expect(err).toBeInstanceOf(Ic402Error);
-    expect(err.retryable).toBe(true);
+    expect(err.retryable).toBe(false);
     expect(err.fundsMoved).toBe(false);
     expect(err.paymentNotSent).toBe(false);
   });
@@ -1113,7 +1495,23 @@ describe('Ic402Client', () => {
         }),
       };
       const client = new Ic402Client(makeConfig({ actorFactory: mockActorFactory(mockActor) }));
-      const err = await client.openSession(undefined, testSigner).catch((e) => e);
+      const err = await client.openSession({ maxDeposit: 10_000n }, testSigner).catch((e) => e);
+      expect(err).toBeInstanceOf(Ic402Error);
+      expect(err.fundsMoved).toBe(true);
+      expect(err.retryable).toBe(false);
+    });
+
+    // The canister's answer to a deposit authorization that already settled (EvmSender.alreadySettledText).
+    // Fails on: the words "do NOT retry payment" no longer read as funds moved.
+    it('openSession on a deposit that already settled → fundsMoved=true, not retryable', async () => {
+      const mockActor = {
+        requestSession: async () => intent,
+        openSession: async () => ({
+          err: "Settlement pending — do NOT retry payment with a new nonce: This EIP-3009 authorization was already broadcast by this canister in tx 0xfeed and settled there: a receipt was already issued for it (or a session opened on it) and nothing more is owed — do NOT retry payment. It is not sent again, and this answer delivers nothing. If the first answer was lost, give this canister's operator that tx.",
+        }),
+      };
+      const client = new Ic402Client(makeConfig({ actorFactory: mockActorFactory(mockActor) }));
+      const err = await client.openSession({ maxDeposit: 10_000n }, testSigner).catch((e) => e);
       expect(err).toBeInstanceOf(Ic402Error);
       expect(err.fundsMoved).toBe(true);
       expect(err.retryable).toBe(false);
@@ -1125,7 +1523,7 @@ describe('Ic402Client', () => {
         openSession: async () => ({ err: 'Policy: rate limit exceeded' }),
       };
       const client = new Ic402Client(makeConfig({ actorFactory: mockActorFactory(mockActor) }));
-      const err = await client.openSession(undefined, testSigner).catch((e) => e);
+      const err = await client.openSession({ maxDeposit: 10_000n }, testSigner).catch((e) => e);
       expect(err).toBeInstanceOf(Ic402Error);
       expect(err.fundsMoved).toBe(false);
     });

@@ -202,9 +202,9 @@ pnpm demo           # interactive walkthrough (10 steps)
 
 | Command | Covers |
 |---------|--------|
-| `mops test` | Motoko unit suites (41, one per `test/*.test.mo`: gateway, sessions, escrow, serviceregistry, the EVM rail, nonce, policy, grant, contentstore, httphandler, utils, and the per-release guard suites) |
+| `mops test` | Motoko unit suites (50, one per `test/*.test.mo`: gateway, sessions, escrow, serviceregistry, the EVM rail, nonce, policy, grant, contentstore, httphandler, utils, and the per-release guard suites) |
 | `pnpm test:client` | TypeScript client SDK (`@ic402/client`, vitest) |
-| `pnpm exec vitest run` | Root vitest — MCP guards + SSRF/security units (source-imported), plus the integration suite |
+| `pnpm exec vitest run` | Root vitest — the MCP server, its guards and SSRF/security units (source-imported; needs `pnpm build:client`), plus the integration suite |
 | `pnpm test:integration` | Replica-backed end-to-end (needs `pnpm setup:local`) |
 | `bash scripts/setup-evm-outbound.sh` then `IC402_REQUIRE_EVM_OUTBOUND=1 pnpm exec vitest run test/evm-outbound.test.ts` | Hermetic EVM-outbound rail (sign → broadcast → confirm/park) against a scriptable EVM-RPC mock — no funded testnet |
 
@@ -218,23 +218,23 @@ The replica-backed suites return early (green) when their fixture isn't reachabl
 |--------|-------------|
 | `requireAll(amount)` | Generate ICP + all EVM payment requirements |
 | `requireForHttp(amount)` / `describeForHttp(amount)` | `requireAll` / `describeAll` for an HTTP 402 or discovery listing: the ICP entry only while `setIcpOverHttp` is on |
-| `settle(signature, expectedAmount?)` | Settle via ICRC-2 (ICP) or HTTPS outcall (EVM); `expectedAmount` binds the on-chain amount on the facilitator path. Candid endpoints: use `settleFrom(msg.caller, …)`, which refuses an ICP payment the caller does not make |
-| `verifyPayment(signature, expectedAmount, payTo, asset)` | Off-chain x402 verify verdict (`{isValid, invalidReason?, payer?}`) — no nonce, no broadcast, EVM only |
+| `settle(signature, expectedAmount?)` | Settle via ICRC-2 (ICP) or HTTPS outcall (EVM); `expectedAmount` binds the on-chain amount: pass your own price, never an amount from the request (an EVM payment is broadcast at the canister's gas cost). Candid endpoints: use `settleFrom(msg.caller, …)`, which refuses an ICP payment the caller does not make. 2.31.0: an EVM payment that already settled answers `#settlementPending` "already broadcast by this canister in tx … and settled there": final, no second receipt, deliver nothing (`EvmSender.alreadySettledTx` reads the tx, and is null for one still pending) |
+| `verifyPayment(signature, expectedAmount, payTo, asset)` | Off-chain x402 verify verdict (`{isValid, invalidReason?, payer?}`) — no nonce, no broadcast, EVM only. For `settle` only: a `payTo` other than the canister's own derived EVM address is refused, a referral split included (use `precheckEvmPayment` with the split, then `settleToSplit`). **Trusted caller only:** see [x402 facilitator](#x402-facilitator-library-functions) |
 | `precheckEvmPayment(signature, expectedAmount, split)` | 2.26.0: the cheap checks `settle` makes before the signature (no signature, no rate token), as a pure `#ok` / `#err(reason)` — fits `system func inspect`, to drop malformed EVM payments before they execute (`settle` checks everything again) |
 | `offerSession(intent)` | Create session offer |
-| `openSession(...)` | Deposit escrow, create session |
+| `openSession(...)` | Deposit escrow, create session. 2.31.0: refuses the anonymous principal as the payer; on EVM the intent's `recipient` must be the canister's own address (`evmSessionParams` returns it) |
 | `consumeVoucherFromAtLeast(msg.caller, voucher, minDelta)` | `consumeVoucherFrom` with the per‑call price enforced: a voucher raising `cumulativeAmount` by less than `minDelta` is refused (`#policyDenied`) and consumes nothing |
 | `consumeVoucher(voucher)` | Verify + consume session voucher (deprecated: prefer `consumeVoucherFrom(msg.caller, voucher)`; refuses every voucher once `setSignedVoucherFallback(false)`) |
 | `closeSession(caller, id)` | Settle consumed, refund remainder |
 | `setPolicy(caller?, policy)` | Set spending policy |
 | `setEvmChains(chains)` / `getEvmChains()` | Swap the accepted EVM chain/token set at runtime (e.g. Base Sepolia ↔ Base mainnet) — no redeploy; open sessions drain on their original chains. Transient: persist your choice consumer-side and re-apply after upgrade |
 | `getGlobalPolicy()` | Read back the live global spending policy (example exposes it as the `getPolicyConfig` query) |
-| `issueGrant(...)` / `verifyGrant(caller, grant)` | HMAC access grants (non-transferable — `caller` must equal `grant.grantee`) |
+| `issueGrant(...)` / `verifyGrant(caller, grant)` | HMAC access grants (non-transferable — `caller` must equal `grant.grantee`). No grant verifies until `initHmacSeed` has run |
 | `startTimers<system>()` | Start background timers (session expiry is **self-arming**: it runs only while a session is not yet `#closed` and disarms itself, so an idle canister burns no per-tick cycles — see [costs §5](docs/costs-and-rails.md#5-fixed-idle-cost-recurring-timers)) |
 | `startTimersWith<system>({ hourlyGc })` | 2.19.0: `startTimers` with the hourly policy/grant clean-up optional. With `hourlyGc = false` the host **must** call `runMaintenance()` at least daily |
 | `runMaintenance()` | 2.19.0: the hourly clean-up, run by the host — synchronous, at most 10,000 removals per map per call, `more = true` to call again |
 | `setReadWaits({ evmSecs; ledgerSecs })` | 2.27.0: bound how long the library's EVM‑RPC reads and ledger fee/balance reads wait (1–300 s, 30 s or more for EVM‑RPC; `null`, the default, waits). A timed‑out read is handled as a rejected one; sends, transfers and signatures are never bounded. Transient: set it at init |
-| `setSignatureCheckRate({ burst; perMinute })` | 2.27.0: the global rate limit on EVM signature checks (defaults 60 and 120). A forged flood costs up to about perMinute × 1,440 × 0.1B cycles a day (2.29.0; about 0.24B in 2.28 and 0.4B before); honest EVM payers share the same rate. Transient: set it at init |
+| `setSignatureCheckRate({ burst; perMinute })` | 2.27.0: the global rate limit on EVM signature checks (defaults 60 and 120). A forged flood costs up to about perMinute × 1,440 × 0.1B cycles a day (2.29.0; about 0.24B in 2.28 and 0.4B before), plus the parse of each payment header, which comes first and is not metered ([costs](docs/costs-and-rails.md)); honest EVM payers share the same rate. Transient: set it at init |
 | `setIcpOverHttp(on)` | Default off. On: `settle` (the caller‑less path HTTP handlers use) accepts ICP payments, authenticated only by the payer's allowance, so anyone can spend any approval to this canister by naming the approver. Off: ICP is refused there with `#networkNotSupported`; `settleFrom` is unaffected. Controller‑only. Transient: set it at init |
 | `setLedgerDedup(on)` | 2.21.0, default off: each ICP charge queries the ledger fee first (a stopped ledger refuses it cleanly), and a pending charge made through `settleFrom` is resolved by the payer's `settleFrom` with the same payment, through the ledger's deduplication. Turn on **only** if every configured ledger deduplicates on `created_at_time` + `memo` (DFINITY's ICP and ICRC-1 ledgers do); on any other, the re-send charges twice. Transient: set it at init |
 | `liftEvmPayerCooldown(chainId, token, from)` / `clearEvmPayerCooldowns()` | 2.23.1, operator: lift one EVM payer's cooldown, or every one. A payer whose sent inbound transfer reverted is refused for an hour, and one whose transfer had not confirmed within the polls for 5 minutes; lift it early once the cause is fixed. Restrict to controllers |
@@ -261,7 +261,7 @@ The replica-backed suites return early (green) when their fixture isn't reachabl
 | `submitRequest(buyer, serviceId, params, receipt, callback?)` | **Not recommended** for settle-first use: it validates only after the funds have moved, so an underpayment or a service disabled during the settle leaves the payment with no job and no in-band refund. Use `validateSubmittable` → settle → `createJobFromReceipt` |
 | `setEvmTransfer(fn)` | Wire the confirmed on-chain ERC-20 transfer that pays out and refunds EVM-paid jobs (the example passes `gate.sendErc20TransferConfirmed`). Call once at init |
 | `setEvmConfirm(fn)` | Wire the read-only receipt check `reconcileJob` uses on a parked EVM transfer (the example passes `gate.confirmEvmTransaction`). Call once at init |
-| `setOperatorEvmPayout(caller, address)` | Record an operator's 0x payout address for EVM-paid jobs (pass `msg.caller`; require a registered operator) |
+| `setOperatorEvmPayout(caller, address)` | Record an operator's 0x payout address for EVM-paid jobs (pass `msg.caller`). Refused unless `caller` operates a registered service |
 | `claimJob(caller, jobId)` | Operator claims work |
 | `submitResult(caller, jobId, result, proof?, actualCost?)` | Submit + auto-verify |
 | `confirmJob(buyer, jobId)` | Buyer confirms (BuyerConfirm) |
@@ -470,23 +470,30 @@ These primitives enable consumers to build EIP-712 messages for any protocol (Hy
 | `paymentRequiredJson(requirements, resourceUrl, errorMsg?)` | Render the v2 `PaymentRequired` JSON object |
 | `http402WithSettlement(settlementJson)` | 402 carrying a v2 `SettlementResponse` (settlement failure on a paid request) |
 | `settlementResponseJson(success, txHash?, network, payer, amount, errorReason?)` | Render the v2 `SettlementResponse` (emitted in `PAYMENT-RESPONSE`) |
-| `verifyResponseJson(isValid, invalidReason?, payer?)` | Render the facilitator `POST /verify` response |
+| `parseFacilitatorRequest(json)` | Parse a facilitator `/verify` or `/settle` body. **Trusted caller only** (below). Refuses a body unless `paymentRequirements` occurs in it exactly once, as a member of its own |
+| `verifyResponseJson(isValid, invalidReason?, payer?)` | Render the facilitator `/verify` response |
 | `discoveryItemJson(resourceUrl, resType, acceptsJson)` | One entry in the `GET /discovery/resources` listing |
 | `http200Json(json)` / `http200(body, mimeType)` | Build HTTP 200 |
 | `http202Json(json)` | Build HTTP 202 Accepted (async services) |
 | `httpUpgrade()` | Signal upgrade to update call |
-| `parseX402PaymentHeader(base64)` | Parse x402 v2 header |
+| `parseX402PaymentHeader(base64)` | Parse x402 v2 header (at most `MAX_PAYMENT_HEADER_CHARS`, 8,192 characters) |
+| `oversizedRequest(request, maxBodyBytes)` | The 431 or 413 to answer when a request's URL and headers pass 16,384 characters or its body passes your limit; call it first in both `http_request` and `http_request_update` |
 
-### x402 facilitator (self-hosted)
+Every response carries `Cache-Control: no-store`: these are answers about one payment, and no cache may replay them.
 
-The canister IS the facilitator — it advertises and settles its own payments, no third party. The example ([`example/main.mo`](example/main.mo)) wires the standard v2 facilitator endpoints over HTTP:
+### x402 facilitator (library functions)
 
-| Endpoint | Description |
+The canister IS its own facilitator: it verifies and settles its own payments, no third party, on its paid routes. The example serves no `/supported`, `/verify` or `/settle` route. On a public route the caller names the price, so anyone could have the canister sign, send and pay the gas for a payment of one unit.
+
+To act as the facilitator for resource servers you run, build the routes from these functions, and answer only callers you authenticate:
+
+| Endpoint | Functions |
 |----------|-------------|
-| `GET /supported` | Advertise the `(x402Version, scheme, network)` kinds it can settle + signer address (`Gateway.supportedJson`) |
-| `POST /verify` | Off-chain authorization verdict (`Gateway.verifyPayment` → `verifyResponseJson`) |
-| `POST /settle` | Broadcast + settle on-chain (`Gateway.settle` → `settlementResponseJson`) |
-| `GET /discovery/resources` | List paid resources with their v2 `accepts[]` (Bazaar discovery, non-minting) |
+| `/supported` | `Gateway.supportedJson`: the `(x402Version, scheme, network)` kinds it can settle + signer address |
+| `/verify` | `parseFacilitatorRequest` → `Gateway.verifyPayment` → `verifyResponseJson` |
+| `/settle` | `parseFacilitatorRequest` → `Gateway.settle` → `settlementResponseJson` |
+
+Both check that the payment is to the canister's own derived EVM address. The example does serve `GET /discovery/resources`, the list of its paid resources with their v2 `accepts[]` (Bazaar discovery, non-minting).
 
 See [`docs/x402-compliance.md`](docs/x402-compliance.md) for the full v2 conformance status of the EVM rail.
 

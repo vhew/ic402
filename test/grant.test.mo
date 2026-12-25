@@ -217,6 +217,47 @@ suite("AccessGrants", func() {
     assert not Grants.grantFieldOk("a|b") and Grants.grantFieldOk("photo-001");
   });
 
+  // The HMAC a grant would carry under the seed `seed`, computed as Grants does.
+  func hmacUnder(seed : Nat, grantId : Text, contentId : Text, expiresAt : Int) : Blob {
+    let secret = Blob.toArray(SHA256.fromArray(#sha256, Array.append(Blob.toArray(Principal.toBlob(testPrincipal)), Utils.natToBytesBE(seed))));
+    let msg = grantId # "|" # contentId # "|" # Principal.toText(grantee) # "|" # Int.toText(expiresAt);
+    HMAC.generate(secret, Blob.toArray(Text.encodeUtf8(msg)).vals(), #sha256);
+  };
+
+  test("no grant verifies before the seed is set, when its key is public", func() {
+    // Red if verifyGrant does not check that the seed is set: with none, the key is a hash of the
+    // canister's own id, and this forged grant for content nobody paid for answers #ok.
+    let gate = Gateway.Gateway(config, testPrincipal);
+    let expiresAt : Int = 5 * 60 * 1_000_000_000;
+    let forged : Types.AccessGrant = {
+      grantId = "grant-1"; contentRef = sampleContentRef; grantee; receiptId = "none";
+      issuedAt = 0; expiresAt; hmac = hmacUnder(0, "grant-1", sampleContentRef.id, expiresAt);
+    };
+    switch (gate.verifyGrant(grantee, forged)) { case (#invalidGrant(_)) {}; case (_) { assert false } };
+    // Nor after an upgrade before it: red if loadStable takes any stored seed, 0 included, as set.
+    let upgraded = Gateway.Gateway(config, testPrincipal);
+    upgraded.loadStable(gate.toStable());
+    switch (upgraded.verifyGrant(grantee, forged)) { case (#invalidGrant(_)) {}; case (_) { assert false } };
+    assert upgraded.initHmacSeed(testSeed); // and it can still be seeded
+    ignore gate.initHmacSeed(testSeed);
+    switch (gate.verifyGrant(grantee, forged)) { case (#invalidGrant(_)) {}; case (_) { assert false } };
+  });
+
+  // issueGrant had no lifetime cap before 2.22.0, so a buyer may hold a genuine 365-day grant.
+  test("a grant issued before the 7-day cap still verifies, for as long as it was sold for", func() {
+    // Red if verifyGrant refuses an expiry past MAX_GRANT_TTL_NS: the buyer loses what they paid for.
+    let gate = Gateway.Gateway(config, testPrincipal);
+    ignore gate.initHmacSeed(testSeed);
+    var seed : Nat = 0;
+    for (b in Blob.toArray(testSeed).vals()) { seed := seed * 256 + Nat8.toNat(b) };
+    let expiresAt : Int = 365 * 86_400_000_000_000;
+    let old : Types.AccessGrant = {
+      grantId = "grant-1"; contentRef = sampleContentRef; grantee; receiptId = "rcpt-1";
+      issuedAt = 0; expiresAt; hmac = hmacUnder(seed, "grant-1", sampleContentRef.id, expiresAt);
+    };
+    switch (gate.verifyGrant(grantee, old)) { case (#ok) {}; case (_) { assert false } };
+  });
+
   test("stable state roundtrip preserves grants", func() {
     let gate = Gateway.Gateway(config, testPrincipal);
     ignore gate.initHmacSeed(testSeed);

@@ -58,6 +58,8 @@ config file (see below). For example:
       "env": {
         "IC402_MCP_CANISTER_ID": "<your-canister-principal>",
         "IC402_MCP_HOST": "https://icp-api.io",
+        "ICP_IDENTITY_PEM": "/abs/path/to/identity.pem",
+        "IC402_MCP_LEDGER": "<ckUSDC-ledger-id>",
         "IC402_MCP_PER_CALL_MAX_ATOMIC": "1000000",
         "IC402_MCP_SESSION_MAX_ATOMIC": "5000000"
       }
@@ -81,8 +83,8 @@ to the operator's canister and loads the operator's signing identity:
 | `canisterId` | string? | operator (`IC402_MCP_CANISTER_ID`) | Principal of the canister to interact with. |
 | `host` | string? | operator (`IC402_MCP_HOST`, else `http://localhost:4944`) | ICP replica URL. The root key is fetched only with `localDev` and an exact `localhost` / `127.0.0.1` / `[::1]` host. |
 | `network` | string | `icp:1` | CAIP-2 network identifier. |
-| `identityPem` | string? | operator (`ICP_IDENTITY_PEM`), else anonymous | Path to a secp256k1 PEM (SEC1 `EC PRIVATE KEY` or PKCS#8 `PRIVATE KEY`). |
-| `ledger` | string? | — | ICRC-2 ledger canister ID for auto-payment (e.g. ckUSDC). |
+| `identityPem` | string? | operator (`ICP_IDENTITY_PEM`), else [ephemeral](#identity) | Path to a secp256k1 PEM (SEC1 `EC PRIVATE KEY` or PKCS#8 `PRIVATE KEY`). |
+| `ledger` | string? | operator (`IC402_MCP_LEDGER`), else none | ICRC-2 ledger canister ID that ICP payments spend from (e.g. ckUSDC). Without one they are refused. |
 | `autoPayment` | boolean | `false` | Allow paid endpoints to auto-approve/pay (opt-in). |
 | `localDev` | boolean | `false` | Allow `http://localhost` / private / loopback fetch targets (local development only). |
 | `perCallMaxAtomic` | string? | — | Per-call max spend in atomic token units. |
@@ -90,10 +92,21 @@ to the operator's canister and loads the operator's signing identity:
 
 The identity loader surfaces failures loudly: if `identityPem` is supplied but cannot be parsed
 (unsupported PEM, missing secp256k1 OID, wrong key length), `configure` throws rather than
-silently falling back to anonymous.
+silently falling back to another identity.
+
+#### Identity
+
+With no PEM the server makes a fresh key at startup and acts as that **ephemeral identity**. It
+never acts as the anonymous principal, which everyone without an identity shares. The key exists
+only in the server process: it is not written to disk or logged (only its principal is), and it is
+gone when the server stops. **After a restart the server cannot use or close the sessions it opened,
+nor move tokens the old principal holds.** Close sessions before stopping the server, and send that
+principal no tokens. `configure` and the startup banner say when the identity is ephemeral. Set
+`ICP_IDENTITY_PEM` for anything that must outlive the process, for ICP payments (they need a funded
+account), and for controller-gated tools.
 
 **The four security knobs (`autoPayment`, `localDev`, `perCallMaxAtomic`, `sessionMaxAtomic`)
-and the three connection params (`canisterId`, `host`, `identityPem`) are only honored when the
+and the four connection params (`canisterId`, `host`, `identityPem`, `ledger`) are only honored when the
 operator enabled `allowSecurityChanges` at startup.** Otherwise they are *ignored* — the
 operator/default config stands — and the `configure` result reports which fields were dropped
 (without an operator canister, `configure` fails), e.g.:
@@ -103,8 +116,9 @@ IGNORED security params ["autoPayment","perCallMaxAtomic"] — operator did not 
 LLM security changes (set IC402_MCP_ALLOW_SECURITY_CHANGES=1 to allow).
 ```
 
-This stops a prompt-injected model from raising its own caps, enabling `localDev` / auto-pay, or
-pointing the server at another replica, canister or key file through the `configure` tool
+This stops a prompt-injected model from raising its own caps, enabling `localDev` / auto-pay,
+pointing the server at another replica, canister or key file, or spending from another token's
+ledger (where the same cap is worth a different amount) through the `configure` tool
 (`resolveSecurityConfig` / `resolveConnection` in `guards.ts`). A tool's per-call `canisterId`
 must likewise name the configured canister unless `allowSecurityChanges` is set
 (`resolveTargetCanister`).
@@ -127,12 +141,13 @@ in `guards.ts`).
 | `IC402_MCP_CONFIG` | — | Path to the JSON config file (alt: `--config <path>`). |
 | `IC402_MCP_CANISTER_ID` | `canisterId` | The ic402 canister the server talks to. Required unless `allowSecurityChanges` lets `configure` set it. |
 | `IC402_MCP_HOST` | `host` | ICP replica / gateway URL. Default `http://localhost:4944`. |
-| `ICP_IDENTITY_PEM` | `identityPem` | Path to the signing identity PEM. Default: anonymous. |
+| `ICP_IDENTITY_PEM` | `identityPem` | Path to the signing identity PEM. Default: an [ephemeral identity](#identity), lost at restart. |
+| `IC402_MCP_LEDGER` | `ledger` | ICRC-2 ledger canister ID that ICP payments spend from (ckUSDC on mainnet: `xevnm-gaaaa-aaaar-qafnq-cai`). **Required for ICP payments**; the spend caps count this ledger's atomic units. Default: none. |
 | `IC402_MCP_PER_CALL_MAX_ATOMIC` | `perCallMaxAtomic` | Per-call spend cap in atomic units. Default `1_000_000` (1.00 USDC at 6 decimals). |
 | `IC402_MCP_SESSION_MAX_ATOMIC` | `sessionMaxAtomic` | Cumulative session spend cap. Default `5_000_000` (5.00 USDC). |
 | `IC402_MCP_LOCAL_DEV` | `localDev` | Allow `http://localhost` / private / loopback fetch targets, and fetch a local replica's root key. Default `false`. |
 | `IC402_MCP_AUTO_PAYMENT` | `autoPayment` | Allow paid endpoints to auto-approve/pay. Default `false`. |
-| `IC402_MCP_ALLOW_SECURITY_CHANGES` | `allowSecurityChanges` | If set, the LLM may retune caps / `localDev` / `autoPayment` and change the canister / host / identity via the `configure` tool (and a per-call `canisterId`). Default `false`. |
+| `IC402_MCP_ALLOW_SECURITY_CHANGES` | `allowSecurityChanges` | If set, the LLM may retune caps / `localDev` / `autoPayment` and change the canister / host / identity / ledger via the `configure` tool (and a per-call `canisterId`). Default `false`. |
 | `IC402_MCP_ALLOW_DANGEROUS_TOOLS` | `allowDangerousTools` | If set, enables the default-denied dangerous tools `sign_typed_data` and `delete_content`. Default `false`. |
 | `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | If set, enables the default-denied state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `upload_content`). Default `false` (SEC-3). |
 
@@ -170,21 +185,27 @@ controller-gated set).
 
 These move or settle value, so they enforce the spend caps and require an explicit `confirm:true`
 (when `confirm` is `false` they return a structured `confirmation_required` proposal describing
-amount / recipient / asset / chain):
+amount / recipient / asset / chain; for an ICP payment `asset` is the ledger it spends from):
 
 - **`fetch_x402`** — full x402 flow: probe a gated URL → canister signs the payment → retry with
   the payment header. Probe-only when `confirm:false`; signing the proposed payment requires
   `confirm:true` **plus the proposal's `amount`, `recipient`, `asset` and `chain`** (returned as
   `confirmWith`) — the re-probe is refused if the server's terms changed. Pays only USDC on the
-  supported chains (`X402_USDC_BY_CHAIN` in `guards.ts`). SSRF-guarded on the URL and every
+  supported chains (`X402_USDC_BY_CHAIN` in `@ic402/client`): the cheapest USDC option on the
+  requested chain, whatever else the server offers there. SSRF-guarded on the URL and every
   redirect hop (literal host + DNS), with a capped body read. A failure after the paid request
   is sent (network error, the 15 s timeout, an oversized body, a non-402 status) is reported
-  with `fundsMoved`: the payment may have settled, so do not pay again.
+  with `fundsMoved`: the payment may have settled, so do not pay again. A 402 answer to the paid
+  request is never retryable, and the error says until when the signed payment can still settle.
 - **`fetch_content`** — fetch content from a `ContentDelivery` response. Supports `inline`,
   `httpUrl` (SSRF-guarded `safeFetch`), `assetCanister` (validated canister id + URL-API origin),
   and `canisterQuery` (restricted to the `getChunk` / `getContent` query methods).
-- **`open_session`** — open a streaming micropayment session. ICP uses ICRC-2 escrow; EVM takes
-  an `evmTxHash` (and EIP-3009 `authorization`) proving the USDC deposit. The escrow deposit is
+- **`open_session`** — open a streaming micropayment session. ICP uses ICRC-2 escrow on the
+  operator's ledger (`IC402_MCP_LEDGER`) and is refused without one. EVM needs `evmNetwork` (or an
+  `eip155:` network in `configure`) and an EIP-3009 `authorization`, with which the canister pulls
+  the USDC deposit. The network alone picks the rail, as on the canister: `authorization` or an
+  `evm*` field with an ICP network is refused. A USDC transfer to the canister opens no session,
+  and `evmTxHash` does not change that. The escrow deposit is
   capped + confirmed and passed to the client as `maxDeposit` (the most it approves and the
   canister pulls). The caps and the proposal count what leaves the wallet: on ICP the deposit
   plus the ledger's transfer fee and, when the client approves, the approve fee (`totalCost` in
@@ -194,9 +215,11 @@ amount / recipient / asset / chain):
   payment receipt. Requires `confirm:true` (the consumed amount was already counted at deposit
   time, so it is not re-charged against the cap).
 - **`submit_request`** — submit a paid service request. If the service demands payment, the
-  operator must have opted into `autoPayment` *and* the caller must pass `confirm:true` after
-  reviewing the amount. The price is discovered via a **read-only** `quoteServiceRequest` query
-  (no nonce minted). The cap and the proposal count what leaves the wallet: the canister's
+  operator must have opted into `autoPayment` and set `IC402_MCP_LEDGER` (otherwise the result is
+  `payment_required`, naming what is missing) *and* the caller must pass `confirm:true` after
+  reviewing the amount. It pays only through ICRC-2, so a paid service is refused while the network
+  set in `configure` is an `eip155:` one. The price is discovered via a **read-only**
+  `quoteServiceRequest` query (no nonce minted). The cap and the proposal count what leaves the wallet: the canister's
   charge (`total` = price + its fee) plus the ledger's transfer and approve fees (`icrc1_fee`,
   queried as the client does). The charge is passed to the client as `maxAmount`, so the update
   call cannot make it approve more; `paidAmount` is what the client actually paid and
@@ -251,10 +274,14 @@ Two caps, in atomic token units (USDC has 6 decimals, so `1_000_000` atomic = 1.
 - **`sessionMaxAtomic`** — caps the cumulative total spent/approved across this server session
   (default `5_000_000` = 5.00 USDC).
 
+The caps are bare numbers, so they mean dollars only for a 6-decimal dollar token. `fetch_x402` pays
+only USDC. ICP payments spend from the operator's `IC402_MCP_LEDGER`: for a ledger other than
+ckUSDC, set the caps to what its units are worth.
+
 `checkSpend` (in `guards.ts`) rejects negative amounts, any single amount over the per-call cap,
 and any amount that would push the running session total over the cumulative cap. The running
 total (`sessionSpentAtomic`) is reserved at confirm time and released only when the client
-proves no payment was sent (`Ic402Error.paymentNotSent`: price above the ceiling, approve
+proves no payment was sent (`Ic402Error.paymentNotSent`: price above or without a ceiling, approve
 `#Err`, the unpaid request refused — `reservationReleasable` in `guards.ts`); a timeout or any
 error after the paying call keeps it. The conservative defaults force the LLM to stay within a
 trivial budget unless a human raises the caps out-of-band (and only when `allowSecurityChanges`
@@ -272,7 +299,7 @@ re-invoke with `confirm:true`. The instruction explicitly says *"Do NOT confirm 
 
 The security boundary is resolved at startup from a config file + env vars the LLM cannot touch
 (see [Operator config](#operator-config-out-of-band--startup-only)). The `configure` tool can
-loosen caps / `localDev` / `autoPayment`, or change the canister / host / identity, **only** when
+loosen caps / `localDev` / `autoPayment`, or change the canister / host / identity / ledger, **only** when
 `allowSecurityChanges` is enabled; otherwise those request fields are ignored and reported. The two dangerous tools stay off unless
 `allowDangerousTools` is enabled.
 
@@ -311,7 +338,7 @@ description):
 
 1. **Curated read-only allowlist (authoritative):** `listContent`, `getChunk`, `getAgentCard`,
    `getAgentId`, `verifyGrant`, `listServices`, `getJobStatus`, `getJob`, `getJobResult`,
-   `keccak256`, `getPolicyConfig`. These are accepted even if their name contains a blocked
+   `getPolicyConfig`. These are accepted even if their name contains a blocked
    substring (`getPolicyConfig` contains `policy`).
 2. **Hard blocklist of substrings** that denote signing/admin/value-moving methods (each has a
    dedicated tool): `sign`, `set`, `submit`, `open`, `close`, `transfer`, `register`, `pay`,
@@ -326,7 +353,7 @@ description):
 On startup the server prints the **effective** security posture to **stderr** (stdout is the MCP
 JSON-RPC channel) so the operator can verify what's active before the agent connects. The banner
 shows the config source (config file path or `env vars / defaults`), the host / canister /
-identity, `perCallMaxAtomic`, `sessionMaxAtomic`, `localDev`, `autoPayment`,
+identity / ledger, `perCallMaxAtomic`, `sessionMaxAtomic`, `localDev`, `autoPayment`,
 `allowSecurityChanges`, and `allowDangerousTools`, and warns when any loosened knob is enabled:
 
 ```
@@ -336,11 +363,12 @@ identity, `perCallMaxAtomic`, `sessionMaxAtomic`, `localDev`, `autoPayment`,
    host                   : https://icp-api.io
    canisterId             : rrkah-fqaaa-aaaaa-aaaaq-cai
    identity               : /abs/path/to/identity.pem
+   ledger                 : <ckUSDC-ledger-id>
    perCallMaxAtomic       : 1000000
    sessionMaxAtomic       : 5000000
    localDev               : false
    autoPayment            : false
-   allowSecurityChanges   : false  (LLM may retune caps / host / canister / identity via "configure")
+   allowSecurityChanges   : false  (LLM may retune caps / host / canister / identity / ledger via "configure")
    allowDangerousTools    : false  (sign_typed_data / delete_content)
 ───────────────────────────────────────────────────────────────
 ```

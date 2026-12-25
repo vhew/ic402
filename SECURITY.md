@@ -5,7 +5,12 @@ chains via tECDSA) on behalf of canisters and AI agents. Security is the product
 file states the current remediation posture, what is and is not yet production-ready, the
 threat models we design against, and how to report a vulnerability.
 
-> **Current release: v2.30.0.** Two additions for integrators that check the cycle floor:
+> **Current release: v2.31.0, a security release.** Upgrade the npm packages and the canister library.
+> It fixes a price that the server or the payer could name, errors that invited a second payment, and
+> paid content or access reaching someone else. Two advisories (npm packages, library) and the
+> CHANGELOG say what is affected and what is now refused.
+>
+> **v2.30.0:** two additions for integrators that check the cycle floor:
 > `cyclesBelowFloorAt(balance)` judges it on a balance the caller supplies (a query router reads
 > about 80B more than the update behind it), and `evmPaymentBelowFloorAt` /
 > `evmPaymentBelowFloor` add the EVM sender's own 500B reserve at the depth it is read (670B for
@@ -208,9 +213,12 @@ composed-system security pass is complete:
   majority-vote verify → cross-surface critic) plus two re-attack rounds; 6 findings fixed.
   The documented residuals (shared-pool solvency operator-invariant; SSRF connect-pin;
   `recoverBuyerActionSigner`) are in [`docs/security-model.md`](docs/security-model.md).
-- **SEC-1 — unauthenticated-facilitator cycle/DoS: FIXED.** A caller-agnostic token-bucket
-  rate-limit + cycle-floor gate (`Gateway.facilitatorAdmit`) fronts the facilitator paths
-  before the expensive work runs. The bucket bounds the rate, not what each request costs.
+- **SEC-1 — unauthenticated-payment cycle/DoS: FIXED.** A caller-agnostic token-bucket
+  rate-limit + cycle-floor gate (`Gateway.facilitatorAdmit`) fronts the signature check on every
+  unauthenticated payment path. The bucket and the floor cover the paid routes; the example no
+  longer serves the public facilitator routes this item was first about. The bucket bounds the
+  rate of signature checks, not what each request costs: the payment header is read before it,
+  limited by a size cap for each request and in total only by the cycle floor.
   Until 2.23.1, an EVM payment from an unfunded wallet still cost a signed broadcast each time
   (about one threshold signature of cycles, with the send lock held). Since 2.23.1:
   - the transfer is simulated first, and one per payer is in flight at a time;
@@ -248,27 +256,30 @@ Not blockers, but recommended before treating it as battle-tested:
   restriction of the generic `call` tool to a read-only/query allowlist, and a `confirm`
   gate on every money-moving/signing tool (`integrations/mcp/src/index.ts`; admin-tool
   gating in `integrations/mcp/src/guards.ts`). Since 2.22.0 the canister, host and identity
-  are set only by the operator; the LLM cannot change them unless the operator sets
+  are set only by the operator, and so (2.31.0) is the ledger ICP payments spend from, whose
+  units the spend caps count; the LLM cannot change them unless the operator sets
   `IC402_MCP_ALLOW_SECURITY_CHANGES=1`. **Caveat:** the `confirm`
   flag is in-band — a confirmation an LLM can itself set is not equivalent to
   human-in-the-loop. Treat the MCP server's identity as a hot wallet, cap it, and keep the
   state-changing admin tools at their default-DENIED setting for an unattended agent — opt
   in (`IC402_MCP_ALLOW_ADMIN_TOOLS`) only for an attended/trusted deployment (SEC-3).
-- **Self-hosted facilitator endpoints.** The canister self-hosts the x402 facilitator role
-  (`GET /supported`, `GET /discovery/resources` — `example/main.mo:305-340`; `POST /verify`,
-  `POST /settle` upgraded to `http_request_update` — `example/main.mo:368-389`). `/verify`
-  and `/settle` are **unauthenticated update
-  calls**: no funds can be stolen (C-1 recipient binding still applies), but they cost the
-  canister cycles. They are now fronted by a caller-agnostic token-bucket rate-limit +
-  cycle-floor gate (SEC-1, `Gateway.facilitatorAdmit`). Since 2.23.1 an EVM settle is simulated
-  before it is signed. A payment that cannot succeed costs one RPC read, not a signed broadcast,
-  and reads that lead to no send have their own budget. Operators should still cap the canister's overall
+- **Facilitator functions are for a trusted caller.** The canister verifies and settles its own
+  payments, and the example serves no facilitator route (`/supported`, `/verify`, `/settle`). In a
+  facilitator request the caller names the price, so on a public route anyone can have the canister
+  sign, send and pay the gas for a payment of one unit. `HttpHandler.parseFacilitatorRequest` and
+  `Gateway.verifyPayment` are there for a canister that authenticates its resource servers first.
+- **Paid HTTP routes are unauthenticated update calls.** No funds can be stolen (C-1 recipient
+  binding), but they cost the canister cycles. A request too large to be real is refused first
+  (`HttpHandler.oversizedRequest`), then the cycle floor is checked, before the payment header is
+  read; the signature check is behind the global rate limit (SEC-1). Since 2.23.1 an EVM settle is
+  simulated before it is signed. A payment that cannot succeed costs one RPC read, not a signed
+  broadcast, and reads that lead to no send have their own budget. Operators should still cap the canister's overall
   cycle budget.
 - **IC boundary-node CORS caveat.** Every HTTP response sets
   `Access-Control-Allow-Origin: *` (`src/ic402/HttpHandler.mo:42`) so browser agents can
   pass the OPTIONS preflight carrying the custom `PAYMENT-SIGNATURE` header. This is
   intentional for an open payment endpoint, but it means **any** web origin can invoke the
-  HTTP/facilitator surface from a browser. The facilitator rate-limit (SEC-1) bounds the
+  HTTP surface from a browser. The global rate limit (SEC-1) bounds the
   cost; an operator should still not assume same-origin protection.
 - **M-2 — content (key, nonce) reuse (fixed, noted for migration).** Pre-v2, `delete()` +
   re-`put()` of the same content id reused the (key, nonce) pair (keystream reuse → XOR

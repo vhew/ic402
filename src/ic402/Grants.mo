@@ -133,7 +133,11 @@ module {
     /// H-8 (v2): `caller` MUST equal grant.grantee. Grants are non-transferable —
     /// the grantee binding in the HMAC is now enforced against the actual caller,
     /// so a leaked grant blob cannot be replayed by a third party.
+    /// #invalidGrant to every grant until the HMAC seed is set (grantsReady): the key without one is
+    /// a hash of the public canister id, so anyone could make a grant that verifies. A grant that
+    /// expires more than MAX_GRANT_TTL_NS ahead can be genuine: issueGrant had no cap before 2.22.0.
     public func verifyGrant(caller : Principal, grant : Types.AccessGrant) : Types.AccessGrantResult {
+      if (not hmacSeedInitialized) { return #invalidGrant("The grant key is not ready yet") };
       if (not Principal.equal(caller, grant.grantee)) {
         return #invalidGrant("Caller is not the grantee of grant " # grant.grantId);
       };

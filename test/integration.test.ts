@@ -6,7 +6,7 @@ import {
   createLedgerActor,
   getCanisterId,
 } from './helpers.js';
-import { HttpAgent } from '@icp-sdk/core/agent';
+import { Actor, HttpAgent } from '@icp-sdk/core/agent';
 import { Ed25519KeyIdentity } from '@icp-sdk/core/identity';
 import { Principal } from '@icp-sdk/core/principal';
 import { encodeVoucherPayload } from '../packages/client/src/voucher.js';
@@ -575,8 +575,12 @@ describe('ic402 integration', () => {
         authorization: [],
       };
       // SETTLE_CALLER_IS_SENDER: a stranger replaying the payer's signature is refused first.
-      const stolen = await (await actorAs()).getContent('int-test-doc', [paymentSig]);
+      const stranger = await actorAs(Ed25519KeyIdentity.generate());
+      const stolen = await stranger.getContent('int-test-doc', [paymentSig]);
       expect(String(stolen.error)).toMatch(/Not authorized/);
+      // 2.31.0: no sale to the anonymous principal, whose grant would work for everyone.
+      const anonymous = await (await actorAs()).getContent('int-test-doc', [paymentSig]);
+      expect(String(anonymous.error)).toMatch(/Nothing was charged/);
       const paid = await actor.getContent('int-test-doc', [paymentSig]);
       expect(paid).toHaveProperty('ok');
 
@@ -766,6 +770,27 @@ describe('ic402 integration', () => {
       );
       expect(result).toHaveProperty('err');
       expect(String(result.err)).toContain('Unknown verification method');
+    });
+
+    it('setEvmPayout refuses a caller that operates no service', async () => {
+      if (skip) return;
+      const agentOfStranger = await HttpAgent.create({
+        identity: Ed25519KeyIdentity.generate(),
+        host: 'http://localhost:4944',
+        shouldFetchRootKey: true,
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const idl = ({ IDL }: any) =>
+        IDL.Service({
+          setEvmPayout: IDL.Func([IDL.Text], [IDL.Variant({ ok: IDL.Null, err: IDL.Text })], []),
+        });
+      const stranger = Actor.createActor(idl, {
+        agent: agentOfStranger,
+        canisterId: exampleId,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      }) as any;
+      const result = await stranger.setEvmPayout('0x' + '11'.repeat(20));
+      expect(String(result.err)).toContain('register the service first');
     });
 
     it('quoteServiceRequest errors for a missing service', async () => {
@@ -1045,6 +1070,36 @@ describe('ic402 integration', () => {
       const result = await actor.keccak256(input);
       expect(result[0]).toBe(0x1c);
       expect(result[1]).toBe(0x8a);
+    });
+
+    // A query can also be called as an update, which the canister pays for, so an anonymous caller
+    // could make it verify signatures at any rate.
+    it('the keccak256 and Ed25519 diagnostics refuse a non-controller, as queries and as updates', async () => {
+      if (skip) return;
+      const stranger = await HttpAgent.create({
+        identity: Ed25519KeyIdentity.generate(),
+        host: 'http://localhost:4944',
+        shouldFetchRootKey: true,
+      });
+      for (const mode of [['query'], []]) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const idl = ({ IDL }: any) => {
+          const bytes = IDL.Vec(IDL.Nat8);
+          const cost = IDL.Record({ valid: IDL.Bool });
+          return IDL.Service({
+            keccak256: IDL.Func([bytes], [bytes], mode),
+            ed25519Verify: IDL.Func([bytes, bytes, bytes], [IDL.Bool], mode),
+            ed25519VerifyCost: IDL.Func([bytes, bytes, bytes], [cost], mode),
+          });
+        };
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const as = (a: HttpAgent) =>
+          Actor.createActor(idl, { agent: a, canisterId: exampleId }) as any;
+        await expect(as(stranger).keccak256([])).rejects.toThrow(/controller-only/);
+        await expect(as(stranger).ed25519Verify([], [], [])).rejects.toThrow(/controller-only/);
+        await expect(as(stranger).ed25519VerifyCost([], [], [])).rejects.toThrow(/controller-only/);
+        expect(await as(agent).ed25519Verify([], [], [])).toBe(false); // a controller still can
+      }
     });
 
     it('signTypedData returns valid signature', async () => {
@@ -1487,20 +1542,60 @@ describe('ic402 integration', () => {
       expect(await actor.search('i11', [own])).toHaveProperty('ok');
     });
 
-    it('GET /supported advertises the v2 EVM kinds + signer', async () => {
+    // The example serves no facilitator API: on a public route the caller names the price. The
+    // library functions behind it are covered by unit vectors (test/httphandler.test.mo,
+    // test/gateway.test.mo).
+    it('serves no facilitator routes: /supported, /verify and /settle are 404', async () => {
       if (skip) return;
-      const res = await fetch(`${raw()}/supported`);
-      expect(res.status).toBe(200);
-      const body = await res.json();
-      expect(Array.isArray(body.kinds)).toBe(true);
-      expect(body.kinds.length).toBeGreaterThan(0);
-      for (const k of body.kinds) {
-        expect(k.x402Version).toBe(2);
-        expect(k.scheme).toBe('exact');
-        expect(k.network).toMatch(/^eip155:/); // ICP omitted from the standard kinds
+      expect((await fetch(`${raw()}/supported`)).status).toBe(404);
+      for (const path of ['/verify', '/settle']) {
+        const res = await fetch(`${raw()}${path}`, { method: 'POST', body: '{}' });
+        expect(res.status).toBe(404);
       }
-      // signers maps the EVM namespace to the canister's own address
-      expect(body.signers['eip155:*'][0]).toMatch(/^0x[0-9a-fA-F]{40}$/);
+    });
+
+    // The two HTTP methods called on the canister itself, as an attacker can: http_request_update
+    // does not have to come through http_request.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const httpIdl = ({ IDL }: any) => {
+      const req = IDL.Record({
+        method: IDL.Text,
+        url: IDL.Text,
+        headers: IDL.Vec(IDL.Tuple(IDL.Text, IDL.Text)),
+        body: IDL.Vec(IDL.Nat8),
+      });
+      const res = IDL.Record({
+        status_code: IDL.Nat16,
+        headers: IDL.Vec(IDL.Tuple(IDL.Text, IDL.Text)),
+      });
+      return IDL.Service({
+        http_request: IDL.Func([req], [res], ['query']),
+        http_request_update: IDL.Func([req], [res], []),
+      });
+    };
+
+    it('refuses an oversized request before any work, in the query and in the update', async () => {
+      if (skip) return;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const http = Actor.createActor(httpIdl, { agent, canisterId: exampleId }) as any;
+      const base = { method: 'GET', url: '/search?q=x', headers: [], body: new Uint8Array(0) };
+      const longHeader = { ...base, headers: [['payment-signature', 'A'.repeat(16_384)]] };
+      const longBody = { ...base, body: new Uint8Array(262_145) };
+      // Over the payment header's own limit only: read by no parser, so it is not a payment.
+      const badHeader = { ...base, headers: [['payment-signature', 'A'.repeat(8_196)]] };
+      for (const method of ['http_request', 'http_request_update']) {
+        expect((await http[method](longHeader)).status_code).toBe(431);
+        expect((await http[method](longBody)).status_code).toBe(413);
+      }
+      expect((await http.http_request_update(badHeader)).status_code).toBe(400);
+    });
+
+    it('answers with Cache-Control: no-store, from a query and from an update', async () => {
+      if (skip) return;
+      for (const path of ['/', '/search?q=x', '/no-such-page']) {
+        const res = await fetch(`${raw()}${path}`);
+        expect(res.headers.get('cache-control'), path).toBe('no-store');
+      }
     });
 
     it('GET /discovery/resources lists paid resources with v2 accepts', async () => {
@@ -1520,84 +1615,9 @@ describe('ic402 integration', () => {
       expect(evm.extra.assetTransferMethod).toBe('eip3009');
     });
 
-    // Facilitator POST /verify, exercised with an authorization the CANISTER itself signs
-    // (signX402Payment), so no external crypto is needed and the EIP-712 domain matches the
-    // canister's own chain config.
+    // The payments below are authorizations the CANISTER itself signs (signX402Payment), so no
+    // external crypto is needed and the EIP-712 domain matches the canister's own chain config.
     const BASE_SEPOLIA_USDC = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
-    async function signedVerifyBody(amountInReq: bigint) {
-      const payTo = await actor.getEvmAddress();
-      const signed = await actor.signX402Payment(
-        84532n,
-        BASE_SEPOLIA_USDC,
-        payTo,
-        1000n,
-        'USDC',
-        '2',
-      );
-      const header = signed.ok.header as string;
-      const paymentPayload = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
-      return {
-        payTo,
-        body: JSON.stringify({
-          x402Version: 2,
-          paymentPayload,
-          paymentRequirements: {
-            scheme: 'exact',
-            network: 'eip155:84532',
-            amount: amountInReq.toString(),
-            asset: BASE_SEPOLIA_USDC,
-            payTo,
-            extra: { name: 'USDC', version: '2' },
-          },
-        }),
-      };
-    }
-
-    it('POST /verify returns isValid for a correctly-signed authorization', async () => {
-      if (skip) return;
-      const { payTo, body } = await signedVerifyBody(1000n); // requirement amount == signed value
-      const res = await fetch(`${raw()}/verify`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body,
-      });
-      expect(res.status).toBe(200);
-      const v = await res.json();
-      expect(v.isValid).toBe(true);
-      expect(String(v.payer).toLowerCase()).toBe(String(payTo).toLowerCase());
-    });
-
-    it('POST /verify rejects a value/amount mismatch with the v2 reason code', async () => {
-      if (skip) return;
-      const { body } = await signedVerifyBody(999n); // requirement 999 != signed 1000
-      const res = await fetch(`${raw()}/verify`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body,
-      });
-      const v = await res.json();
-      expect(v.isValid).toBe(false);
-      expect(v.invalidReason).toBe('invalid_exact_evm_payload_authorization_value_mismatch');
-    });
-
-    it('POST /settle returns a well-formed v2 SettlementResponse', async () => {
-      if (skip) return;
-      // The Base Sepolia USDC reverts EIP-3009 on-chain (documented), and the local replica
-      // can't reach it anyway — so this asserts the response is a valid v2 SettlementResponse,
-      // not that the on-chain transfer succeeds.
-      const { body } = await signedVerifyBody(1000n);
-      const res = await fetch(`${raw()}/settle`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body,
-      });
-      expect(res.status).toBe(200);
-      const s = await res.json();
-      expect(typeof s.success).toBe('boolean');
-      expect(s).toHaveProperty('transaction');
-      expect(s.network).toBe('eip155:84532');
-      if (!s.success) expect(typeof s.errorReason).toBe('string');
-    });
 
     it('an HTTP settlement failure returns a v2 SettlementResponse, not a plain error', async () => {
       if (skip) return;

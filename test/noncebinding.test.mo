@@ -291,6 +291,15 @@ await suite("2.26.0: the global bucket is taken right before the signature check
       assert v.invalidReason == ?"invalid_exact_evm_payload_authorization_value_mismatch";
       i += 1;
     };
+    // A payment to someone else's address, checked against that address, is refused as cheaply.
+    let elsewhere = "0x9999999999999999999999999999999999999999";
+    let foreign = withAuthz(payment(none, forgedR), func(a) { { a with to = elsewhere } });
+    i := 0;
+    while (i < 70) {
+      let v = g.verifyPayment(foreign, 5000, elsewhere, tokenA);
+      assert v.invalidReason == ?"invalid_exact_evm_payload_recipient_mismatch";
+      i += 1;
+    };
     assert g.verifyPayment(payment(none, realR), 5000, canisterEvm, tokenA).isValid;
     i := 1;
     while (i < 60) { ignore g.verifyPayment(payment(none, offCurveR), 5000, canisterEvm, tokenA); i += 1 };

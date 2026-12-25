@@ -25,8 +25,12 @@ env vars / a config file — the LLM cannot loosen it. See
   [ic402 Motoko library](getting-started.md), or a local dev deployment
   (`pnpm setup:local` in this repo).
 - **Optional: a signing identity.** A secp256k1 PEM file (SEC1 `EC PRIVATE KEY` or PKCS#8
-  `PRIVATE KEY`, e.g. from `icp identity export`). Without one, the agent connects anonymously —
-  fine for probing prices, required for controller-gated actions.
+  `PRIVATE KEY`, e.g. from `icp identity export`). Without one, the server makes a temporary
+  identity at startup and keeps it only in memory: fine for probing prices, but after a restart it
+  cannot use or close the sessions it opened, or move tokens sent to its principal. A PEM is
+  required for controller-gated actions and for ICP payments, which need a funded account.
+- **For ICP payments: the ledger.** `IC402_MCP_LEDGER`, the canister ID of the ICRC-2 ledger to
+  spend from (e.g. ckUSDC). Without it ICP sessions and paid requests are refused.
 
 ### The command
 
@@ -69,6 +73,7 @@ Windows: `%APPDATA%\Claude\`) and add:
         "IC402_MCP_CANISTER_ID": "<your-canister-principal>",
         "IC402_MCP_HOST": "https://icp-api.io",
         "ICP_IDENTITY_PEM": "/abs/path/to/identity.pem",
+        "IC402_MCP_LEDGER": "<ckUSDC-ledger-id>",
         "IC402_MCP_PER_CALL_MAX_ATOMIC": "1000000",
         "IC402_MCP_SESSION_MAX_ATOMIC": "5000000"
       }
@@ -86,6 +91,7 @@ claude mcp add ic402 \
   --env IC402_MCP_CANISTER_ID=<your-canister-principal> \
   --env IC402_MCP_HOST=https://icp-api.io \
   --env ICP_IDENTITY_PEM=/abs/path/to/identity.pem \
+  --env IC402_MCP_LEDGER=<ckUSDC-ledger-id> \
   -- npx -y @ic402/mcp
 ```
 
@@ -102,7 +108,8 @@ Create (or extend) `.cursor/mcp.json` in your project — or `~/.cursor/mcp.json
       "env": {
         "IC402_MCP_CANISTER_ID": "<your-canister-principal>",
         "IC402_MCP_HOST": "https://icp-api.io",
-        "ICP_IDENTITY_PEM": "/abs/path/to/identity.pem"
+        "ICP_IDENTITY_PEM": "/abs/path/to/identity.pem",
+        "IC402_MCP_LEDGER": "<ckUSDC-ledger-id>"
       }
     }
   }
@@ -124,6 +131,7 @@ mcpServers:
       IC402_MCP_CANISTER_ID: <your-canister-principal>
       IC402_MCP_HOST: https://icp-api.io
       ICP_IDENTITY_PEM: /abs/path/to/identity.pem
+      IC402_MCP_LEDGER: <ckUSDC-ledger-id>
 ```
 
 <!-- TODO(maintainer): verify this block against the Continue version you support — Continue's
@@ -155,19 +163,18 @@ Any MCP client that can spawn a stdio server works with:
 ### First contact: the `configure` tool
 
 Every other tool throws `Not configured. Call the "configure" tool first.` until the agent has
-connected. The canister, replica host and identity are the **operator's** (set in the server's
-env above — `IC402_MCP_CANISTER_ID`, `IC402_MCP_HOST`, `ICP_IDENTITY_PEM`), so the first thing to
-tell your agent is simply:
+connected. The canister, replica host, identity and ledger are the **operator's** (set in the
+server's env above — `IC402_MCP_CANISTER_ID`, `IC402_MCP_HOST`, `ICP_IDENTITY_PEM`,
+`IC402_MCP_LEDGER`), so the first thing to tell your agent is simply:
 
-> Configure ic402 (ledger `<ckUSDC-ledger-id>` if you pay on ICP).
+> Configure ic402.
 
 `configure` parameters (set by the agent in-band):
 
 | Param | Default | Purpose |
 |---|---|---|
 | `network` | `icp:1` | CAIP-2 network identifier. |
-| `ledger` | — | ICRC-2 ledger canister ID for auto-payment (e.g. ckUSDC). |
-| `canisterId`, `host`, `identityPem` | operator config | **Connection — ignored** (and reported as ignored) unless the operator set `IC402_MCP_ALLOW_SECURITY_CHANGES=1`. Without an operator canister, `configure` fails. The root key is fetched only with `localDev` and an exact `localhost` / `127.0.0.1` / `[::1]` host. An unparseable PEM throws loudly — no silent anonymous fallback. |
+| `canisterId`, `host`, `identityPem`, `ledger` | operator config | **Connection — ignored** (and reported as ignored) unless the operator set `IC402_MCP_ALLOW_SECURITY_CHANGES=1`. Without an operator canister, `configure` fails. The root key is fetched only with `localDev` and an exact `localhost` / `127.0.0.1` / `[::1]` host. An unparseable PEM throws loudly — no silent fallback. Without an operator ledger, ICP payments are refused. |
 | `autoPayment`, `localDev`, `perCallMaxAtomic`, `sessionMaxAtomic` | operator config | **Security knobs — ignored** (and reported as ignored) unless the operator set `IC402_MCP_ALLOW_SECURITY_CHANGES=1`. |
 
 A tool's per-call `canisterId` must likewise name the configured canister unless the operator set
@@ -189,10 +196,11 @@ Booleans are true only for `"1"` or `"true"`; amounts are atomic-unit integer **
 | `IC402_MCP_SESSION_MAX_ATOMIC` | `sessionMaxAtomic` | `5000000` (5.00 USDC) | Cumulative spend cap for the server session. |
 | `IC402_MCP_LOCAL_DEV` | `localDev` | `false` | Allow `http://localhost` / private / loopback fetch targets, and fetch a local replica's root key (local dev only). |
 | `IC402_MCP_AUTO_PAYMENT` | `autoPayment` | `false` | Allow paid endpoints to auto-approve/pay (still capped + confirm-gated). |
-| `IC402_MCP_ALLOW_SECURITY_CHANGES` | `allowSecurityChanges` | `false` | Let the LLM retune caps / `localDev` / `autoPayment` and change the canister / host / identity via `configure` (and a per-call `canisterId`). |
+| `IC402_MCP_ALLOW_SECURITY_CHANGES` | `allowSecurityChanges` | `false` | Let the LLM retune caps / `localDev` / `autoPayment` and change the canister / host / identity / ledger via `configure` (and a per-call `canisterId`). |
 | `IC402_MCP_ALLOW_DANGEROUS_TOOLS` | `allowDangerousTools` | `false` | Enable `sign_typed_data` and `delete_content`. |
 | `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | `false` | Enable the state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `upload_content`). |
-| `ICP_IDENTITY_PEM` | `identityPem` | anonymous | Path to the signing identity PEM (loaded by `configure`). |
+| `ICP_IDENTITY_PEM` | `identityPem` | a temporary identity, lost at restart | Path to the signing identity PEM (loaded by `configure`). |
+| `IC402_MCP_LEDGER` | `ledger` | — | ICRC-2 ledger canister ID that ICP payments spend from (ckUSDC on mainnet: `xevnm-gaaaa-aaaar-qafnq-cai`). Required for them. The spend caps count this ledger's atomic units, so they mean dollars only for a 6-decimal dollar token such as ckUSDC. |
 
 Only loosen these in a trusted context — the startup banner on stderr warns when any loosened
 knob is active.
@@ -202,7 +210,8 @@ knob is active.
 ## 2. What your agent can do once it can pay
 
 The agent-facing economy runs on four flows, each mapped to concrete tools. Money-moving tools
-return a structured `confirmation_required` proposal (amount / recipient / asset / chain) when
+return a structured `confirmation_required` proposal (amount / recipient / asset / chain; on ICP
+the asset is the ledger the payment spends from) when
 called with `confirm:false`, and only act on an explicit `confirm:true` that repeats the
 proposal's `confirmWith` values — so the agent (and you) always see the price before anything is
 signed, and nothing is paid if the price changed in between.
@@ -229,7 +238,7 @@ canister query — and hands the decrypted content to the agent.
 
 **Hire (and be hired on) a paid-services marketplace.** `list_services` discovers what the
 canister sells; `submit_request` quotes the price via a read-only query, then — only with
-operator-enabled `autoPayment` *and* `confirm:true` — escrows payment and submits the job;
+operator-enabled `autoPayment`, an operator-set ledger *and* `confirm:true` — escrows payment and submits the job;
 `get_job_result` polls for the verified result; `dispute_job` contests a bad one. On the
 operator side (off by default, `IC402_MCP_ALLOW_ADMIN_TOOLS=1`), the same agent can
 `register_service`, `enable_service`, `claim_job`, and `submit_job_result` — i.e. *earn*, not

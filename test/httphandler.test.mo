@@ -7,6 +7,8 @@
 /// validated against the official v2 zod schemas by test/x402-conformance.test.ts.
 import HttpHandler "../src/ic402/HttpHandler";
 import Types "../src/ic402/Types";
+import EvmUtils "../src/ic402/EvmUtils";
+import Utils "../src/ic402/Utils";
 import Text "mo:base/Text";
 import Blob "mo:base/Blob";
 import Array "mo:base/Array";
@@ -201,6 +203,187 @@ suite("HttpHandler", func() {
       };
       assert(hasSettlement);
       assert(hasJsonType);
+    });
+  });
+
+  // ── Every response is uncacheable ──
+
+  // Red if corsHeaders loses the header, or a builder stops using corsHeaders.
+  test("every response builder sends Cache-Control: no-store, once", func() {
+    let responses : [Types.HttpResponse] = [
+      HttpHandler.http402([], "https://host/r"),
+      HttpHandler.http402WithSettlement("{}"),
+      HttpHandler.httpOptions(),
+      HttpHandler.http200WithSettlement("paid", "text/plain", "{}"),
+      HttpHandler.http200JsonWithSettlement("{}", "{}"),
+      HttpHandler.http202JsonWithSettlement("{}", "{}"),
+      HttpHandler.http200("free", "text/plain"),
+      HttpHandler.http200Json("{}"),
+      HttpHandler.http202Json("{}"),
+      HttpHandler.httpError(404, "Not found"),
+      HttpHandler.httpUpgrade(),
+    ];
+    for (r in responses.values()) {
+      let cc = Array.filter<(Text, Text)>(r.headers, func((k, _)) { k == "Cache-Control" });
+      assert cc == [("Cache-Control", "no-store")];
+    };
+  });
+
+  // ── Size limits: what a payer can make the canister read ──
+
+  suite("size limits", func() {
+
+    func spaces(n : Nat) : Text { Text.fromIter(Array.tabulate<Char>(n, func(_) = ' ').values()) };
+    let legacy = "{\"scheme\":\"exact\",\"network\":\"icp:1\",\"signature\":\"00\",\"sender\":\"aaaaa-aa\",\"nonce\":\"0a0b\"}";
+
+    // Red if parsePaymentHeader drops its length check: the padded header parses without it.
+    test("a legacy payment header over the limit is refused; one at the limit still parses", func() {
+      let max = HttpHandler.MAX_PAYMENT_HEADER_CHARS;
+      assert HttpHandler.parsePaymentHeader(legacy # spaces(max - legacy.size() : Nat)) != null;
+      assert HttpHandler.parsePaymentHeader(legacy # spaces(max - legacy.size() + 1 : Nat)) == null;
+    });
+
+    // Red if parseX402PaymentHeader drops its length check.
+    test("an x402 payment header over the limit is refused; one at the limit still parses", func() {
+      let sig = "0x" # "1111111111111111111111111111111111111111111111111111111111111111" # "2222222222222222222222222222222222222222222222222222222222222222" # "1b";
+      let json = "{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"payload\":{\"signature\":\"" # sig # "\",\"authorization\":{\"from\":\"0x1\",\"to\":\"0x2\",\"value\":\"1\",\"validAfter\":\"0\",\"validBefore\":\"9\",\"nonce\":\"0x33\"}}}";
+      // `chars` of base64 encode 3/4 as many bytes.
+      func header(chars : Nat) : Text {
+        let h = Utils.base64Encode(Blob.toArray(Text.encodeUtf8(json # spaces(chars / 4 * 3 - json.size() : Nat))));
+        assert h.size() == chars;
+        h;
+      };
+      let max = HttpHandler.MAX_PAYMENT_HEADER_CHARS;
+      assert HttpHandler.parseX402PaymentHeader(header(max)) != null;
+      assert HttpHandler.parseX402PaymentHeader(header(max + 4)) == null;
+    });
+
+    // Red if oversizedRequest stops counting the URL, a header's name or value, or the body.
+    test("oversizedRequest: 431 for the URL and headers together, 413 for the body, null at the limits", func() {
+      let max = HttpHandler.MAX_REQUEST_HEAD_CHARS;
+      func req(url : Nat, name : Nat, value : Nat, body : Nat) : Types.HttpRequest = {
+        method = "GET"; url = spaces(url); headers = [("a", "b"), (spaces(name), spaces(value))];
+        body = Blob.fromArray(Array.tabulate<Nat8>(body, func(_) = 0));
+      };
+      func status(r : Types.HttpRequest) : ?Nat16 {
+        switch (HttpHandler.oversizedRequest(r, 100)) { case (?res) { ?res.status_code }; case (null) { null } };
+      };
+      assert status(req(max - 2, 0, 0, 100)) == null;
+      assert status(req(max - 1, 0, 0, 0)) == ?431;
+      assert status(req(0, max - 1, 0, 0)) == ?431;
+      assert status(req(0, 0, max - 1, 0)) == ?431;
+      assert status(req(max - 4, 1, 2, 0)) == ?431;
+      assert status(req(0, 0, 0, 101)) == ?413;
+    });
+  });
+
+  // ── parseFacilitatorRequest ──
+  //
+  // The body a resource server posts: the payer's payment, forwarded as received, then the
+  // server's own requirement. The payer owns every byte inside paymentPayload.
+
+  suite("parseFacilitatorRequest", func() {
+
+    let SIG = "0x" # "1111111111111111111111111111111111111111111111111111111111111111" # "2222222222222222222222222222222222222222222222222222222222222222" # "1b";
+    let NONCE = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    func signedPart(value : Text) : Text {
+      "\"payload\":{\"signature\":\"" # SIG # "\",\"authorization\":{\"from\":\"0xpayer\",\"to\":\"0xcanister\",\"value\":\"" # value # "\",\"validAfter\":\"5\",\"validBefore\":\"9\",\"nonce\":\"" # NONCE # "\"}}";
+    };
+    let REQUIREMENT = "{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000000\",\"asset\":\"0xusdc\",\"payTo\":\"0xcanister\",\"extra\":{\"name\":\"USD Coin\",\"version\":\"2\"}}";
+    // The requirement a payer would like to be charged under.
+    let CHEAP = "{\"network\":\"eip155:8453\",\"amount\":\"1\",\"asset\":\"0xusdc\",\"payTo\":\"0xcanister\"}";
+    func bodyOf(payment : Text) : Text {
+      "{\"x402Version\":2,\"paymentPayload\":{\"x402Version\":2," # payment # "},\"paymentRequirements\":" # REQUIREMENT # "}";
+    };
+    func amountOf(body : Text) : ?Nat {
+      switch (HttpHandler.parseFacilitatorRequest(body)) { case (?p) { ?p.amount }; case (null) { null } };
+    };
+
+    test("an honest body: the price from the requirement, the authorization from the payment, in either order", func() {
+      let pay = "{\"x402Version\":2,\"accepted\":" # CHEAP # "," # signedPart("1000000") # "}";
+      for (body in [
+        bodyOf("\"accepted\":" # CHEAP # "," # signedPart("1000000")),
+        "{ \"paymentRequirements\" : " # REQUIREMENT # " ,\n \"paymentPayload\" : " # pay # " }\n",
+      ].values()) {
+        let ?p = HttpHandler.parseFacilitatorRequest(body) else { assert false; return };
+        assert (p.amount, p.payTo, p.asset, p.sig.network) == (1_000_000, "0xcanister", "0xusdc", "eip155:8453");
+        assert (p.sig.sender, p.sig.asset, p.sig.nonce.size()) == ("0xpayer", ?"0xusdc", 0);
+        let ?a = p.sig.authorization else { assert false; return };
+        assert (a.from, a.to, a.value, a.validAfter, a.validBefore) == ("0xpayer", "0xcanister", 1_000_000, 5, 9);
+        assert (a.nonce, a.v) == (Blob.fromArray(Array.tabulate<Nat8>(32, func(_) = 0x33)), 0);
+      };
+    });
+
+    // Red if the requirement is read from the first `"paymentRequirements"` in the text, as it was:
+    // each of these then parses to amount 1.
+    test("a payment that carries paymentRequirements itself is refused, wherever it puts it", func() {
+      for (planted in [
+        signedPart("1") # ",\"extensions\":{\"paymentRequirements\":" # CHEAP # "}",
+        signedPart("1") # ",\"paymentRequirements\":" # CHEAP,
+        "\"accepted\":{\"extra\":{\"paymentRequirements\":" # CHEAP # "}}," # signedPart("1"),
+        // A key that only ends in it, x"paymentRequirements, and one inside an array.
+        signedPart("1") # ",\"x\\\"paymentRequirements\":" # CHEAP,
+        signedPart("1") # ",\"extensions\":[{\"paymentRequirements\" : " # CHEAP # "}]",
+      ].values()) {
+        assert amountOf(bodyOf(planted)) == null;
+      };
+    });
+
+    // Red if only the payment is searched for a second one: the first body then parses, and the
+    // second reads amount 1, the first `amount` inside the server's own requirement.
+    test("a second paymentRequirements is refused outside the payment too", func() {
+      let pay = "\"paymentPayload\":{" # signedPart("1") # "}";
+      let planted = "\"paymentRequirements\":" # CHEAP;
+      let ?rest = Text.stripStart(REQUIREMENT, #text "{") else { assert false; return };
+      assert amountOf("{" # pay # ",\"context\":{" # planted # "},\"paymentRequirements\":" # REQUIREMENT # "}") == null;
+      assert amountOf("{" # pay # ",\"paymentRequirements\":{" # planted # "," # rest # "}") == null;
+    });
+
+    // Red if the reader treats the escaped spelling as the server's key.
+    test("the key written with an escape inside the payment does not replace the requirement", func() {
+      assert amountOf(bodyOf(signedPart("1") # ",\"extensions\":{\"\\u0070aymentRequirements\":" # CHEAP # "}")) == ?1_000_000;
+    });
+
+    test("a body whose own requirement is missing, repeated, escaped or not an object is refused", func() {
+      let pay = "\"paymentPayload\":{" # signedPart("1") # "}";
+      let req = "\"paymentRequirements\":";
+      assert amountOf("{" # pay # "," # req # REQUIREMENT # "}") == ?1_000_000; // the shape is right
+      assert amountOf("{" # pay # "}") == null;
+      assert amountOf("{" # pay # "," # req # CHEAP # "," # req # REQUIREMENT # "}") == null;
+      assert amountOf("{" # pay # "," # req # CHEAP # ",\"\\u0070aymentRequirements\":" # REQUIREMENT # "}") == null;
+      assert amountOf("{" # pay # "," # req # "[" # REQUIREMENT # "]}") == null;
+      assert amountOf("{" # pay # "," # req # CHEAP # "}," # req # REQUIREMENT # "}") == null; // text after the object
+      assert amountOf("{" # pay # "," # req # REQUIREMENT) == null; // cut short
+      assert amountOf("") == null;
+    });
+
+    // Red if a field missing from the requirement is looked up in the rest of the body: x402 v1
+    // names the price maxAmountRequired, and here the payer's own `amount` comes next.
+    test("a requirement without an amount is refused, not completed from the payment", func() {
+      assert amountOf("{\"paymentRequirements\":{\"network\":\"eip155:8453\",\"maxAmountRequired\":\"1000000\",\"asset\":\"0xusdc\",\"payTo\":\"0xcanister\"},\"paymentPayload\":{\"accepted\":" # CHEAP # "," # signedPart("1") # "}}") == null;
+    });
+
+    // Red if the authorization is read from the whole body: the planted fields come first.
+    test("the authorization is the one in paymentPayload.payload, not look-alike fields before it", func() {
+      let decoy = "\"accepted\":{\"extra\":{\"signature\":\"" # SIG # "\",\"from\":\"0xother\",\"to\":\"0xother\",\"value\":\"7\",\"nonce\":\"0x44\"}}";
+      let ?p = HttpHandler.parseFacilitatorRequest(bodyOf(decoy # "," # signedPart("1000000"))) else { assert false; return };
+      let ?a = p.sig.authorization else { assert false; return };
+      assert (p.sig.sender, a.from, a.to, a.value, a.nonce.size()) == ("0xpayer", "0xpayer", "0xcanister", 1_000_000, 32);
+      assert HttpHandler.parseFacilitatorRequest(bodyOf(decoy)) == null; // the decoy alone is no payment
+    });
+
+    // Red if the digits are read without a bound, or an oversized number is cut to a smaller one.
+    test("an oversized number is refused or out of range, and an oversized body is refused unread", func() {
+      let digits = Text.fromIter(Array.tabulate<Char>(10_000, func(_) = '9').values());
+      let ?p = HttpHandler.parseFacilitatorRequest(bodyOf(signedPart(digits))) else { assert false; return };
+      let ?a = p.sig.authorization else { assert false; return };
+      assert not EvmUtils.eip3009FieldsFit(a.value, a.validAfter, a.validBefore, Blob.toArray(a.nonce));
+      assert amountOf(Text.replace(bodyOf(signedPart("1")), #text "1000000", digits)) == null;
+      let honest = bodyOf(signedPart("1"));
+      let max = HttpHandler.MAX_FACILITATOR_BODY_CHARS;
+      func padded(n : Nat) : Text { honest # Text.fromIter(Array.tabulate<Char>(n - honest.size(), func(_) = ' ').values()) };
+      assert amountOf(padded(max)) == ?1_000_000;
+      assert amountOf(padded(max + 1)) == null;
     });
   });
 

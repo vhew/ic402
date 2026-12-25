@@ -105,26 +105,41 @@ module {
     // settled on-chain to its operator's registered payout address (no ServiceDefinition /
     // Candid change). Without one, EVM settlement can't pay the operator and rolls back.
     var operatorEvmPayout = HashMap.HashMap<Principal, Text>(8, Principal.equal, Principal.hash);
-    // L23: bound the payout map — it is stable-persisted, keyed by an attacker-mintable principal,
-    // and never GC'd, so without a cap an attacker could grow the canister heap + stable snapshot
-    // without bound. 10_000 operators (~150 bytes each) is far above any real operator set.
+    // L23: bound the payout map, which is stable-persisted. 10_000 operators (~150 bytes each) is
+    // far above any real operator set.
     let MAX_OPERATOR_PAYOUTS : Nat = 10_000;
 
+    // Whether `p` operates a registered service, enabled or not (services are never removed).
+    func operatesService(p : Principal) : Bool {
+      for (svc in services.vals()) { if (svc.operatorId == p) return true };
+      false;
+    };
+
     /// Register the calling operator's EVM payout address (0x, 20 bytes). The consuming
-    /// canister passes msg.caller and should require the caller be a registered operator.
+    /// canister passes msg.caller. Refused for a caller that operates no registered service, so
+    /// register the service first (it need not be enabled).
     public func setOperatorEvmPayout(caller : Principal, address : Text) : { #ok; #err : Text } {
       if (not Text.startsWith(address, #text "0x") or address.size() != 42) {
         return #err("Invalid EVM payout address: must be a 0x-prefixed 20-byte address");
       };
+      if (not operatesService(caller)) {
+        return #err("Only the operator of a registered service can set an EVM payout address: register the service first");
+      };
       // L23: reject a NEW principal's entry once the cap is reached (existing operators can still
-      // update their address). Bounds unbounded growth from mintable principals.
-      switch (operatorEvmPayout.get(caller)) {
-        case (null) {
-          if (operatorEvmPayout.size() >= MAX_OPERATOR_PAYOUTS) {
-            return #err("Operator payout registry is full");
+      // update their address). Earlier releases let anyone add an entry, so a full map is first
+      // rebuilt with only the entries of principals that operate a service.
+      if (operatorEvmPayout.get(caller) == null and operatorEvmPayout.size() >= MAX_OPERATOR_PAYOUTS) {
+        let kept = HashMap.HashMap<Principal, Text>(8, Principal.equal, Principal.hash);
+        for (svc in services.vals()) {
+          switch (operatorEvmPayout.get(svc.operatorId)) {
+            case (?a) { kept.put(svc.operatorId, a) };
+            case (null) {};
           };
         };
-        case (?_) {};
+        operatorEvmPayout := kept;
+        if (operatorEvmPayout.size() >= MAX_OPERATOR_PAYOUTS) {
+          return #err("Operator payout registry is full");
+        };
       };
       operatorEvmPayout.put(caller, address);
       #ok;
@@ -135,11 +150,13 @@ module {
       operatorEvmPayout.get(operator);
     };
 
-    /// Parse a CAIP-2 EVM network string ("eip155:8453") to its chain id, or null.
+    /// Parse a CAIP-2 EVM network string ("eip155:8453") to its chain id, or null. Null above 20
+    /// digits, as Utils.extractChainId.
     public func parseChainId(network : Text) : ?Nat {
       let prefix = "eip155:";
       if (not Text.startsWith(network, #text prefix)) return null;
       let rest = Text.replace(network, #text prefix, "");
+      if (rest.size() > 20) return null;
       var n : Nat = 0;
       var any = false;
       for (c in rest.chars()) {

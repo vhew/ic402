@@ -24,13 +24,14 @@ import EvmUtils "../src/ic402/EvmUtils";
 import Principal "mo:base/Principal";
 import Blob "mo:base/Blob";
 import Array "mo:base/Array";
+import Nat "mo:base/Nat";
 import Text "mo:base/Text";
 import Iter "mo:base/Iter";
 import SHA256 "mo:sha2/Sha256";
 import { test; suite } "mo:test/async";
 
 let canisterP = Principal.fromText("aaaaa-aa");
-let payerP = Principal.fromText("2vxsx-fae");
+let payerP = Principal.fromText("rrkah-fqaaa-aaaaa-aaaaq-cai"); // not the anonymous principal: it cannot open a session
 
 // The canister's derived EVM address in these fixtures (also the real-signature fixture's `to`).
 let canisterEvm = "0x1111111111111111111111111111111111111111";
@@ -153,12 +154,16 @@ await suite("E5: AuthorizationGuard — one broadcast per authorization", func()
   });
 
   await test("an entry lives until validBefore, and at most 24 hours", func() : async () {
-    // Mutation: drop the 24-hour cap (expiresAt = validBefore).
+    // Mutations: drop the 24-hour cap (expiresAt = validBefore); or claim an authorization past its
+    // validBefore again.
     let g = EvmSender.AuthorizationGuard();
     let k = g.key(84532, tokenA, EvmUtils.hexToBytes(signer), Blob.toArray(b32));
     assert g.claim(k, 100, 0) == #ok;
     assert g.claim(k, 100, 99) == #seen(null);
-    assert g.claim(k, 100, 100) == #ok; // expired at validBefore — the chain refuses it from then on
+    // Past validBefore the chain refuses it, so while the entry is remembered it is not claimed for a
+    // second broadcast either: the answer names the first one.
+    g.noteTx(k, "0xabc");
+    assert g.claim(k, 100, 100) == #seen(?"0xabc");
     let k2 = g.key(84532, tokenA, EvmUtils.hexToBytes(signer), Blob.toArray(Blob.fromArray(Array.tabulate<Nat8>(32, func(_ : Nat) : Nat8 { 2 }))));
     assert g.claim(k2, 9_999_999_999, 0) == #ok;
     assert g.claim(k2, 9_999_999_999, 86_399) == #seen(null);
@@ -174,7 +179,244 @@ await suite("E5: AuthorizationGuard — one broadcast per authorization", func()
     assert snd.broadcastAuthorizations.claim(k, 9_999_999_999, 0) == #ok;
     snd.broadcastAuthorizations.noteTx(k, "0xfeed");
     switch (await m.openSession(payerP, intent, clientCfg, signed)) {
-      case (#err(#settlementPending(msg))) { assert Text.contains(msg, #text "0xfeed") };
+      // Word for word: a payment that is still pending keeps the answer it had.
+      case (#err(#settlementPending(msg))) {
+        assert msg == "This EIP-3009 authorization was already broadcast by this canister in tx 0xfeed — it is not broadcast again. Do NOT sign a new payment until that tx resolves: re-poll confirmEvmTransaction with its hash. If it reverted and authorizationState shows the authorization unused on chain, sign a fresh one.";
+      };
+      case (_) { assert false };
+    };
+  });
+});
+
+await suite("2.31.0: a settled authorization is remembered as settled", func() : async () {
+  let from = EvmUtils.hexToBytes(signer);
+  func auth(s : Types.PaymentSignature) : Types.Eip3009Authorization {
+    switch (s.authorization) { case (?a) { a }; case (null) { assert false; loop {} } };
+  };
+
+  await test("AuthorizationGuard: lookup says broadcast, then settled with its tx; a settled one is never claimed again", func() : async () {
+    // Mutations: noteSettled does not store the state (lookup stays #broadcast); lookup does not read
+    // it; or claim lets a settled entry go once it expired (a second broadcast of it).
+    let g = EvmSender.AuthorizationGuard();
+    let a = auth(signed);
+    let k = g.key(84532, tokenA, from, Blob.toArray(b32));
+    assert g.lookup(84532, tokenA, a, 0) == null;
+    assert g.claim(k, a.validBefore, 0) == #ok;
+    assert g.lookup(84532, tokenA, a, 0) == ?#broadcast;
+    g.noteTx(k, "0xfeed");
+    assert g.lookup(84532, tokenA, a, 0) == ?#broadcast; // broadcast, not confirmed
+    // Not settled: the hold ends after 24 hours, as before, and lookup agrees with claim.
+    assert g.lookup(84532, tokenA, a, 86_400) == null;
+    g.noteSettled(k, "0xfeed");
+    assert g.lookup(84532, tokenA, a, 0) == ?#settled("0xfeed");
+    assert g.lookup(84532, tokenA, a, 86_400) == ?#settled("0xfeed");
+    assert g.claim(k, a.validBefore, 86_400) == #seen(?"0xfeed");
+    // An entry that was dropped is not made again.
+    g.release(k);
+    g.noteSettled(k, "0xfeed");
+    assert g.size() == 0;
+  });
+
+  await test("AuthorizationGuard: a full guard keeps what closed within the last day, dropping one entry at a time", func() : async () {
+    // Mutation: drop every expired entry when full. Then one more payment makes the canister forget
+    // that a payment of minutes ago settled, and its payer is asked for a new one.
+    let g = EvmSender.AuthorizationGuard();
+    for (i in Iter.range(0, 9_998)) { assert g.claim(Nat.toText(i), 500 + i % 2, 400) == #ok };
+    let a = { auth(signed) with validBefore = 900 };
+    let k = g.key(84532, tokenA, from, Blob.toArray(b32));
+    assert g.claim(k, a.validBefore, 600) == #ok;
+    g.noteSettled(k, "0xfeed");
+    assert g.claim("another", 1_500, 1_000) == #ok; // full, and every other window has closed
+    assert g.size() == 10_000;
+    assert g.lookup(84532, tokenA, a, 1_000) == ?#settled("0xfeed");
+    // A day later the closed ones go together.
+    assert g.claim("later", 90_000, 87_000) == #ok;
+    assert g.size() == 3; // the settled one (its day ends at 87_300), "another" and "later"
+  });
+
+  await test("AuthorizationGuard: lookup answers for that payer, nonce, token and chain only, and refuses oversized fields", func() : async () {
+    // Mutations: drop the length checks in lookup, or leave the token, chain, payer or nonce out of
+    // the key it reads.
+    let g = EvmSender.AuthorizationGuard();
+    let a = auth(signed);
+    let k = g.key(84532, tokenA, from, Blob.toArray(b32));
+    assert g.claim(k, a.validBefore, 0) == #ok;
+    g.noteSettled(k, "0xfeed");
+    assert g.lookup(84532, "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", { a with from = Text.toLowercase(signer) }, 0) == ?#settled("0xfeed");
+    assert g.lookup(8453, tokenA, a, 0) == null;
+    assert g.lookup(84532, "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", a, 0) == null;
+    assert g.lookup(84532, tokenA, { a with from = "0x2222222222222222222222222222222222222222" }, 0) == null;
+    assert g.lookup(84532, tokenA, { a with nonce = Blob.fromArray(Array.tabulate<Nat8>(32, func(_ : Nat) : Nat8 { 2 })) }, 0) == null;
+    assert g.lookup(84532, tokenA, { a with nonce = Blob.fromArray([1]) }, 0) == null;
+    assert g.lookup(84532, tokenA, { a with from = "0x" }, 0) == null;
+    // Too long to be an address: refused on its length, not decoded and looked up. An entry under the
+    // decoded bytes of the long text shows the difference.
+    let long = tokenA # "aa";
+    assert g.claim(g.key(84532, long, from, Blob.toArray(b32)), a.validBefore, 0) == #ok;
+    assert g.lookup(84532, long, a, 0) == null;
+  });
+
+  await test("the answer names the tx, says do NOT retry payment, and alreadySettledTx reads the tx back", func() : async () {
+    // Mutations: drop the words the client reads; or alreadySettledTx matches another answer.
+    let text = EvmSender.alreadySettledText("0xfeed");
+    // Hosts written against 2.30.0 match this opening to say "do not pay again".
+    assert Text.startsWith(text, #text "This EIP-3009 authorization was already broadcast by this canister");
+    assert Text.contains(text, #text "do NOT retry payment");
+    assert Text.contains(text, #text "a receipt was already issued");
+    assert Text.contains(text, #text "nothing more is owed");
+    assert not Text.contains(text, #text "retry this same payment"); // the client's "retry" marker
+    assert EvmSender.alreadySettledTx(text) == ?"0xfeed";
+    assert EvmSender.alreadySettledTx(EvmSender.alreadyBroadcastText(?"0xfeed")) == null;
+    assert EvmSender.alreadySettledTx(EvmSender.alreadyBroadcastText(null)) == null;
+    assert EvmSender.alreadySettledTx("Caller is blocked") == null;
+  });
+
+  await test("Sessions: a deposit that already settled is answered so, also after its intent or window closed", func() : async () {
+    // Mutations: drop the #settled answer in openEvmSession (the open answers pending from the claim,
+    // or, past the window, fails its signature); or move it below the expiry checks.
+    let snd = EvmSender.EvmSender("k", null);
+    let m = mkSessions(?snd);
+    let late = authz(100, b32); // under MIN_VALIDITY_SECONDS left (the test clock stands at 0 s)
+    let k = snd.broadcastAuthorizations.key(84532, tokenA, from, Blob.toArray(b32));
+    assert snd.broadcastAuthorizations.claim(k, 9_999_999_999, 0) == #ok;
+    snd.broadcastAuthorizations.noteSettled(k, "0xfeed");
+    for ((i, s) in [(intent, signed), (intent, late), ({ intent with expiry = 0 }, signed)].values()) {
+      switch (await m.openSession(payerP, i, clientCfg, s)) {
+        case (#err(#settlementPending(msg))) { assert msg == EvmSender.alreadySettledText("0xfeed") };
+        case (_) { assert false };
+      };
+    };
+    // Another payer's authorization with the same nonce is not that one: its own check answers it.
+    let other = { signed with authorization = ?{ auth(signed) with from = "0x2222222222222222222222222222222222222222" } };
+    switch (await m.openSession(payerP, intent, clientCfg, other)) {
+      case (#err(#invalidSignature(_))) {};
+      case (_) { assert false };
+    };
+  });
+
+  await test("Sessions: a deposit still pending is not told that nothing was sent when its window closes", func() : async () {
+    // Mutation: drop skipWindow in openEvmSession — the answer is #expired("... Nothing was signed or
+    // sent; sign a new one ..."), and the payer pays twice. (The fixture signature covers another
+    // validBefore, so past the window check this open is refused at the signature.)
+    let snd = EvmSender.EvmSender("k", null);
+    let m = mkSessions(?snd);
+    let late = authz(100, b32);
+    switch (await m.openSession(payerP, intent, clientCfg, late)) { case (#err(#expired(_))) {}; case (_) { assert false } };
+    let k = snd.broadcastAuthorizations.key(84532, tokenA, from, Blob.toArray(b32));
+    assert snd.broadcastAuthorizations.claim(k, 100, 0) == #ok;
+    snd.broadcastAuthorizations.noteTx(k, "0xfeed");
+    switch (await m.openSession(payerP, intent, clientCfg, late)) { case (#err(#invalidSignature(_))) {}; case (_) { assert false } };
+  });
+
+  await test("Sessions: a deposit still pending is answered so after its intent expired; another one is asked for a fresh intent", func() : async () {
+    // Mutation: apply the intent's expiry to a remembered deposit — the answer is #expired("...
+    // Request a fresh intent ..."), and the payer signs a second deposit.
+    let snd = EvmSender.EvmSender("k", null);
+    let m = mkSessions(?snd);
+    let lapsed = { intent with expiry = 0 };
+    switch (await m.openSession(payerP, lapsed, clientCfg, signed)) { case (#err(#expired(_))) {}; case (_) { assert false } };
+    let k = snd.broadcastAuthorizations.key(84532, tokenA, from, Blob.toArray(b32));
+    assert snd.broadcastAuthorizations.claim(k, 9_999_999_999, 0) == #ok;
+    snd.broadcastAuthorizations.noteTx(k, "0xfeed");
+    switch (await m.openSession(payerP, lapsed, clientCfg, signed)) {
+      case (#err(#settlementPending(msg))) { assert msg == EvmSender.alreadyBroadcastText(?"0xfeed") };
+      case (_) { assert false };
+    };
+  });
+
+  await test("Sessions: what happens to the deposit's first use between openSession and openEvmSession counts", func() : async () {
+    // openEvmSession runs in a later message than openSession; `between` runs in the one in between.
+    // Mutation: look the authorization up in openSession instead. One that settles in between then
+    // reads "already broadcast" (the runbook takes that as "no receipt exists"); one whose send
+    // failed in between is sent under an expired intent (the interpreter traps on Cycles.balance()).
+    let snd = EvmSender.EvmSender("k", null);
+    let guard = snd.broadcastAuthorizations;
+    let k = guard.key(84532, tokenA, from, Blob.toArray(b32));
+    func openWhile(i : Types.SessionIntent, between : () -> ()) : async Types.PaymentResult {
+      assert guard.claim(k, 9_999_999_999, 0) == #ok;
+      let opening = mkSessions(?snd).openSession(payerP, i, clientCfg, signed);
+      let other = async { between() };
+      let res = await opening;
+      await other;
+      switch (res) { case (#err(e)) { e }; case (#ok(_)) { assert false; loop {} } };
+    };
+    assert (await openWhile(intent, func() { guard.noteSettled(k, "0xfeed") })) == #settlementPending(EvmSender.alreadySettledText("0xfeed"));
+    guard.release(k);
+    switch (await openWhile({ intent with expiry = 0 }, func() { guard.release(k) })) {
+      case (#expired(msg)) { assert Text.contains(msg, #text "Request a fresh intent") };
+      case (_) { assert false };
+    };
+  });
+});
+
+await suite("2.31.0: who may open an EVM session, and where it pays out", func() : async () {
+  func sessionsWith(policy : Policy.Engine, snd : EvmSender.EvmSender) : Sessions.Sessions {
+    Sessions.Sessions(
+      canisterP, config(null, null), policy, Escrow.EscrowManager(canisterP), EvmEscrow.EvmEscrowManager(),
+      ?snd, { get = func() : ?Text { ?canisterEvm } },
+    );
+  };
+
+  await test("the anonymous principal cannot open a session on either rail; a session it already holds still closes", func() : async () {
+    // Mutations: drop the isAnonymous check in openSession — the opens go on to their next check (the
+    // forged signature; the token). Move it below the rate limiter — the second open reads "Rate limit
+    // exceeded", and so do the vouchers of a session it already holds. Or refuse it in closeSession
+    // too: the deposit is then stuck.
+    let anonymous = Principal.fromText("2vxsx-fae");
+    let policy = Policy.Engine();
+    policy.setGlobalPolicy({ policy.getGlobalPolicy() with rateLimitPerMinute = ?1 });
+    let m = sessionsWith(policy, EvmSender.EvmSender("k", null));
+    let icpIntent = { intent with network = "icp:1"; token = "ckUSDC"; recipient = Principal.toText(canisterP) };
+    for (i in [intent, icpIntent].values()) {
+      switch (await m.openSession(anonymous, i, clientCfg, { signed with publicKey = null })) {
+        case (#err(#policyDenied(msg))) { assert msg == Sessions.ANONYMOUS_PAYER };
+        case (_) { assert false };
+      };
+    };
+    assert policy.checkVoucher(anonymous, 1) == #ok; // the refused opens spent none of its rate limit
+    m.loadStable([{ evmSession("sess-1", canisterEvm, 0, 0) with payer = anonymous }]);
+    switch (await m.closeSession(anonymous, "sess-1")) { case (#ok(_)) {}; case (_) { assert false } };
+  });
+
+  await test("a blocked paying address is refused before its signature is checked; an allowlist of principals is not asked about it", func() : async () {
+    // Mutations: drop the isBlocked check in openEvmSession (the forged signature is what gets
+    // refused, and the real one goes on); ask isBlocked about the raw text; or refuse the address with
+    // the whole access check (checkCharge), whose allowlist holds principals.
+    let policy = Policy.Engine();
+    let snd = EvmSender.EvmSender("k", null);
+    let m = sessionsWith(policy, snd);
+    let blockedPolicy = { policy.getGlobalPolicy() with allowedCallers = ?[payerP]; blockedCallers = ?[Policy.evmPolicyPrincipal(Text.toLowercase(signer))] };
+    policy.setGlobalPolicy(blockedPolicy);
+    let forged = { signed with authorization = switch (signed.authorization) { case (?a) { ?{ a with r = b32 } }; case (null) { null } } };
+    for (s in [forged, signed].values()) {
+      switch (await m.openSession(payerP, intent, clientCfg, s)) {
+        case (#err(#policyDenied(msg))) { assert Text.contains(msg, #text "address is blocked") };
+        case (_) { assert false };
+      };
+    };
+    // Not blocked: past the policy (the calling principal is on the allowlist, the address is not) to
+    // the signature check.
+    policy.setGlobalPolicy({ blockedPolicy with blockedCallers = null });
+    switch (await m.openSession(payerP, intent, clientCfg, forged)) {
+      case (#err(#invalidSignature(_))) {};
+      case (_) { assert false };
+    };
+  });
+
+  await test("an intent that pays out to another address is refused before anything is sent; the open slot is free again", func() : async () {
+    // Mutation: drop the recipient check in openEvmSession — the open goes on, and the close pays the
+    // consumed part to that address.
+    let m = sessionsWith(Policy.Engine(), EvmSender.EvmSender("k", null));
+    let forged = { signed with authorization = switch (signed.authorization) { case (?a) { ?{ a with r = b32 } }; case (null) { null } } };
+    for (recipient in ["0x2222222222222222222222222222222222222222", Principal.toText(canisterP), ""].values()) {
+      switch (await m.openSession(payerP, { intent with recipient }, clientCfg, forged)) {
+        case (#err(#policyDenied(msg))) { assert Text.contains(msg, #text canisterEvm) and Text.contains(msg, #text "Nothing was charged") };
+        case (_) { assert false };
+      };
+    };
+    // The canister's own address passes, in any letter case, to the signature check.
+    switch (await m.openSession(payerP, { intent with recipient = "0X" # Text.trimStart(canisterEvm, #text "0x") }, clientCfg, forged)) {
+      case (#err(#invalidSignature(_))) {};
       case (_) { assert false };
     };
   });
@@ -475,8 +717,8 @@ await suite("2.23.1: simulate before signing", func() : async () {
   });
 
   await test("the refusals say nothing was signed or sent; only 'could not check' and 'busy' invite the same payment again", func() : async () {
-    // Mutation: a text change that makes @ic402/client (marker "retry this same payment") read a
-    // revert as transient, or "could not check" / busy as final.
+    // Mutation: a text change that invites a retry (marker "retry this same payment") after a
+    // revert, or makes "could not check" / busy read as final.
     let rev = EvmSender.simulationRevertedText("x");
     let unk = EvmSender.simulationUnknownText("x");
     assert Text.contains(rev, #text "Nothing was signed or sent") and not Text.contains(rev, #text "retry this same payment");
@@ -597,6 +839,7 @@ await suite("2.23.1: what the simulation does not see", func() : async () {
     // Mutation: drop the margin at any of the three (validBefore 100 then passes the window check
     // and fails on its signature, which is over another validBefore).
     let gate = Gateway.Gateway(config(null, null), canisterP);
+    gate.loadStable({ gate.toStable() with evmRecipient = ?canisterEvm }); // verifyPayment needs it derived
     switch (await gate.settle(authz(100, b32), ?5000)) { case (#expired(m)) { assert m == EvmSender.EXPIRES_TOO_SOON }; case (_) { assert false } };
     assert gate.verifyPayment(authz(100, b32), 5000, canisterEvm, tokenA).invalidReason == ?"invalid_exact_evm_payload_authorization_valid_before";
     let m = mkSessions(?EvmSender.EvmSender("k", null));
@@ -688,7 +931,7 @@ await suite("2.23.1: what the simulation does not see", func() : async () {
   });
 
   await test("the cooling and budget texts: cooling is final, the budget invites the same payment again", func() : async () {
-    // Mutation: a text change that makes @ic402/client read cooling as transient, or the budget as final.
+    // Mutation: a text change that makes cooling invite a retry, or the budget read as final.
     assert not Text.contains(EvmSender.payerCoolingText(1), #text "retry this same payment");
     assert Text.contains(EvmSender.SIMULATION_BUSY, #text "retry this same payment");
   });
@@ -708,6 +951,33 @@ await suite("2.23.1: the EVM-RPC consensus config names a total for default prov
     assert threshold(EvmRpc.consensusConfig(#Custom({ chainId = 43114; services = [] }))) == ?{ total = null; min = 2 };
     assert threshold(EvmRpc.consensusConfig(#BaseMainnet(?[#Ankr]))) == ?{ total = null; min = 2 };
     assert EvmRpc.rpcServices(8453) == ?#BaseMainnet(null); // what the sender passes for Base
+  });
+
+  await test("Avalanche: three providers on mainnet and on Fuji, pinned", func() : async () {
+    // The provider table is static and compiled into every consumer, and nothing in CI contacts
+    // these endpoints: the third mainnet provider had stopped resolving and nobody saw it. This
+    // pins both lists so that an edit is deliberate; scripts/probe-evm-rpc-providers.sh asks each
+    // endpoint for its chain id before a release.
+    // Mutation: any URL changed, or a list cut to two (2-of-2: one provider down parks the chain).
+    let api = func(url : Text) : EvmRpc.RpcApi { { url; headers = null } };
+    let mainnet : ?EvmRpc.RpcServices = ?#Custom({
+      chainId = 43114 : Nat64;
+      services = [
+        api("https://api.avax.network/ext/bc/C/rpc"),
+        api("https://avalanche-c-chain-rpc.publicnode.com"),
+        api("https://avalanche-mainnet.gateway.tenderly.co"),
+      ];
+    });
+    let fuji : ?EvmRpc.RpcServices = ?#Custom({
+      chainId = 43113 : Nat64;
+      services = [
+        api("https://api.avax-test.network/ext/bc/C/rpc"),
+        api("https://avalanche-fuji-c-chain-rpc.publicnode.com"),
+        api("https://avalanche-fuji.drpc.org"),
+      ];
+    });
+    assert EvmRpc.rpcServices(43114) == mainnet;
+    assert EvmRpc.rpcServices(43113) == fuji;
   });
 });
 
@@ -746,7 +1016,7 @@ await suite("2.23.2: a chain the canister cannot pay gas on", func() : async () 
 
   await test("a broadcast the canister cannot pay gas for is told apart; the stop's refusal is final", func() : async () {
     // Mutation: isInsufficientGas misses classifySend's text or matches other errors; the stop text
-    // invites a retry (@ic402/client would read it as transient) or drops the chain or the end.
+    // invites a retry or drops the chain or the end.
     switch (EvmSender.classifySend(#Consistent(#Ok(#InsufficientFunds)), "0xab")) {
       case (#err(e)) {
         assert EvmSender.isInsufficientGas(e);
@@ -955,6 +1225,10 @@ await suite("2.24.0: settleToSplit", func() : async () {
       case (#invalidSignature(e)) { assert Text.contains(e, #text "must be the canister's EVM address") };
       case (_) { assert false };
     };
+    // verifyPayment answers for settle, so it refuses the split too, even as the payTo it is given
+    // (red if it compares `to` with that payTo only). precheckEvmPayment is the check for a split.
+    assert gate.verifyPayment(toAddr(split), 5000, split, tokenA).invalidReason == ?"invalid_exact_evm_payload_recipient_mismatch";
+    assert gate.precheckEvmPayment(toAddr(split), 5000, ?{ finder; finderShareBps = 500 }) == #ok;
     switch (await gate.settleToSplit({ toAddr(split) with network = "icp:1" }, ?5000, { finder; finderShareBps = 500 })) {
       case (#networkNotSupported(_)) {};
       case (_) { assert false };

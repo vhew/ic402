@@ -342,6 +342,22 @@ suite("Policy.Engine", func() {
     };
   });
 
+  test("isBlocked reads the caller's own policy where it has one, else the global one; not the allowlist", func() {
+    // Mutations: read the global policy only, or the allowlist too.
+    let engine = Policy.Engine();
+    let open = { engine.getGlobalPolicy() with allowedCallers = ?[caller2] };
+    let blocking = { open with blockedCallers = ?[caller1] };
+    engine.setGlobalPolicy(open);
+    assert(not engine.isBlocked(caller1));
+    engine.setCallerPolicy(caller1, blocking);
+    assert(engine.isBlocked(caller1));
+    engine.setGlobalPolicy(blocking);
+    engine.setCallerPolicy(caller1, open);
+    assert(not engine.isBlocked(caller1));
+    engine.removeCallerPolicy(caller1);
+    assert(engine.isBlocked(caller1) and not engine.isBlocked(caller2));
+  });
+
   // C-9: the deposit is reserved against the daily bucket ONCE, at open. checkVoucher
   // must not re-charge each voucher delta against the daily limit, or a funded session
   // whose deposit nears maxPerDay becomes unusable.

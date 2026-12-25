@@ -142,6 +142,13 @@ module {
     nothingMoved and (not wasExpired or EvmSender.sendCanWait(err));
   };
 
+  /// The refusal when the anonymous principal opens a session. Every caller without an identity is
+  /// that one principal: any of them could close the session, and all of them would share its one
+  /// open slot, daily limit and rate limit.
+  public let ANONYMOUS_PAYER : Text = "The anonymous principal cannot open a paid session: anyone calling without an identity is that principal, so anyone could close the session or use up its limits. Call with an identity of your own (a key pair is enough). Nothing was charged.";
+
+  let INTENT_EXPIRED : Text = "Session intent expired — intents carry a nanosecond expiry set by the server. Request a fresh intent (requestSession/offerSession) and open the session before it lapses.";
+
   /// 2.22.0: the token an ICP session opened with `intentToken` (resolved to `ledger`) stores: "icp:*"
   /// as given, anything else as the ledger's principal text. A token matched by its configured
   /// SYMBOL must not be stored as the symbol: a close reads a stored symbol as a pre-2.22.0 session,
@@ -356,8 +363,13 @@ module {
     /// The credited deposit is min(intent.suggestedDeposit, clientConfig.maxDeposit), and must
     /// meet intent.minDeposit. `sig.publicKey` MUST be the payer's 32-byte Ed25519 key (used to
     /// verify vouchers); `sig.signature` is unused for sessions. `caller` MUST be the
-    /// authenticated msg.caller — it becomes the session payer with close/refund rights.
+    /// authenticated msg.caller — it becomes the session payer with close/refund rights. The
+    /// anonymous principal is refused (ANONYMOUS_PAYER). `intent` MUST be the one this canister
+    /// built, never one the caller supplied: nothing here records what offerSession returned.
     ///
+    /// EVM: intent.recipient must be the canister's own derived EVM address, where the deposit goes
+    /// and the consumed part stays; before, a close paid that part to any recipient the intent
+    /// named. A paying address on the blocklist (Policy.evmPolicyPrincipal) is refused.
     /// EVM: may return #err(#settlementPending(...)): the deposit tx was broadcast but not
     /// confirmed — NO session exists; the deposit is tracked for reconcileEvmDeposit(txHash).
     /// ICP (2.21.0): the ledger's fee is queried first; if it cannot be (a stopped ledger), the open
@@ -375,21 +387,23 @@ module {
       clientConfig : Types.SessionConfig,
       sig : Types.PaymentSignature,
     ) : async { #ok : Types.SessionState; #err : Types.PaymentResult } {
+      // Before the rate limiter: sessions opened by older versions still spend from this principal's bucket.
+      if (Principal.isAnonymous(caller)) { return #err(#policyDenied(ANONYMOUS_PAYER)) };
+
       // M-3: Rate-limit session open attempts (uses policy engine's per-caller rate limiter)
       switch (policy.checkCharge(caller, 0)) {
         case (#denied(r)) { return #err(#policyDenied(r)) };
         case (#ok) {};
       };
 
-      // M-2: Check intent expiry before processing
-      if (Time.now() > intent.expiry) {
-        return #err(#expired("Session intent expired — intents carry a nanosecond expiry set by the server. Request a fresh intent (requestSession/offerSession) and open the session before it lapses."));
-      };
-
-      // Dispatch: EVM or ICP?
+      // Dispatch: EVM or ICP? The EVM open checks the intent's expiry itself, once it has looked up
+      // the deposit's authorization.
       if (isEvmNetwork(intent.network)) {
         return await openEvmSession(caller, intent, clientConfig, sig);
       };
+
+      // M-2: Check intent expiry before processing
+      if (Time.now() > intent.expiry) { return #err(#expired(INTENT_EXPIRED)) };
 
       // ── ICP session via ICRC-2 escrow ──
 
@@ -581,6 +595,15 @@ module {
 
     // ── EVM session open ──
 
+    // What the EVM sender remembers of this open's deposit authorization (AuthorizationGuard.lookup),
+    // or null. A map read, made before anything of the deposit is verified.
+    func rememberedDeposit(intent : Types.SessionIntent, sig : Types.PaymentSignature) : ?EvmSender.RememberedAuthorization {
+      do ? {
+        let nowSeconds = Int.abs(Time.now() / 1_000_000_000);
+        evmSenderSource()!.broadcastAuthorizations.lookup(extractChainId(intent.network)!, intent.token, sig.authorization!, nowSeconds)!;
+      };
+    };
+
     /// Open a session with an EVM USDC deposit via EIP-3009.
     /// The client signs a TransferWithAuthorization for the deposit amount.
     /// The canister verifies the EIP-712 signature locally, then executes
@@ -592,6 +615,21 @@ module {
       clientConfig : Types.SessionConfig,
       sig : Types.PaymentSignature,
     ) : async { #ok : Types.SessionState; #err : Types.PaymentResult } {
+      // As Gateway.settleCore: a deposit authorization that already opened a session (or paid a
+      // charge) is answered before the checks below, whose refusals ask for a new payment. One still
+      // pending skips the intent's expiry here and the validity window below: it must still verify,
+      // and the claim then answers pending. Looked up in this message, not in openSession's: the
+      // first use of the authorization can settle, or fail before its broadcast, between the two.
+      let remembered = rememberedDeposit(intent, sig);
+      switch (remembered) {
+        case (?#settled(tx)) { return #err(#settlementPending(EvmSender.alreadySettledText(tx))) };
+        case (?#broadcast) {};
+        case (null) {
+          // M-2: Check intent expiry before processing
+          if (Time.now() > intent.expiry) { return #err(#expired(INTENT_EXPIRED)) };
+        };
+      };
+
       // M-3: Rate-limit session open attempts
       switch (policy.checkCharge(caller, 0)) {
         case (#denied(r)) { return #err(#policyDenied(r)) };
@@ -652,10 +690,20 @@ module {
         sessionOpenLocks.delete(caller);
         return #err(#invalidSignature("EIP-3009 authorization fields out of range: value, validAfter and validBefore must fit uint256 and the nonce must be 32 bytes"));
       };
+      // One already broadcast skips the window, so it hears pending from the claim below, not
+      // "nothing was sent".
       let nowSeconds = Int.abs(Time.now() / 1_000_000_000);
-      if (nowSeconds < authz.validAfter) { sessionOpenLocks.delete(caller); return #err(#expired("Authorization not yet valid")) };
+      let skipWindow = remembered != null;
+      if (not skipWindow and nowSeconds < authz.validAfter) { sessionOpenLocks.delete(caller); return #err(#expired("Authorization not yet valid")) };
       // 2.23.1: and it must stay valid long enough to land (EvmSender.MIN_VALIDITY_SECONDS).
-      if (EvmSender.expiresTooSoon(authz.validBefore, nowSeconds)) { sessionOpenLocks.delete(caller); return #err(#expired(EvmSender.EXPIRES_TOO_SOON)) };
+      if (not skipWindow and EvmSender.expiresTooSoon(authz.validBefore, nowSeconds)) { sessionOpenLocks.delete(caller); return #err(#expired(EvmSender.EXPIRES_TOO_SOON)) };
+
+      // The blocklist names EVM payers by their address (docs/security-model.md §3), so it is asked
+      // about `from` too: any principal can submit a blocked address's authorization.
+      if (policy.isBlocked(Policy.evmPolicyPrincipal(authz.from))) {
+        sessionOpenLocks.delete(caller);
+        return #err(#policyDenied("The paying EVM address is blocked"));
+      };
 
       // Extract chain ID
       let chainId = switch (extractChainId(intent.network)) {
@@ -679,6 +727,12 @@ module {
       if (not EvmUtils.addressesEqual(authz.to, canisterEvmAddr)) {
         sessionOpenLocks.delete(caller);
         return #err(#invalidSignature("EIP-3009 deposit recipient (to) must be the canister's EVM address (" # canisterEvmAddr # ")"));
+      };
+      // The intent's recipient is what a close pays the consumed part to. Any other address would let
+      // whoever wrote the intent (a payer, if the integrator passes the client's back in) take it.
+      if (not EvmUtils.addressesEqual(intent.recipient, canisterEvmAddr)) {
+        sessionOpenLocks.delete(caller);
+        return #err(#policyDenied("An EVM session pays out only to this canister's own EVM address (" # canisterEvmAddr # "): the session intent must name it as recipient (Gateway.evmSessionParams returns it). Nothing was charged."));
       };
 
       // Validate authorization amount. SEC-0: the signed value must EQUAL the credited deposit.
@@ -979,6 +1033,7 @@ module {
         };
 
         sessions.put(sessionId, session);
+        sender.broadcastAuthorizations.noteSettled(authKey, depositTxHash); // a replay hears "already settled"
         // Self-arming expiry: second of the two session-CREATING paths (see the contract above).
         armExpiryTimer<system>();
         policy.recordSpend(caller, deposit);

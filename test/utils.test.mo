@@ -154,6 +154,14 @@ suite("Utils", func() {
       assert(Utils.extractJsonField("{\"a\": \"nonce\" , \"b\": \"x\"}", "nonce") == "");
     });
 
+    // 2.31.0. Red if '.', 'e' or 'E' ends the number before any digit was read: a word is no number.
+    test("a value that does not start with a digit reads as 0, also when it starts with e or .", func() {
+      for (v in ["\"exact\"", "\"eip155:8453\"", "\".5\"", "\"E\"", "\"abc\"", "true"].values()) {
+        assert(Utils.extractJsonNatField("{\"x\":" # v # "}", "x") == 0);
+      };
+      assert(Utils.extractJsonNatField("{\"x\":1e3}", "x") == 2 ** 256);
+    });
+
     // I10 (2.22.0): the rewrite keeps the old scan semantics on compact JSON. Red if the string
     // reader takes a key whose value is not a string (it skipped those before).
     test("I10: first occurrence wins, nested keys count, non-string values are skipped, as before", func() {
@@ -162,6 +170,77 @@ suite("Utils", func() {
       assert(Utils.extractJsonField("{\"outer\":{\"nonce\":\"inner\"},\"nonce\":\"top\"}", "nonce") == "inner");
       assert(Utils.extractJsonField("{\"nonce\":5,\"nonce\":\"s\"}", "nonce") == "s");
       assert(Utils.extractJsonField("{\"name\":\"", "name") == "");
+    });
+  });
+
+  // ── Bounded numbers ──
+  //
+  // The payer writes these digits, and reading n of them cost time and memory with n squared:
+  // about 1 GB for 50,000.
+
+  suite("bounded numbers", func() {
+    func nines(n : Nat) : Text { Text.fromIter(Array.tabulate<Char>(n, func(_) = '9').values()) };
+    let UINT256_MAX = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+
+    // Red if the digits are read without a bound (the value is then larger), or if reading stops
+    // early and returns what it has (smaller, and it could pass for a price).
+    test("extractJsonNatField: a number past uint256 reads as exactly 2^256, never as a smaller one", func() {
+      func v(digits : Text) : Nat { Utils.extractJsonNatField("{\"value\":\"" # digits # "\"}", "value") };
+      assert v(UINT256_MAX) == 2 ** 256 - 1; // the largest real value still reads exactly
+      assert v(nines(78)) == 2 ** 256;
+      assert v(nines(79)) == 2 ** 256;
+      assert v(nines(10_000)) == 2 ** 256;
+      assert v(UINT256_MAX # "0") == 2 ** 256;
+      assert v("000" # UINT256_MAX) == 2 ** 256 - 1; // leading zeros are not size
+      assert Utils.extractJsonNatField("{\"value\":" # nines(10_000) # "}", "value") == 2 ** 256;
+    });
+
+    // Red if a fraction or exponent ends the number: these read as 1.
+    test("extractJsonNatField: 1e+21 and 1.5 do not read as 1", func() {
+      for (n in ["1e+21", "1E21", "1.5", "\"1e21\""].values()) {
+        assert Utils.extractJsonNatField("{\"amount\":" # n # "}", "amount") == 2 ** 256;
+      };
+    });
+
+    // Red if the length check goes (a number, not null) or cuts the digits instead.
+    test("extractChainId: at most 20 digits", func() {
+      assert Utils.extractChainId("eip155:8453") == ?8453;
+      assert Utils.extractChainId("eip155:" # nines(20)) == ?99_999_999_999_999_999_999;
+      assert Utils.extractChainId("eip155:" # nines(21)) == null;
+      assert Utils.extractChainId("eip155:" # nines(10_000)) == null;
+    });
+  });
+
+  // ── jsonObjectMember ──
+
+  suite("jsonObjectMember", func() {
+    func get(json : Text) : ?Text { Utils.jsonObjectMember(json, "k") };
+
+    test("returns the member's own text, with strings and nesting inside it intact", func() {
+      assert get("{\"k\":{}}") == ?"{}";
+      assert get(" { \"a\" : [1, {\"b\":2}], \"k\" :\n{ \"x\":\"}\\\"{\", \"y\":[{}] } , \"z\":null } ")
+        == ?"{ \"x\":\"}\\\"{\", \"y\":[{}] }";
+    });
+
+    test("only a member of the object itself counts", func() {
+      assert get("{\"a\":{\"k\":{\"x\":1}}}") == null; // nested
+      assert get("{\"a\":{\"k\":{\"x\":1}},\"k\":{\"x\":2}}") == ?"{\"x\":2}";
+      assert get("{\"a\":[{\"k\":{\"x\":1}}]}") == null; // in an array
+      assert get("{\"a\":\"k\",\"b\":{}}") == null; // as a value
+      assert get("{\"a\":\"\\\"k\\\":{}\"}") == null; // inside a string
+      assert get("[{\"k\":{}}]") == null; // not an object at all
+    });
+
+    test("null when repeated, when a key is escaped, when not an object, and for incomplete text", func() {
+      assert get("{\"k\":{},\"k\":{}}") == null;
+      assert get("{\"k\":{},\"\\u006b\":{}}") == null;
+      assert get("{\"k\":\"{}\"}") == null;
+      assert get("{\"k\":[{}]}") == null;
+      assert get("{\"k\":{}") == null;
+      assert get("{\"k\":{\"x\":\"") == null;
+      assert get("{\"k\":{}} {}") == null;
+      assert get("{\"k\":") == null;
+      assert get("") == null;
     });
   });
 

@@ -14,8 +14,15 @@ import {
   findPaymentOption,
   applyVerbatimAccepted,
   exampleIdlFactory,
+  X402_USDC_BY_CHAIN,
 } from '@ic402/client';
-import type { SessionHandle, PaymentReceipt, VoucherSigner } from '@ic402/client';
+import type {
+  SessionHandle,
+  SessionPreferences,
+  PaymentReceipt,
+  SignedAuthorization,
+  VoucherSigner,
+} from '@ic402/client';
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
 import {
@@ -33,12 +40,10 @@ import {
   resolveSecurityConfig,
   resolveConnection,
   resolveTargetCanister,
-  isAllowedX402Asset,
   x402TermsMismatch,
   confirmedAmountMismatch,
   reservationReleasable,
   icrc2PaymentCost,
-  LEGACY_LEDGER_FEE,
   isToolAllowed,
   isCallMethodAllowed,
   resolveOperatorConfig,
@@ -55,8 +60,20 @@ let client: Ic402Client | null = null;
 let agent: HttpAgent | null = null;
 let defaultCanisterId: string | null = null;
 let agentHost: string | null = null; // 2.17.0: per-session agents (open_session) reuse it
-let configuredLedger: string | null = null; // the ICRC-2 ledger set by configure (fee accounting)
+let configuredLedger: string | null = null; // the ICRC-2 ledger ICP payments spend from (operator's)
+let configuredNetwork = 'icp:1'; // as the client has it: an eip155 one makes a session an EVM session
 const activeSessions = new Map<string, SessionHandle>();
+
+/**
+ * Who the server acts as when the operator sets no PEM: a key made at startup and kept only in
+ * memory. Never the anonymous principal: everyone without an identity shares that one, so any of
+ * them could act on what the server opened or bought with it.
+ */
+const ephemeralIdentity = Ed25519KeyIdentity.generate();
+const EPHEMERAL_NOTE =
+  ' This identity is EPHEMERAL (no ICP_IDENTITY_PEM is set): its key exists only in this server ' +
+  'process. After a restart the server cannot use or close the sessions it opened, nor move tokens ' +
+  'this principal holds: close sessions before stopping it, and send this principal no tokens.';
 
 // ---------------------------------------------------------------------------
 // Security config & spend tracking
@@ -95,7 +112,7 @@ let allowDangerousTools = false;
 // SEC-3: state-changing admin tools (register/enable service, claim/submit job, upload content)
 // are off unless the operator opts in at startup.
 let allowAdminTools = false;
-// 2.22.0 (I8/D3): host, canister and identity, fixed by the operator at startup (main()).
+// 2.22.0 (I8/D3): host, canister, identity and ledger, fixed by the operator at startup (main()).
 let operatorConnection: ConnectionConfig = { host: DEFAULT_HOST };
 
 const securityConfig: SecurityConfig = {
@@ -153,6 +170,7 @@ function requireConfirmation(args: {
   confirm: boolean;
   amountAtomic?: bigint;
   recipient?: string;
+  /** The token that is spent: its contract (EVM), or the ledger's canister id (ICP). */
   asset?: string;
   chain?: string | number;
   note?: string;
@@ -276,12 +294,11 @@ function ledgerActorFactory(ledgerCanisterId: string) {
 }
 
 /**
- * 2.22.0: the ledger fee the SDK adds to an ICRC-2 approval — icrc1_fee() of the configured ledger,
- * queried the way Ic402Client.approvalFor queries it. `fallback` when no ledger is configured.
+ * 2.22.0: the ledger fee the SDK adds to an ICRC-2 approval — icrc1_fee(), queried the way
+ * Ic402Client.approvalFor queries it.
  */
-async function ledgerFeeAtomic(fallback: bigint): Promise<bigint> {
-  if (!configuredLedger) return fallback;
-  return BigInt(String(await ledgerActorFactory(configuredLedger).icrc1_fee()));
+async function ledgerFeeAtomic(ledger: string): Promise<bigint> {
+  return BigInt(String(await ledgerActorFactory(ledger).icrc1_fee()));
 }
 
 /** Serialize a value for JSON, handling bigint, Uint8Array, and Error instances. */
@@ -312,7 +329,7 @@ function serialize(value: unknown): unknown {
 const server = new McpServer(
   {
     name: 'ic402',
-    version: '2.30.0',
+    version: '2.31.0',
   },
   {
     instructions:
@@ -338,8 +355,8 @@ const server = new McpServer(
       '5. Token amounts are ATOMIC units passed as decimal integer strings ("1000000" = 1.00 ' +
       'USDC at 6 decimals). Never floats; JS numbers that lose precision are rejected.\n' +
       '6. Spend caps: every capped spend must pass perCallMaxAtomic and the cumulative ' +
-      'sessionMaxAtomic. Caps, autoPayment, localDev, and the host, canister and identity are ' +
-      'operator-set at startup; "configure" (and a per-call canisterId) cannot change them ' +
+      'sessionMaxAtomic. Caps, autoPayment, localDev, and the host, canister, identity and ledger ' +
+      'are operator-set at startup; "configure" (and a per-call canisterId) cannot change them ' +
       'unless the operator enabled security changes out-of-band.\n' +
       '7. Admin tools (upload_content, register_service, enable_service, claim_job, ' +
       'submit_job_result) and dangerous primitives (sign_typed_data, delete_content) are ' +
@@ -356,11 +373,12 @@ server.tool(
   'configure',
   'Connect to the ic402-enabled ICP canister the operator configured and load its signing ' +
     'identity. MUST be called before any other tool (they all fail until configured). Does not ' +
-    'move funds. The host, canister and identity are fixed by the operator at startup ' +
-    '(IC402_MCP_HOST, IC402_MCP_CANISTER_ID, ICP_IDENTITY_PEM); the canisterId/host/identityPem ' +
-    'params and the security params (autoPayment, localDev, perCallMaxAtomic, sessionMaxAtomic) ' +
-    'are requests only: they are IGNORED unless the operator started the server with ' +
-    'IC402_MCP_ALLOW_SECURITY_CHANGES=1, and the result reports any ignored fields.',
+    'move funds. The host, canister, identity and ledger are fixed by the operator at startup ' +
+    '(IC402_MCP_HOST, IC402_MCP_CANISTER_ID, ICP_IDENTITY_PEM, IC402_MCP_LEDGER); the ' +
+    'canisterId/host/identityPem/ledger params and the security params (autoPayment, localDev, ' +
+    'perCallMaxAtomic, sessionMaxAtomic) are requests only: they are IGNORED unless the operator ' +
+    'started the server with IC402_MCP_ALLOW_SECURITY_CHANGES=1, and the result reports any ' +
+    'ignored fields.',
   {
     canisterId: z
       .string()
@@ -382,13 +400,13 @@ server.tool(
       .string()
       .optional()
       .describe(
-        'Filesystem path to a secp256k1 private-key PEM (SEC1 "EC PRIVATE KEY" or PKCS#8 "PRIVATE KEY"). Omit it to use the operator\'s identity (ICP_IDENTITY_PEM; anonymous if unset); a different path is IGNORED unless the operator enabled security changes. An unparseable PEM is a hard error, not a silent fallback.',
+        'Filesystem path to a secp256k1 private-key PEM (SEC1 "EC PRIVATE KEY" or PKCS#8 "PRIVATE KEY"). Omit it to use the operator\'s identity (ICP_IDENTITY_PEM; if unset, a temporary one made at startup, which cannot reach its sessions after a restart); a different path is IGNORED unless the operator enabled security changes. An unparseable PEM is a hard error, not a silent fallback.',
       ),
     ledger: z
       .string()
       .optional()
       .describe(
-        'ICRC-2 ledger canister ID (e.g. the ckUSDC ledger) used for ICP-side payments: session escrow deposits and submit_request auto-payment. Required for ICP paid flows.',
+        "ICRC-2 ledger canister ID that ICP-side payments (session deposits, submit_request) spend from; the spend caps count its units. Omit it to use the operator's ledger (IC402_MCP_LEDGER; without one ICP payments are refused); a different value is IGNORED unless the operator enabled security changes.",
       ),
     autoPayment: z
       .boolean()
@@ -420,7 +438,7 @@ server.tool(
     host,
     network,
     identityPem,
-    ledger,
+    ledger: requestedLedger,
     autoPayment,
     localDev,
     perCallMaxAtomic,
@@ -435,15 +453,15 @@ server.tool(
       { localDev, autoPayment, perCallMaxAtomic, sessionMaxAtomic },
       allowSecurityChanges,
     );
-    // 2.22.0 (I8/D3): the same gate for where the server connects and as whom.
+    // 2.22.0 (I8/D3): the same gate for where the server connects, as whom, and the ledger it spends from.
     const conn = resolveConnection(
       operatorConnection,
-      { host, canisterId, identityPem },
+      { host, canisterId, identityPem, ledger: requestedLedger },
       allowSecurityChanges,
     );
     const ignored = [...resolved.ignored, ...conn.ignored];
     const hostUrl = conn.config.host;
-    const cid = conn.config.canisterId;
+    const { canisterId: cid, ledger } = conn.config;
     if (!cid) {
       throw new Error(
         'No canister configured: the operator sets it at startup with IC402_MCP_CANISTER_ID ' +
@@ -459,11 +477,11 @@ server.tool(
       await assertResolvedHostIsPublic(target.hostname, ssrf);
     }
 
-    // Load identity from PEM if provided, otherwise anonymous.
+    // Load identity from PEM if provided, otherwise the ephemeral one.
     // icp identity export outputs PKCS#8 ("BEGIN PRIVATE KEY"), but
     // Secp256k1KeyIdentity.fromPem expects SEC1 ("BEGIN EC PRIVATE KEY").
     // We handle both by extracting the raw 32-byte secret key from PKCS#8.
-    let identity: Secp256k1KeyIdentity | null = null;
+    let identity: Secp256k1KeyIdentity | Ed25519KeyIdentity = ephemeralIdentity;
     const pemPath = conn.config.identityPem;
     if (pemPath) {
       try {
@@ -494,7 +512,7 @@ server.tool(
           throw new Error('Unsupported PEM format: expected EC PRIVATE KEY or PRIVATE KEY');
         }
       } catch (e) {
-        // Surface error clearly — do NOT silently fall back to anonymous for PEM files
+        // Surface error clearly — do NOT silently fall back to another identity
         const msg = e instanceof Error ? e.message : String(e);
         console.error('Identity load failed:', msg);
         throw new Error(`Failed to load identity from ${pemPath}: ${msg}`);
@@ -505,7 +523,7 @@ server.tool(
       host: hostUrl,
       // 2.22.0 (I8): only under localDev AND an exact local host (was: host.includes('localhost')).
       shouldFetchRootKey: shouldFetchRootKey(hostUrl, resolved.config.localDev),
-      identity: identity ?? undefined,
+      identity,
     });
 
     defaultCanisterId = cid;
@@ -529,19 +547,21 @@ server.tool(
       // Auto-payment is opt-in. Even when enabled, the MCP tools enforce
       // per-call/cumulative caps and a confirmation gate around it.
       autoPayment: securityConfig.autoPayment,
-      ledger: ledger ?? undefined,
+      ledger,
       ledgerActorFactory: ledger ? ledgerActorFactory : undefined,
     });
     configuredLedger = ledger ?? null;
+    configuredNetwork = network;
 
     return {
       content: [
         {
           type: 'text' as const,
           text:
-            `Connected to ${cid} at ${hostUrl} (network: ${network}, identity: ${identity ? identity.getPrincipal().toText() : 'anonymous'}). ` +
+            `Connected to ${cid} at ${hostUrl} (network: ${network}, identity: ${identity.getPrincipal().toText()}, ledger: ${ledger ?? 'none, so ICP payments are refused: the operator sets IC402_MCP_LEDGER'}). ` +
             `autoPayment=${securityConfig.autoPayment}, localDev=${securityConfig.localDev}, ` +
             `perCallMaxAtomic=${securityConfig.perCallMaxAtomic}, sessionMaxAtomic=${securityConfig.sessionMaxAtomic}.` +
+            (pemPath ? '' : EPHEMERAL_NOTE) +
             ignoredNote,
         },
       ],
@@ -644,9 +664,10 @@ server.tool(
     'with confirm:false (default) it returns a confirmation_required proposal ' +
     '(amount/recipient/asset/chain) and does nothing; re-invoke with confirm:true plus the ' +
     "proposal's confirmWith values (including maxDeposit) only after the human approves. ICP " +
-    'path: ICRC-2 escrow via the ledger set in configure. EVM path: ' +
-    'pass evmTxHash proving an on-chain USDC deposit, or an EIP-3009 authorization for the ' +
-    'canister to pull the deposit, plus evmNetwork/evmSender/evmToken/evmRecipient. The deposit ' +
+    "path: ICRC-2 escrow on the operator's ledger, which the proposal names as its asset. EVM path: " +
+    'pass evmNetwork and an EIP-3009 authorization the payer signed, with which the canister ' +
+    'pulls the deposit (evmToken/evmRecipient are shown in the proposal). Never send USDC to the ' +
+    'canister yourself: a transfer opens no session, and evmTxHash does not change that. The deposit ' +
     'plus the ICP ledger fees is checked against and counted toward the spend caps. Returns ' +
     '{sessionId, deposited, remaining, totalCost}; use sessionId with session_query, ' +
     'get_session, and close_session.',
@@ -666,21 +687,21 @@ server.tool(
       .regex(/^0x[0-9a-fA-F]{64}$/, 'Must be a 0x-prefixed 32-byte hex hash')
       .optional()
       .describe(
-        "EVM sessions only: hash of the on-chain tx that deposited USDC to the canister's EVM address (0x + 64 hex chars).",
+        'EVM sessions only, and NOT a way to deposit: the canister does not read it, so a transfer it names opens no session. Pass authorization instead. (0x + 64 hex chars.)',
       ),
     evmNetwork: z
       .string()
       .regex(/^eip155:\d+$/, 'Must be CAIP-2 format: eip155:<chainId>')
       .optional()
       .describe(
-        'EVM sessions only: CAIP-2 chain of the deposit, format "eip155:<chainId>" (e.g. "eip155:84532" = Base Sepolia).',
+        'CAIP-2 chain of the deposit, format "eip155:<chainId>" (e.g. "eip155:84532" = Base Sepolia). This is what makes a session an EVM one: without it (or an eip155 network in configure) the other EVM fields are refused.',
       ),
     evmSender: z
       .string()
       .regex(/^0x[0-9a-fA-F]{40}$/, 'Must be a 0x-prefixed 20-byte EVM address')
       .optional()
       .describe(
-        "EVM sessions only: the payer's EVM address (0x + 40 hex chars); the unused remainder is refunded here on close.",
+        "EVM sessions only: the payer's EVM address (0x + 40 hex chars). The unused remainder is refunded to authorization.from on close.",
       ),
     evmToken: z
       .string()
@@ -732,6 +753,31 @@ server.tool(
   }) => {
     const c = requireClient();
     const cid = targetCanister(canisterId);
+    // The rail is the network's, as the canister and Ic402Client.openSession decide it. EVM fields on
+    // an ICP network are refused: the canister would ignore them and pull an ICP deposit.
+    const network = evmNetwork ?? configuredNetwork;
+    const isEvm = network.startsWith('eip155:');
+    if (!isEvm && (evmTxHash || evmSender || evmToken || evmRecipient || authorization)) {
+      return errorResult(
+        new Ic402Error(
+          'config_error',
+          `The evm* fields and authorization are for an EVM session, but the network is ${network}: ` +
+            'pass evmNetwork ("eip155:<chainId>") to open one, or leave them out for an ICP session. ' +
+            'Nothing was paid.',
+        ),
+      );
+    }
+    const ledger = isEvm ? null : configuredLedger;
+    if (!isEvm && !ledger) {
+      return errorResult(
+        new Ic402Error(
+          'config_error',
+          'No ICRC-2 ledger is configured, so the token this deposit would spend is unknown: the ' +
+            'operator sets it at startup with IC402_MCP_LEDGER (or "ledger" in the --config file). ' +
+            'Nothing was paid.',
+        ),
+      );
+    }
 
     // H13: opening a session escrows/deposits funds — cap + confirm it.
     // Determine the deposit amount: explicit maxDeposit, else the canister's
@@ -747,9 +793,8 @@ server.tool(
     // 2.22.0: the caps and the confirmation count what leaves the wallet. An ICP deposit also pays
     // the ledger's transfer fee, plus the approve fee when the SDK approves (autoPayment + ledger,
     // as Ic402Client.openSession decides). An EVM deposit pays no ICRC-2 fee.
-    const isEvm = Boolean(evmTxHash || authorization);
-    const approves = !isEvm && securityConfig.autoPayment && configuredLedger !== null;
-    const ledgerFee = isEvm ? 0n : await ledgerFeeAtomic(LEGACY_LEDGER_FEE);
+    const approves = !isEvm && securityConfig.autoPayment;
+    const ledgerFee = ledger ? await ledgerFeeAtomic(ledger) : 0n;
     const costAtomic = isEvm ? depositAtomic : icrc2PaymentCost(depositAtomic, ledgerFee, approves);
     // 2.22.0: confirm:true pays only the confirmed deposit — it must carry it as maxDeposit (from
     // confirmWith), never a fresh suggestedDeposit the human did not see.
@@ -762,12 +807,12 @@ server.tool(
       confirm,
       amountAtomic: costAtomic,
       recipient: evmRecipient ?? cid,
-      asset: evmToken,
-      chain: evmNetwork,
+      asset: ledger ?? evmToken,
+      chain: network,
       note: isEvm
         ? 'Escrow deposit for a streaming micropayment session'
         : `Escrow deposit ${depositAtomic} for a streaming micropayment session, plus ledger fees ` +
-          `${costAtomic - depositAtomic} (transfer${approves ? ' + approve' : ''}): ${costAtomic} leaves the wallet`,
+          `${costAtomic - depositAtomic} (transfer${approves ? ' + approve' : ''}): ${costAtomic} leaves the wallet on ledger ${ledger}`,
       confirmWith: {
         ...(canisterId !== undefined ? { canisterId } : {}),
         maxDeposit: depositAtomic.toString(),
@@ -786,7 +831,7 @@ server.tool(
     // sent — a failure building the request here, or an SDK refusal flagged paymentNotSent (approve
     // #Err). Any other failure keeps it: the deposit may have been pulled or broadcast
     // (docs/decisions/settled-then-job-failed.md, Option C). Errors return a structured errorResult.
-    let prefs: Record<string, unknown>;
+    let prefs: Partial<SessionPreferences>;
     let voucherSigner: VoucherSigner;
     try {
       // 2.22.0 (M4): ALWAYS pass the confirmed (and reserved) deposit as maxDeposit — the SDK's own
@@ -794,8 +839,6 @@ server.tool(
       // approves and what the canister pulls (min(suggestedDeposit, maxDeposit)).
       prefs = { maxDeposit: depositAtomic };
       if (evmTxHash) prefs.evmTxHash = evmTxHash;
-      // If authorization is provided, this is an EVM session — set evmTxHash to trigger EVM path
-      if (authorization && !evmTxHash) prefs.evmTxHash = 'eip3009-deposit';
       if (evmNetwork) prefs.evmNetwork = evmNetwork;
       if (evmSender) prefs.evmSender = evmSender;
       if (evmToken) prefs.evmToken = evmToken;
@@ -1272,26 +1315,19 @@ server.tool(
           new Ic402Error('http_error', `HTTP ${challenge.status}: ${challenge.body.slice(0, 200)}`),
         );
       }
-      const opt = findPaymentOption(challenge.paymentJson ?? '', chainId);
+      // 2.22.0 (I3): pay only USDC on a supported chain — the caps count 6-decimal USDC units.
+      const usdc = X402_USDC_BY_CHAIN[chainId];
+      const opt = usdc ? findPaymentOption(challenge.paymentJson ?? '', chainId, usdc) : null;
       if (!opt) {
         return errorResult(
           new Ic402Error(
             'no_match',
-            `No payment option for eip155:${chainId} in the 402 response — the server does not advertise that chain. Inspect the accepts[] networks in the 402 body and pass one of them as chainId.`,
+            `No USDC payment option for eip155:${chainId} in the 402 response. fetch_x402 pays only USDC on Base, Ethereum, Avalanche, Optimism and Arbitrum (and their testnets). Inspect the accepts[] entries in the 402 body and pass a chain it takes USDC on as chainId. Nothing was signed.`,
           ),
         );
       }
       const optionChainId = parseInt(opt.network.replace('eip155:', ''), 10) || chainId;
 
-      // 2.22.0 (I3): pay only USDC on a supported chain — the caps count 6-decimal USDC units.
-      if (!isAllowedX402Asset(optionChainId, opt.asset)) {
-        return errorResult(
-          new Ic402Error(
-            'no_match',
-            `Refusing to pay in asset ${opt.asset || '(none)'} on chain ${optionChainId}: fetch_x402 pays only USDC on Base, Ethereum, Avalanche, Optimism and Arbitrum (and their testnets). Nothing was signed.`,
-          ),
-        );
-      }
       const terms = {
         amount: opt.amount,
         recipient: opt.recipient,
@@ -1343,7 +1379,7 @@ server.tool(
           new Ic402Error('sign_failed', String(signResult?.err ?? 'Signing failed')),
         );
       }
-      const signed = signResult.ok as { header: string; paidAmount: bigint };
+      const signed = signResult.ok as SignedAuthorization;
       // Echo the external server's advertised requirement VERBATIM as the v2 `accepted` (the
       // canister reconstructs it; this makes a strict facilitator's accepted check pass). The
       // `accepted` is not EIP-712-signed, so rewriting it is safe.
@@ -1385,7 +1421,7 @@ server.tool(
       if (paid.status === 402) {
         // 2.20.0: a `settlement_pending` 402 (outcome unknown) becomes an error with
         // fundsMoved = true, which errorResult shows the agent: do not pay again.
-        return errorResult(settlementError402(body));
+        return errorResult(settlementError402(body, signed.authorization?.validBefore));
       }
       // 2.22.0: any other status after paying gives no verdict on the payment: possibly paid.
       return errorResult(
@@ -1422,7 +1458,7 @@ server.tool(
       .string()
       .optional()
       .describe(
-        'Optional custom EVM JSON-RPC endpoint URL (defaults to a public RPC for the chain). SSRF-validated: private/internal hosts are rejected.',
+        'Optional custom EVM JSON-RPC endpoint URL. The default is an unauthenticated public endpoint for the chain, with no availability promise. SSRF-validated: private/internal hosts are rejected.',
       ),
     confirm: z
       .boolean()
@@ -1537,6 +1573,8 @@ server.tool(
     const c = requireClient();
     const cid = defaultCanisterId;
     if (!cid) throw new Error('No canister ID.');
+    const ledger = configuredLedger; // read with the client, so the proposal names what it spends from
+    const network = configuredNetwork;
     const encoded = new TextEncoder().encode(params);
 
     // SEC-0 (round 2): tracks the amount reserved at confirm time so a failed submit that sent no
@@ -1584,14 +1622,31 @@ server.tool(
         return textResult({ status: 'ok', jobId: result.jobId });
       }
 
+      // This tool pays only through ICRC-2. On an EVM network the canister refuses that payment, but
+      // only after the approval was made, and the proposal would name a chain nothing is paid on.
+      if (network.startsWith('eip155:')) {
+        return errorResult(
+          new Ic402Error(
+            'config_error',
+            `submit_request pays from the operator's ICRC-2 ledger, but the network set in configure is ${network}. ` +
+              'Call configure again with network "icp:1". Nothing was paid.',
+          ),
+        );
+      }
+
       // 2.22.0: the caps and the confirmation count what leaves the wallet — the canister's charge
       // (price + its fee) plus the ledger's transfer fee the SDK approves on top and the approve
       // call's own fee. The SDK ceiling stays the canister's charge (amountAtomic).
-      const ledgerFee = await ledgerFeeAtomic(fee);
+      // Without a ledger nothing is paid: the canister's own fee stands in, for the price shown.
+      const ledgerFee = ledger ? await ledgerFeeAtomic(ledger) : fee;
       const costAtomic = icrc2PaymentCost(amountAtomic, ledgerFee, true);
 
-      // Paid: H12 auto-payment must be opt-in.
-      if (!securityConfig.autoPayment) {
+      // Paid: H12 auto-payment must be opt-in, and the operator says which ledger it spends from.
+      if (!securityConfig.autoPayment || !ledger) {
+        const missing = [
+          ...(securityConfig.autoPayment ? [] : ['IC402_MCP_AUTO_PAYMENT=1']),
+          ...(ledger ? [] : ['IC402_MCP_LEDGER=<ICRC-2 ledger canister id>']),
+        ];
         return textResult({
           status: 'payment_required',
           serviceId,
@@ -1599,8 +1654,10 @@ server.tool(
           price: price.toString(),
           fee: fee.toString(),
           totalCost: costAtomic.toString(),
+          ...(ledger ? { asset: ledger } : {}),
           instruction:
-            'This service requires payment (price + ledger fee). Auto-payment is disabled. Re-run "configure" with autoPayment:true to enable it, then re-invoke with confirm:true.',
+            'This service requires payment (price + canister fee + ledger fees), and this server is not ' +
+            `set up to pay it. Nothing was paid. The operator must set ${missing.join(' and ')} at startup.`,
         });
       }
 
@@ -1617,10 +1674,12 @@ server.tool(
         confirm,
         amountAtomic: costAtomic,
         recipient: cid,
+        asset: ledger,
+        chain: network,
         note:
           `Auto-pay ${amountAtomic} (price ${price} + fee ${fee}) for service "${serviceId}" on ` +
           `canister ${cid}, plus ledger fees ${costAtomic - amountAtomic} (transfer + approve): ` +
-          `${costAtomic} leaves the wallet`,
+          `${costAtomic} leaves the wallet on ledger ${ledger}`,
         confirmWith: { serviceId, params, amount: amountAtomic.toString() },
       });
       if (gate) return gate;
@@ -1723,7 +1782,7 @@ server.tool(
   'call',
   'Escape hatch: invoke a read method on the canister. Allowed: a curated getter allowlist ' +
     '(listContent, getChunk, getAgentCard, getAgentId, verifyGrant, listServices, ' +
-    'getJobStatus, getJob, getJobResult, keccak256, getPolicyConfig), plus other methods named ' +
+    'getJobStatus, getJob, getJobResult, getPolicyConfig), plus other methods named ' +
     'get*/list*/fetch*/is* whose names contain no state-changing keywords. Signing, admin, and ' +
     'other state-changing methods are rejected — use the dedicated tool instead. CAN MOVE FUNDS: ' +
     'getContent / getAssetContent / getExternalContent called WITH a PaymentSignature settle a ' +
@@ -1944,13 +2003,16 @@ function printSecurityBanner(cfg: OperatorConfig, source: string | null): void {
   L(
     `   canisterId             : ${cfg.connection.canisterId ?? '(none: configure needs allowSecurityChanges to set one)'}`,
   );
-  L(`   identity               : ${cfg.connection.identityPem ?? 'anonymous'}`);
+  L(
+    `   identity               : ${cfg.connection.identityPem ?? `${ephemeralIdentity.getPrincipal().toText()} (ephemeral: no ICP_IDENTITY_PEM, so the key is lost when the server stops)`}`,
+  );
+  L(`   ledger                 : ${cfg.connection.ledger ?? '(none: ICP payments are refused)'}`);
   L(`   perCallMaxAtomic       : ${cfg.security.perCallMaxAtomic}`);
   L(`   sessionMaxAtomic       : ${cfg.security.sessionMaxAtomic}`);
   L(`   localDev               : ${cfg.security.localDev}`);
   L(`   autoPayment            : ${cfg.security.autoPayment}`);
   L(
-    `   allowSecurityChanges   : ${cfg.allowSecurityChanges}  (LLM may retune caps / host / canister / identity via "configure")`,
+    `   allowSecurityChanges   : ${cfg.allowSecurityChanges}  (LLM may retune caps / host / canister / identity / ledger via "configure")`,
   );
   L(`   allowDangerousTools    : ${cfg.allowDangerousTools}  (sign_typed_data / delete_content)`);
   L(

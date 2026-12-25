@@ -20,14 +20,14 @@ import type { SignedTransaction, SignedAuthorization } from './types.js';
 // ── Error classification ──
 
 export type Ic402ErrorKind =
-  | 'transient' // Network timeout, RPC rate limit — safe to retry
+  | 'transient' // Network timeout or RPC rate limit before anything was signed or sent — safe to retry
   | 'no_match' // No payment option for the requested chain
   | 'sign_failed' // Canister refused to sign (policy, frozen, etc.)
   | 'settlement_failed' // Server rejected the signed payment
-  | 'broadcast_failed' // EVM RPC rejected the transaction
-  | 'insufficient_funds' // Not enough ETH for gas or USDC for payment
-  | 'nonce_error' // Nonce too low/high — stale or concurrent tx
-  | 'not_confirmed' // Tx broadcast but not confirmed within poll window
+  | 'broadcast_failed' // The transaction was mined but reverted
+  | 'insufficient_funds' // The RPC says the sender cannot pay for the transaction's gas or value
+  | 'nonce_error' // No longer raised: a "nonce too low" answer may be about the tx just sent
+  | 'not_confirmed' // Sent, or possibly sent, and not seen confirmed
   | 'http_error' // Non-402 HTTP error from the server
   | 'config_error' // Missing required config (canisterId, network, etc.)
   | 'unknown'; // Unclassified error
@@ -72,9 +72,11 @@ export function paidRequestError(e: unknown): Ic402Error {
 }
 
 /**
- * 2.23.1: true for a 402 body whose `errorReason` is `settlement_retry`: the canister sent nothing
- * of the payment and asks for the SAME payment again shortly (the payer has another payment still
- * settling, the chain could not be checked, or too many payments are being checked at once).
+ * 2.23.1: true for a 402 body whose `errorReason` is `settlement_retry`: the server says it sent
+ * nothing of the payment and asks for the SAME payment again shortly (the payer has another payment
+ * still settling, the chain could not be checked, or too many payments are being checked at once).
+ * That is the server's word only, and fetchX402 cannot re-send a payment, so it does not make the
+ * error retryable (settlementError402).
  */
 export function isSettlementRetryBody(body: string): boolean {
   try {
@@ -90,17 +92,18 @@ export function isSettlementRetryBody(body: string): boolean {
 }
 
 /**
- * The Ic402Error for a 402 paid-request response: fundsMoved when settlement is pending;
- * 2.23.1: transient (retry the same payment) when the canister sent nothing and asked for a retry.
+ * The Ic402Error for a 402 answer to a paid request: fundsMoved when settlement is pending, and
+ * never retryable, whatever the body says. The server holds a signed authorization that can still be
+ * settled, and a retry would sign a second one beside it.
+ * `validBefore` (unix seconds) is when that authorization lapses. `detail` is `{ body, validBefore }`:
+ * the server's whole answer, for isSettlementPendingBody and isSettlementRetryBody, and that time.
  */
-export function settlementError402(body: string): Ic402Error {
-  if (isSettlementRetryBody(body)) {
-    return new Ic402Error('transient', body.slice(0, 200), undefined, false);
-  }
+export function settlementError402(body: string, validBefore?: bigint): Ic402Error {
+  const until = validBefore === undefined ? 'it expires' : `unix time ${validBefore}`;
   return new Ic402Error(
     'settlement_failed',
-    body.slice(0, 200),
-    undefined,
+    `${body.slice(0, 200)} — the signed payment sent with this request can still be settled until ${until}. Do not pay again before then, and check first that it did not settle.`,
+    { body, validBefore },
     isSettlementPendingBody(body),
   );
 }
@@ -112,16 +115,19 @@ export class Ic402Error extends Error {
   /**
    * True when the canister signalled the payment already SETTLED or was BROADCAST (funds moved)
    * before this failure — e.g. settle #ok then job-create failed, or an EVM settlement/deposit that
-   * is broadcast-but-unconfirmed. A caller or facilitator MUST NOT refund a spend reservation or
-   * retry the payment on such an error (either would misaccount or double-pay). Default false.
+   * is broadcast-but-unconfirmed. Also true when the SDK cannot rule it out: a failure after the
+   * signed payment left, or a transaction broadcast without a clear answer. A caller or facilitator
+   * MUST NOT refund a spend reservation or retry the payment on such an error (either would
+   * misaccount or double-pay). Default false.
    */
   readonly fundsMoved: boolean;
   /**
-   * 2.22.0: true only when the SDK stopped BEFORE sending the paying call: the price was above the
-   * caller's `maxAmount`, autoPayment or the ledger was not configured, the ledger answered the
-   * approve with #Err, or the canister refused the unpaid request. Nothing that could move funds was
-   * submitted, so a spend reservation may be released. False (the default) means the paying call
-   * may have been sent: keep any reservation.
+   * 2.22.0: true only when the SDK stopped BEFORE sending the paying call: the caller set no
+   * ceiling, the price was above it, an x402 server asked for another token or recipient, a session
+   * carried an EVM authorization without an EVM network, autoPayment or the ledger was not
+   * configured, the ledger answered the approve with #Err, or the canister refused the unpaid
+   * request. Nothing that could move funds was submitted, so a spend reservation may be released.
+   * False (the default) means the paying call may have been sent: keep any reservation.
    */
   readonly paymentNotSent: boolean;
 
@@ -153,15 +159,6 @@ export function classifyNetworkError(e: unknown): Ic402Error {
   return new Ic402Error('unknown', msg, e);
 }
 
-function classifyRpcError(e: unknown): Ic402Error {
-  const msg = e instanceof Error ? e.message : String(e);
-  if (/nonce too low/i.test(msg)) return new Ic402Error('nonce_error', msg, e);
-  if (/nonce too high/i.test(msg)) return new Ic402Error('nonce_error', msg, e);
-  if (/insufficient funds|gas/i.test(msg)) return new Ic402Error('insufficient_funds', msg, e);
-  if (/timeout|rate.?limit|429/i.test(msg)) return new Ic402Error('transient', msg, e);
-  return new Ic402Error('broadcast_failed', msg, e);
-}
-
 // ── Chain alias mapping (matches Motoko EvmSigner) ──
 
 const CHAIN_ALIASES: Record<number, string> = {
@@ -177,18 +174,38 @@ const CHAIN_ALIASES: Record<number, string> = {
   421614: 'arbitrum-sepolia',
 };
 
-// Default public RPCs per chain (free, no API key required)
+// Default public RPCs per chain (free, no API key required). These are unauthenticated
+// third-party endpoints, and nothing in CI contacts them: a production caller should pass its own
+// `evmRpcUrl`. RELEASING.md probes them before each release, and test/evm.test.ts pins the table
+// so that an edit here is deliberate.
 const DEFAULT_RPC: Record<number, string> = {
   8453: 'https://mainnet.base.org',
   84532: 'https://sepolia.base.org',
-  1: 'https://eth.llamarpc.com',
-  11155111: 'https://rpc.sepolia.org',
+  1: 'https://ethereum-rpc.publicnode.com',
+  11155111: 'https://ethereum-sepolia-rpc.publicnode.com',
   43114: 'https://api.avax.network/ext/bc/C/rpc',
   43113: 'https://api.avax-test.network/ext/bc/C/rpc',
   10: 'https://mainnet.optimism.io',
   11155420: 'https://sepolia.optimism.io',
   42161: 'https://arb1.arbitrum.io/rpc',
   421614: 'https://sepolia-rollup.arbitrum.io/rpc',
+};
+
+/**
+ * Circle's USDC per chain: the only token fetchX402 pays in unless the caller names an `asset`. A
+ * `maxAmount` counts atomic units, so it means nothing for a token the server picked.
+ */
+export const X402_USDC_BY_CHAIN: Readonly<Record<number, string>> = {
+  8453: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', // Base
+  1: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', // Ethereum
+  43114: '0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E', // Avalanche C-Chain
+  10: '0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85', // Optimism
+  42161: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', // Arbitrum One
+  84532: '0x036CbD53842c5426634e7929541eC2318f3dCF7e', // Base Sepolia
+  11155111: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238', // Ethereum Sepolia
+  43113: '0x5425890298aed601595a70AB815c96711a31Bc65', // Avalanche Fuji
+  11155420: '0x5fd84259d66Cd46123540766Be93DFE6D43130D7', // Optimism Sepolia
+  421614: '0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d', // Arbitrum Sepolia
 };
 
 /** Build a minimal viem Chain from a chain ID and optional RPC URL. */
@@ -237,11 +254,21 @@ export function applyVerbatimAccepted(headerB64: string, rawRequirementJson?: st
   }
 }
 
+/** Two EVM addresses are the same whatever the case of their hex digits. */
+function sameAddress(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
 /**
- * Parse a 402 response and find the cheapest payment option matching the given chain.
+ * Parse a 402 response and find the cheapest payment option matching the given chain, and the given
+ * token contract when `asset` is set.
  * Matches by CAIP-2 network string (eip155:{chainId}) or common alias (e.g., "base").
  */
-export function findPaymentOption(body: string, chainId: number): PaymentOption | null {
+export function findPaymentOption(
+  body: string,
+  chainId: number,
+  asset?: string,
+): PaymentOption | null {
   const caip2 = `eip155:${chainId}`;
   const alias = CHAIN_ALIASES[chainId] ?? '';
 
@@ -257,6 +284,7 @@ export function findPaymentOption(body: string, chainId: number): PaymentOption 
       const e = entry as Record<string, unknown>;
       const network = String(e.network ?? '');
       if (network !== caip2 && network !== alias) continue;
+      if (asset !== undefined && !sameAddress(String(e.asset ?? ''), asset)) continue;
 
       const rawAmount = e.maxAmountRequired ?? e.amount;
       const amount = BigInt(String(rawAmount ?? '0'));
@@ -289,7 +317,7 @@ export function findPaymentOption(body: string, chainId: number): PaymentOption 
     return best;
   } catch {
     // Fall back to string splitting (handles non-standard JSON or partial responses)
-    return findPaymentOptionFromText(body, chainId, caip2, alias);
+    return findPaymentOptionFromText(body, chainId, caip2, alias, asset);
   }
 }
 
@@ -298,6 +326,7 @@ function findPaymentOptionFromText(
   chainId: number,
   caip2: string,
   alias: string,
+  asset?: string,
 ): PaymentOption | null {
   const needles = [`"network":"${caip2}"`, ...(alias ? [`"network":"${alias}"`] : [])];
 
@@ -312,6 +341,8 @@ function findPaymentOptionFromText(
       let amount = extractJsonNat(entry, 'maxAmountRequired');
       if (amount === 0n) amount = extractJsonNat(entry, 'amount');
       if (!payTo || amount <= 0n || amount >= bestAmount) continue;
+      const entryAsset = extractJsonField(entry, 'asset');
+      if (asset !== undefined && !sameAddress(entryAsset, asset)) continue;
 
       const name = extractJsonField(entry, 'name') || 'USD Coin';
       const version = extractJsonField(entry, 'version') || '2';
@@ -321,7 +352,7 @@ function findPaymentOptionFromText(
         tokenName: name,
         tokenVersion: version,
         network: `eip155:${chainId}`,
-        asset: extractJsonField(entry, 'asset') || '',
+        asset: entryAsset,
         ic402Nonce: extractJsonField(entry, 'ic402Nonce') || undefined,
       };
       bestAmount = amount;
@@ -394,6 +425,8 @@ export interface ProbeOptions {
   validateRedirect?: (url: string) => void;
   /** Max redirect hops to follow when validateRedirect is set. Default 5. */
   maxRedirects?: number;
+  /** Return the cheapest option in this token contract only. Default: in any token. */
+  asset?: string;
 }
 
 async function fetchWithValidatedRedirects(
@@ -459,27 +492,87 @@ export async function probeX402(
     paymentJson = await response.text();
   }
 
-  const option = findPaymentOption(paymentJson, chainId);
+  const option = findPaymentOption(paymentJson, chainId, opts?.asset);
   if (!option) {
+    const why = opts?.asset
+      ? `No payment option for eip155:${chainId} in token ${opts.asset} in the 402 response. fetchX402 pays in the chain's USDC unless you pass \`asset\`. Inspect the accepts[] entries in the 402 body for the chains and tokens the server takes.`
+      : `No payment option for eip155:${chainId} in the 402 response — the server does not advertise that chain. Inspect the accepts[] networks in the 402 body and set config.network (or the chainId arg) to one of them.`;
     return {
       status: 'error',
-      error: new Ic402Error(
-        'no_match',
-        `No payment option for eip155:${chainId} in the 402 response — the server does not advertise that chain. Inspect the accepts[] networks in the 402 body and set config.network (or the chainId arg) to one of them.`,
-      ),
+      error: new Ic402Error('no_match', why, undefined, false, true),
     };
   }
 
   return { status: 'payment_required', paymentOption: option };
 }
 
+/** What the caller allows one fetchX402 to pay. */
+export interface X402PaymentLimits {
+  /** The most it may pay, in atomic units of the token. A 402 is refused, unsigned, without it. */
+  maxAmount?: bigint;
+  /** The token contract it may pay in. Default: the chain's USDC (X402_USDC_BY_CHAIN). */
+  asset?: string;
+  /** The only recipient it may pay. Default: whoever the server names. */
+  payTo?: string;
+}
+
 /**
- * Complete x402 fetch: probe → sign via canister → retry with payment header.
+ * Why `option` must not be signed, or null when it may be. Every term in it was written by the
+ * server, so each is held against what the caller allowed.
+ */
+function refuseOption(
+  option: PaymentOption,
+  chainId: number,
+  asset: string | undefined,
+  { maxAmount, payTo }: X402PaymentLimits,
+): Ic402Error | null {
+  const refuse = (kind: Ic402ErrorKind, why: string) =>
+    new Ic402Error(kind, `${why} Nothing was signed or paid.`, undefined, false, true);
+
+  if (option.network !== `eip155:${chainId}`) {
+    return refuse(
+      'no_match',
+      `The server asks for payment on ${option.network}, not on ${chainId}.`,
+    );
+  }
+  if (!asset) {
+    return refuse(
+      'config_error',
+      `No USDC contract is known for eip155:${chainId}: pass \`asset\` (the token contract) to fetchX402.`,
+    );
+  }
+  if (!sameAddress(option.asset, asset)) {
+    return refuse(
+      'no_match',
+      `The server asks for token ${option.asset || '(none)'}, not ${asset}.`,
+    );
+  }
+  if (payTo !== undefined && !sameAddress(option.recipient, payTo)) {
+    return refuse('no_match', `The server asks to pay ${option.recipient}, not payTo ${payTo}.`);
+  }
+  // Not `=== undefined`: a ceiling that is not a bigint (NaN from a bad parse) would compare as "not above".
+  if (typeof maxAmount !== 'bigint') {
+    return refuse(
+      'config_error',
+      `The server asks ${option.amount} and no maxAmount was given: pass \`maxAmount\` (a bigint, in atomic units), the most this fetch may pay.`,
+    );
+  }
+  if (option.amount > maxAmount) {
+    return refuse('no_match', `The server asks ${option.amount}, above maxAmount ${maxAmount}.`);
+  }
+  return null;
+}
+
+/**
+ * Complete x402 fetch: probe → check the terms against `limits` → sign via canister → retry with
+ * payment header. A free URL needs no limits; a 402 is paid only within them.
  *
  * @param url - The x402-gated URL
  * @param chainId - EVM chain to pay on
- * @param signPayment - Function that calls the canister's signX402Payment endpoint
+ * @param signPayment - Function that calls the canister's signX402Payment endpoint. It must sign for
+ *   the `asset` and `network` it is given: those are the ones that were checked.
  * @param init - Optional fetch init (method, headers, body)
+ * @param limits - What it may pay; `maxAmount` is required to pay at all
  */
 export async function fetchX402(
   url: string,
@@ -489,15 +582,21 @@ export async function fetchX402(
     amount: bigint,
     tokenName: string,
     tokenVersion: string,
+    asset: string,
+    network: string,
   ) => Promise<SignedAuthorization>,
   init?: RequestInit,
+  limits: X402PaymentLimits = {},
 ): Promise<FetchX402Result> {
   // 1. Probe
-  const probeResult = await probeX402(url, chainId, init);
+  const asset = limits.asset ?? X402_USDC_BY_CHAIN[chainId];
+  const probeResult = await probeX402(url, chainId, init, { asset });
   if (probeResult.status === 'free') return probeResult;
   if (probeResult.status === 'error') return probeResult;
 
   const { paymentOption } = probeResult;
+  const refusal = refuseOption(paymentOption, chainId, asset, limits);
+  if (refusal) return { status: 'error', error: refusal };
 
   // 2. Sign via canister
   let signed: SignedAuthorization;
@@ -507,8 +606,11 @@ export async function fetchX402(
       paymentOption.amount,
       paymentOption.tokenName,
       paymentOption.tokenVersion,
+      paymentOption.asset,
+      paymentOption.network,
     );
   } catch (e) {
+    if (e instanceof Ic402Error) return { status: 'error', error: e };
     const msg = e instanceof Error ? e.message : String(e);
     const kind: Ic402ErrorKind = /policy|frozen|not.*owner|not.*operator/i.test(msg)
       ? 'sign_failed'
@@ -555,7 +657,8 @@ export async function fetchX402(
     return { status: 'ok', code: response.status, body, paidAmount: signed.paidAmount };
   }
   if (response.status === 402) {
-    return { status: 'error', error: settlementError402(body) };
+    const validBefore = signed.authorization?.validBefore;
+    return { status: 'error', error: settlementError402(body, validBefore) };
   }
   // 2.22.0: any other status after paying gives no verdict on the payment: possibly paid.
   return {
@@ -606,17 +709,39 @@ export async function getFeeData(
 }
 
 /**
- * Broadcast a signed raw transaction and return the tx hash.
+ * Broadcast a signed raw transaction and return its hash.
+ *
+ * It is posted once: a transport retry after a lost reply would hear "nonce too low" or "already
+ * known" about the transaction it had just delivered. On any error the hash of the bytes sent is
+ * looked up, and a transaction the RPC knows is returned as sent. Anything else is possibly sent:
+ * fundsMoved, not retryable. That includes a clear refusal such as "insufficient funds", because
+ * the RPC still holds a signed transaction that stays valid until its nonce is used. It can be
+ * mined later, after a top-up for example, and the next send would then pay a second time.
  */
 export async function broadcastTransaction(client: PublicClient, rawTx: string): Promise<Hash> {
+  const raw = rawTx as `0x${string}`;
+  const hash = keccak256(raw);
   try {
-    const hash = await client.request({
-      method: 'eth_sendRawTransaction',
-      params: [rawTx as `0x${string}`],
-    });
-    return hash as Hash;
+    const answer: unknown = await client.request(
+      { method: 'eth_sendRawTransaction', params: [raw] },
+      { retryCount: 0 },
+    );
+    // Any other answer does not say that this transaction was taken.
+    if (String(answer).toLowerCase() !== hash) {
+      throw new Error(`the RPC answered ${String(answer).slice(0, 80)}`);
+    }
+    return hash;
   } catch (e) {
-    throw classifyRpcError(e);
+    const known = await client.getTransaction({ hash }).catch(() => null);
+    if (known) return hash;
+    // viem's `details` is the RPC's own answer; its `message` also embeds the request body.
+    const why = (e as { details?: string }).details || (e instanceof Error ? e.message : String(e));
+    throw new Ic402Error(
+      /insufficient funds/i.test(why) ? 'insufficient_funds' : 'not_confirmed',
+      `The broadcast of tx ${hash} was not acknowledged (${why}) and the RPC does not know the tx. It may still have been sent, and it stays valid until its nonce is used — do NOT send again until you have checked that hash on a block explorer: another send signs a second transaction.`,
+      { txHash: hash, cause: e },
+      true,
+    );
   }
 }
 
@@ -715,7 +840,7 @@ export async function registerAgent(
     throw new Ic402Error('sign_failed', e instanceof Error ? e.message : String(e), e);
   }
 
-  // 3. Broadcast (classifyRpcError handles nonce/gas/funds errors)
+  // 3. Broadcast (throws "possibly sent" when the RPC gives no clear yes)
   const txHash = await broadcastTransaction(client, signed.rawTx);
 
   // 4. Poll for receipt
