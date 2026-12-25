@@ -19,7 +19,7 @@ jobs:
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
@@ -32,7 +32,7 @@ jobs:
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:client
@@ -93,14 +93,19 @@ jobs:
       - run: ./scripts/check-candid-mirrors.sh
       - run: ./scripts/check-candid-mirrors.sh --self-test
 
+  # Also on Node 22: the published packages support Node 20.19 and up, the other jobs run on 26.
   test-client:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 26]
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:client
@@ -116,7 +121,7 @@ jobs:
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:client
@@ -131,7 +136,7 @@ jobs:
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:demo
@@ -190,7 +195,7 @@ jobs:
           mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
       - run: mops install --locked
       - run: bash scripts/build-example.sh /tmp/example.wasm
       # The check must still refuse what it exists to refuse on this moc and binaryen: the same
@@ -214,7 +219,7 @@ jobs:
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
@@ -275,7 +280,7 @@ jobs:
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
@@ -317,7 +322,7 @@ jobs:
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
@@ -364,7 +369,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
       - name: The vendored upstream vectors are byte-for-byte upstream
         working-directory: test/fixtures/ed25519
         run: |
@@ -382,7 +387,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
       - name: The vendored Wycheproof vectors are byte-for-byte upstream
         working-directory: test/fixtures/secp256k1
         run: echo "7a339efc7134fb2495cd32afdbd692e0f86427d3c24e9073f6a7d858bb8788d2  ecdsa_secp256k1_sha256_p1363_test.json" | sha256sum -c
