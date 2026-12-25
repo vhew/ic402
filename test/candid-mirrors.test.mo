@@ -20,7 +20,11 @@
 /// PROVENANCE: EVM-RPC fixtures are encoded against the official evm_rpc.did of release
 /// evm_rpc-v2.8.0 (sha256 11735568b4b4fd80fb0075b6f0ff06c592da1a182d08b786f76de2d1118feedd,
 /// byte-identical to the DEPLOYED 7hfb6-caaaa-aaaar-qadga-cai candid:service metadata,
-/// fetched 2026-07-10; repo main differs only by the undeployed batch API). ICRC fixtures
+/// fetched 2026-07-10; repo main differs only by the undeployed batch API). The vendored
+/// official .did has since moved to evm_rpc-v2.9.0 (see test/fixtures/official/PROVENANCE.md):
+/// it adds five types that no method uses and changes no existing one, so bytes encoded
+/// against v2.8.0 are what v2.9.0 encodes too, and the [evm_rpc v2.8.0] labels below still
+/// name the interface each fixture was generated from. ICRC fixtures
 /// are encoded against dfinity/ICRC-1@f8c39bec ICRC-1.did + ICRC-2.did. Encoder:
 /// @icp-sdk/core 6.0.0 IDL over the didc-0.6.2-bound official .dids — an encoder (and type
 /// table layout) independent of moc, so these byte pins are stable across moc upgrades.

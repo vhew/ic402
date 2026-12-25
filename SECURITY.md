@@ -286,7 +286,7 @@ local/CI setup are **pinned by SHA-256** (audit finding **H14**). Hashes live in
 [`scripts/prebuilt.sha256`](scripts/prebuilt.sha256) and are verified with `shasum -a 256
 -c` after download by `scripts/fetch-prebuilt.sh`, gating against a swapped binary
 deploying a trojaned ledger/RPC into dev + CI. Pinned release tags:
-`ledger-suite-icrc-2026-02-02` and `evm_rpc-v2.8.0`. Before bumping either pin, re-download
+`ledger-suite-icrc-2026-03-09` and `evm_rpc-v2.9.0`. Before bumping either pin, re-download
 the artifacts and re-verify the fresh hashes against the official DFINITY release
 `SHA256SUMS`, then update both the version variables in `fetch-prebuilt.sh` and the hashes
 in `prebuilt.sha256`.

@@ -237,4 +237,4 @@ fi
 # ── gate (CI) ──
 check_pair "$TMPD/ledger-official.did" "$TMPD/ledger-mirror.did" "ICRC-1/2 ledger"
 check_pair "$TMPD/evmrpc-official.did" "$TMPD/evmrpc-mirror.did" "EVM-RPC"
-echo "✓ Candid mirrors are decode-safe against the official interfaces (ICRC-1/2 ledger + EVM-RPC v2.8.0)."
+echo "✓ Candid mirrors are decode-safe against the official interfaces (ICRC-1/2 ledger + EVM-RPC v2.9.0)."

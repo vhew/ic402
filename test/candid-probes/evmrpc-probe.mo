@@ -9,7 +9,7 @@
 /// the repo's mirror types.
 /// Compiling this file with `moc --idl` emits the mirror's .did, which
 /// scripts/check-candid-mirrors.sh compares against the vendored official
-/// evm_rpc.did @ v2.8.0 (test/fixtures/official/) via a pinned `didc check`.
+/// evm_rpc.did @ evm_rpc-v2.9.0 (test/fixtures/official/) via a pinned `didc check`.
 ///
 /// The `_self` witness makes the probe's surface provably a subtype of
 /// EvmRpc.EvmRpcCanister at compile time: if EvmRpcCanister gains a method or a
