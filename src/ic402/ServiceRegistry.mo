@@ -16,6 +16,7 @@ import Buffer "mo:base/Buffer";
 import Iter "mo:base/Iter";
 import Nat "mo:base/Nat";
 import Utils "Utils";
+import MoneyOps "MoneyOps";
 import RestoreGuard "RestoreGuard";
 import Text "mo:base/Text";
 import Time "mo:base/Time";
@@ -30,6 +31,7 @@ import Char "mo:base/Char";
 import Nat32 "mo:base/Nat32";
 import EvmAddress "EvmAddress";
 import EvmUtils "EvmUtils";
+import Eip712 "Eip712";
 import EvmSender "EvmSender";
 
 module {
@@ -93,6 +95,15 @@ module {
     /// Controller-gate them at the consumer.
     public func checkPayouts() : async ?Text { await* restoreGuard.refusal() };
     public func resumePayouts() : Bool { restoreGuard.resume() };
+
+    let moneyOps = MoneyOps.MoneyOps();
+
+    /// Before an upgrade: stop starting job payouts and refunds (Gateway.pauseMoney does the same for
+    /// charges and sessions). Upgrade once moneyMovesInFlight is 0 on both. Transient: an upgrade ends
+    /// the pause. Controller-gate it at the consumer.
+    public func pauseMoney(on : Bool) { moneyOps.pause(on) };
+    /// Job payouts and refunds running now.
+    public func moneyMovesInFlight() : Nat { moneyOps.inFlight() };
 
     /// Wire the on-chain ERC-20 transfer used to settle/refund EVM-paid jobs. Call once at init.
     public func setEvmTransfer(fn : EvmTransferFn) {
@@ -423,14 +434,21 @@ module {
       if (amount == 0) return #ok(0);
       if (config.tokens.size() == 0) return #unavailable("No token configured");
       let ledger : Types.LedgerActor = actor (Principal.toText(config.tokens[0].ledger));
-      let result = await ledger.icrc1_transfer({
-        from_subaccount = config.recipient.subaccount;
-        to;
-        amount;
-        fee = null;
-        memo = null;
-        created_at_time = null;
-      });
+      // The buyer prepaid config.ledgerFee, so no more than that may be taken: with `fee = null` a fee
+      // raised since would come out of the account all jobs share. A lower one is paid as it is.
+      func pay(fee : Nat) : Types.TransferArg {
+        { from_subaccount = config.recipient.subaccount; to; amount; fee = ?fee; memo = null; created_at_time = null };
+      };
+      let first = await ledger.icrc1_transfer(pay(config.ledgerFee));
+      let result = switch (first) {
+        case (#Err(#BadFee({ expected_fee }))) {
+          if (expected_fee > config.ledgerFee) {
+            return #err("The ledger's fee is now " # Nat.toText(expected_fee) # ", above the " # Nat.toText(config.ledgerFee) # " this registry is configured with (ledgerFee); nothing was sent. Update ledgerFee: the payment is then tried again");
+          };
+          await ledger.icrc1_transfer(pay(expected_fee));
+        };
+        case (_) { first };
+      };
       switch (result) {
         case (#Ok(b)) { #ok(b) };
         case (#Err(e)) { #err(debug_show(e)) };
@@ -463,7 +481,14 @@ module {
       ?{ owner = Principal.fromText(buyer); subaccount = null };
     };
 
-    let EVM_BUYER_CONFIRM : Text = "This service pays out when the buyer confirms, and a buyer paying from an EVM address cannot dispute the result: pay with ICP instead. Nothing was charged.";
+    let EVM_BUYER_CONFIRM : Text = "This service pays out when the buyer confirms, and a buyer paying from an EVM address cannot dispute the result here: pay with ICP instead. Nothing was charged.";
+
+    var evmBuyerConfirm = false;
+    /// Sell #BuyerConfirm services to buyers paying from an EVM address (off by default). Turn it on only
+    /// if your canister exposes confirmJobEvm, disputeJobEvm and getJobResultEvm: a buyer who cannot
+    /// reach them cannot dispute, and the operator is paid whatever they delivered. Do not refuse a
+    /// dispute for low cycles (Gateway.admitSignatureCheck). Transient: call it at init.
+    public func setEvmBuyerConfirm(on : Bool) { evmBuyerConfirm := on };
 
     /// The largest `params` validatePayload accepts, and the largest result and proof together that
     /// submitResult accepts. Jobs are kept in the canister's memory and saved on every upgrade.
@@ -496,13 +521,13 @@ module {
     /// config.ledgerFee (the fee the settle economics assume), so validating `price + <caller fee>`
     /// here also catches a caller-vs-registry fee skew before any funds move.
     /// For an EVM payment pass the payer's EVM address as `buyer` (the one createJobFromReceipt gets):
-    /// a #BuyerConfirm service refuses it, since an EVM buyer cannot dispute.
+    /// a #BuyerConfirm service refuses it unless setEvmBuyerConfirm is on.
     public func validateSubmittable(buyer : Text, serviceId : Text, expectedAmount : Nat) : { #ok; #err : Text } {
       switch (submittable(buyer, serviceId, expectedAmount)) { case (#err(e)) { return #err(e) }; case (#ok) {} };
-      // A buyer paying from an EVM address has no way to sign a dispute that works in a wallet, so
-      // the dispute window would run out and pay the operator whatever they delivered.
+      // A buyer paying from an EVM address disputes by signature, which only a canister that exposes
+      // disputeJobEvm can take; elsewhere the window would run out and pay the operator.
       switch (services.get(serviceId)) {
-        case (?{ verification = #BuyerConfirm(_) }) { if (Text.startsWith(buyer, #text "0x")) return #err(EVM_BUYER_CONFIRM) };
+        case (?{ verification = #BuyerConfirm(_) }) { if (not evmBuyerConfirm and Text.startsWith(buyer, #text "0x")) return #err(EVM_BUYER_CONFIRM) };
         case (_) {};
       };
       #ok;
@@ -901,8 +926,26 @@ module {
     // EVM-paid buyers have no ICP principal, so the principal-based confirmJob/disputeJob
     // can NEVER authorize them (job.buyer is a 0x address that Principal.toText can't equal).
     // These accept a secp256k1 signature over a canister/action/job-bound message, recover the
-    // signer, and authorize it against the stored EVM buyer address. The buyer signs the
-    // keccak256 of buyerActionMessage(action, jobId) with the key that owns job.buyer.
+    // signer, and authorize it against the stored EVM buyer address. The buyer signs, with the key
+    // that owns job.buyer, either the EIP-712 typed data of buyerActionDigest (any wallet can) or
+    // the raw keccak256 of buyerActionMessage(action, jobId).
+
+    /// What an EVM buyer's wallet signs to confirm or dispute a job, or to read its result
+    /// (`action` = "confirm", "dispute" or "read"), as the EIP-712 digest. The typed data is
+    /// domain { name = "ic402 buyer action"; version = "1"; chainId = the chain the job was paid on;
+    /// verifyingContract = the zero address }, primary type
+    /// `BuyerAction(string action,string jobId,string canister)`; `canister` is this one's principal.
+    /// @ic402/client builds it (buyerActionTypedData). null: not a job paid on an EVM chain.
+    public func buyerActionDigest(action : Text, jobId : Text) : ?[Nat8] {
+      let ?rail = evmJobRail.get(jobId) else return null;
+      let ?chainId = parseChainId(rail.network) else return null;
+      let structHash = switch (Eip712.hashStructOf("BuyerAction", [("action", "string"), ("jobId", "string"), ("canister", "string")], [#string(action), #string(jobId), #string(Principal.toText(canisterPrincipal))])) {
+        case (#ok(h)) { h };
+        case (#err(_)) { return null };
+      };
+      let noContract = Array.tabulate<Nat8>(20, func(_) { 0 });
+      ?Eip712.digest(Eip712.domainSeparator("ic402 buyer action", "1", chainId, noContract), structHash);
+    };
 
     /// The message an EVM buyer signs to confirm/dispute a job. Binds the action
     /// ("confirm"/"dispute"), the specific job, and THIS canister — so a signature cannot be
@@ -915,8 +958,11 @@ module {
     /// Recover the EVM address that signed buyerActionMessage(action, jobId). `signature` is
     /// 65 bytes: r[0:32] || s[32:64] || v[64]. Returns the lowercase 0x address, or null.
     public func recoverBuyerActionSigner(action : Text, jobId : Text, signature : [Nat8]) : ?Text {
+      recoverSigner(EvmAddress.keccak256Text(buyerActionMessage(action, jobId)), signature);
+    };
+
+    func recoverSigner(digest : [Nat8], signature : [Nat8]) : ?Text {
       if (signature.size() != 65) return null;
-      let digest = EvmAddress.keccak256Text(buyerActionMessage(action, jobId));
       let r = Array.subArray<Nat8>(signature, 0, 32);
       let s = Array.subArray<Nat8>(signature, 32, 32);
       var v = signature[64];
@@ -932,17 +978,35 @@ module {
       };
     };
 
-    /// Authorize an EVM buyer action: the recovered signer must equal job.buyer.
+    /// Authorize an EVM buyer action: the recovered signer must equal job.buyer, over either form.
     func authorizeEvmBuyer(job : Types.Job, action : Text, jobId : Text, signature : [Nat8]) : Bool {
+      switch (buyerActionDigest(action, jobId)) {
+        case (?digest) {
+          switch (recoverSigner(digest, signature)) {
+            case (?signer) { if (EvmUtils.addressesEqual(signer, job.buyer)) { return true } };
+            case (null) {};
+          };
+        };
+        case (null) {};
+      };
       switch (recoverBuyerActionSigner(action, jobId, signature)) {
         case (?signer) { EvmUtils.addressesEqual(signer, job.buyer) };
         case (null) { false };
       };
     };
 
+    /// The result of a job for its EVM buyer, on a "read" signature (buyerActionDigest). Whoever holds
+    /// that signature can read it, and it does not run out. Synchronous: serve it as a query.
+    public func getJobResultEvm(jobId : Text, signature : [Nat8]) : { #ok : ?Blob; #err : Text } {
+      let ?job = jobs.get(jobId) else return #err("Job not found");
+      if (not authorizeEvmBuyer(job, "read", jobId, signature)) {
+        return #err("Signature does not authorize this job's EVM buyer");
+      };
+      #ok(job.result);
+    };
+
     /// EVM-buyer counterpart of confirmJob: on a valid signature from the job's EVM buyer,
-    /// settle the job to the operator. (Settlement currently draws the ICP pool — the EVM-rail
-    /// payout for EVM-paid jobs is the cross-rail follow-up, audit C3.)
+    /// settle the job to the operator, on the chain the job was paid on.
     public func confirmJobEvm(jobId : Text, signature : [Nat8]) : async { #ok; #err : Text } {
       let job = switch (jobs.get(jobId)) {
         case (null) { return #err("Job not found") };
@@ -1018,13 +1082,14 @@ module {
         // H-5 (v2): reserve a non-resolvable interim status SYNCHRONOUSLY before the await so
         // the expireJobs timer (which only acts on #Submitted/#Disputed/#Pending) cannot also
         // refund this same job during the await — preventing a double refund. Revert on failure.
+        if (not moneyOps.enter()) { return #err(MoneyOps.PAUSED_PAYOUT) };
         jobs.put(jobId, { fresh with status = #Settling });
         // 1a/A1: refund on the rail the job paid on — ICP pool, or on-chain to an EVM (0x)
         // buyer (lets EVM buyers actually be refunded; S14 / C3 refund half), net of the
         // refund's ledger fee (buyer paid price+fee; the fee is consumed by the transfer).
         let fee = config.ledgerFee;
         let refundAmt = Utils.satSub(job.amount, fee);
-        switch (await refundOnRail(jobId, job, refundAmt, false)) {
+        switch (try { await refundOnRail(jobId, job, refundAmt, false) } finally { moneyOps.leave() }) {
           case (#ok) {
             if (not stillSettling(jobId)) return resolvedMeanwhile(jobId, "The buyer WAS refunded");
             jobs.put(jobId, { fresh with status = #Refunded; completedAt = ?Time.now() });
@@ -1119,6 +1184,11 @@ module {
     /// Settle a verified job: pay the operator (and refund the Upto remainder to
     /// the buyer) from the platform recipient account.
     func settleJob(jobId : Text) : async SettleResult {
+      if (not moneyOps.enter()) { return #err(MoneyOps.PAUSED_PAYOUT) };
+      try { await* settleVerified(jobId) } finally { moneyOps.leave() };
+    };
+
+    func settleVerified(jobId : Text) : async* SettleResult {
       let job = switch (jobs.get(jobId)) {
         case (null) { return #err("Job not found") };
         case (?j) { j };
@@ -1391,7 +1461,7 @@ module {
 
     // Whether the sweep may try this job's refund or payment now.
     func sweepMayTry(id : Text, job : Types.Job, now : Int) : Bool {
-      if (restoreGuard.heldSince() != null) return false; // it would be refused, and logged, every tick
+      if (restoreGuard.heldSince() != null or moneyOps.paused()) return false; // it would be refused, and logged, every tick
       switch (payoutFailures.get(id)) {
         case (null) { true };
         case (?r) { r.failures < MAX_AUTO_ATTEMPTS or ageHour(job, now) > r.hour };
@@ -1457,7 +1527,7 @@ module {
           case (#Pending or #Assigned or #Computing or #Submitted or #Disputed) { now > job.expiresAt };
           case (_) { false };
         };
-        if (timedOut and sweepMayTry(id, job, now)) {
+        if (timedOut and sweepMayTry(id, job, now) and moneyOps.enter()) {
           jobs.put(id, { job with status = #Expired; completedAt = ?now });
 
           // 1a/A1: refund the buyer on the rail it paid on — ICP from the pool, or on-chain to a
@@ -1472,7 +1542,7 @@ module {
             switch (jobs.get(id)) { case (?j2) { if (j2.status == #Expired) jobs.put(id, { j2 with status = #Settling }) }; case (null) {} };
             Debug.print("ic402 job " # id # ": expiry refund rejected, outcome unknown (job parked #Settling for resolveJob): " # Error.message(e));
             continue sweep;
-          };
+          } finally { moneyOps.leave() };
           switch (outcome) {
             case (#ok) { jobs.put(id, { job with status = #Refunded; completedAt = ?now }); expired.add(id); payoutFailures.delete(id) };
             case (#pending(p)) {

@@ -5,6 +5,7 @@ import Nonce "Nonce";
 import Escrow "Escrow";
 import GrantsMod "Grants";
 import SessionsMod "Sessions";
+import MoneyOps "MoneyOps";
 import Time "mo:base/Time";
 import Nat "mo:base/Nat";
 import Nat32 "mo:base/Nat32";
@@ -13,6 +14,8 @@ import Nat8 "mo:base/Nat8";
 import Int "mo:base/Int";
 import Text "mo:base/Text";
 import Buffer "mo:base/Buffer";
+import Option "mo:base/Option";
+import HashMap "mo:base/HashMap";
 import Principal "mo:base/Principal";
 import Timer "mo:base/Timer";
 import Error "mo:base/Error";
@@ -201,6 +204,51 @@ module {
     };
   };
 
+  /// The receipts of settled EVM charges by server nonce, for an hour (Gateway.settledReceipt). At most
+  /// `capacity`: when full, the oldest goes first.
+  public class SettledCharges(capacity : Nat) {
+    let KEEP_NANOS : Int = 3_600_000_000_000;
+    let receipts = HashMap.HashMap<Blob, { key : Text; receipt : Types.PaymentReceipt }>(8, Blob.equal, Blob.hash);
+    // The nonces in the order they settled; `first` is the oldest still kept.
+    let order = HashMap.HashMap<Nat, Blob>(8, Nat.equal, func(n : Nat) : Nat32 { Nat32.fromNat(n % 4_294_967_296) });
+    var first : Nat = 0;
+    var next : Nat = 0;
+
+    /// Remember the receipt of the payment `key` that settled with `nonce`; without a nonce, nothing.
+    public func put(nonce : Blob, key : Text, receipt : Types.PaymentReceipt) {
+      if (nonce.size() == 0) { return };
+      dropWhile(func(r) { receipts.size() >= capacity or expired(r) });
+      receipts.put(nonce, { key; receipt });
+      order.put(next, nonce);
+      next += 1;
+    };
+
+    /// The receipt of the payment `key` that settled with `nonce` in the last hour.
+    public func get(nonce : Blob, key : Text) : ?Types.PaymentReceipt {
+      switch (receipts.get(nonce)) {
+        case (?r) { if (r.key == key and not expired(r.receipt)) { ?r.receipt } else { null } };
+        case (null) { null };
+      };
+    };
+
+    public func size() : Nat { receipts.size() };
+
+    func expired(r : Types.PaymentReceipt) : Bool { Time.now() - r.timestamp > KEEP_NANOS };
+
+    func dropWhile(drop : Types.PaymentReceipt -> Bool) {
+      loop {
+        let ?nonce = order.get(first) else return;
+        switch (receipts.get(nonce)) {
+          case (?r) { if (not drop(r.receipt)) { return } };
+          case (null) {};
+        };
+        receipts.delete(nonce);
+        order.delete(first);
+        first += 1;
+      };
+    };
+  };
+
   /// Entries runMaintenance removes from each map per call, at most.
   public let maintenanceCapPerMap : Nat = 10_000;
 
@@ -290,6 +338,9 @@ module {
     // waits for the answer (the default). Transient, like setIcpOverHttp: re-apply at init.
     var evmReadWait : ?Nat32 = null;
     var ledgerReadWait : ?Nat32 = null;
+
+    // settledReceipt's memory. Transient.
+    let settledCharges : SettledCharges = SettledCharges(10_000);
 
     // Cycles the canister cannot spend, added to every cycle floor (setFreezingReserve). Transient.
     var freezingReserve : Nat = 0;
@@ -464,6 +515,11 @@ module {
       if (cyclesBelowFloor()) { return #lowCycles };
       admitRate();
     };
+
+    /// facilitatorAdmit without the cycle floor: the shared rate limit only, true when it lets this check
+    /// through. For a buyer's dispute, which has a deadline, and which the buyer cannot help the
+    /// canister afford; the check itself costs about 15M cycles.
+    public func admitSignatureCheck() : Bool { admitRate() == #ok };
 
     /// Just the cycle floor (no bucket). Apply it before every payment you check, on HTTP routes and
     /// Candid methods alike (the example does): settle, verifyPayment and openSession take their
@@ -868,6 +924,40 @@ module {
       };
     };
 
+    /// The transaction this canister broadcast for an EVM payment, or null when it knows of none. For
+    /// an answer that must name it, such as the `transaction` of a SettlementResponse whose settle
+    /// ended #settlementPending. In memory: an upgrade forgets it.
+    public func paymentTx(signature : Types.PaymentSignature) : ?Text {
+      do ? {
+        let chain = findEvmChain(extractChainId(signature.network)!)!;
+        evmSenderInst!.broadcastAuthorizations.txOf(chain.chainId, resolveEvmAsset(chain, signature.asset), signature.authorization!)!;
+      };
+    };
+
+    /// EVM charges whose broadcast ended without a receipt although their funds may have moved, or did:
+    /// what an operator checks on chain and then delivers or refunds. Listed until about a day after
+    /// the authorization's window. In memory: an upgrade forgets them, but each was also logged.
+    /// Controller-gate it at the consumer.
+    public func unconfirmedCharges() : [EvmSender.UnconfirmedCharge] {
+      switch (evmSenderInst) { case (?s) { s.broadcastAuthorizations.unconfirmed() }; case (null) { [] } };
+    };
+
+    /// The receipt of an EVM charge this very payment settled in the last hour, or null. For handing over
+    /// again what it bought when the first answer was lost: an EVM settle can outlast the 60 seconds
+    /// the HTTP gateway waits. `settle` answers such a repeat #settlementPending ("already settled").
+    /// The payment must carry the server nonce it settled with. The rest of it is public on chain,
+    /// the nonce is not, so without this check anyone could collect what somebody else paid for.
+    /// The receipt does not say what was bought: keep that by receipt id, and hand over only that.
+    /// Never credit, start a job or do anything twice for it. In memory: an upgrade forgets it.
+    public func settledReceipt(signature : Types.PaymentSignature) : ?Types.PaymentReceipt {
+      if (not isEvmNetwork(signature.network)) { return null };
+      settledCharges.get(signature.nonce, chargePaymentKey(signature));
+    };
+
+    // Whether EVM payments can be offered: a canister with a key is paid at the address it derives, and
+    // until that exists chain.recipient is only a placeholder, not an address to send payers to.
+    func evmOfferable() : Bool { config.ecdsaKeyName == null or evmRecipient != null };
+
     /// Resolve the EVM recipient: prefer self-derived address, fall back to config.
     func evmRecipientFor(chain : Types.EvmChainConfig) : Text {
       switch (evmRecipient) {
@@ -886,8 +976,8 @@ module {
       if (amount == 0) { Debug.trap("ic402: requireEvm() called with amount = 0; payment amount must be positive") };
       let buf = Buffer.Buffer<Types.PaymentRequirement>(liveEvmChains.size());
       for (chain in liveEvmChains.values()) {
-        // Skip chains with no tokens configured
-        if (chain.tokens.size() == 0) { /* skip */ } else {
+        // Skip chains with no tokens configured, and all of them until the address exists
+        if (chain.tokens.size() == 0 or not evmOfferable()) { /* skip */ } else {
         let expiry = Time.now() + nonceExpiryNanos();
         let tok = chain.tokens[0];
         let network = "eip155:" # Nat.toText(chain.chainId);
@@ -935,7 +1025,7 @@ module {
         case (null) {};
       };
       for (chain in liveEvmChains.values()) {
-        if (chain.tokens.size() == 0) { /* skip */ } else {
+        if (chain.tokens.size() == 0 or not evmOfferable()) { /* skip */ } else {
           let tok = chain.tokens[0];
           buf.add({
             scheme = "exact"; network = "eip155:" # Nat.toText(chain.chainId);
@@ -1256,7 +1346,8 @@ module {
     /// any ICRC-2 approval to this canister by naming the approver. Candid methods call
     /// settleFrom with msg.caller instead, which ICP payments always go through.
     public func settle(signature : Types.PaymentSignature, expectedAmount : ?Nat) : async Types.PaymentResult {
-      await* settleCore(signature, expectedAmount, false, null);
+      if (not sessionsMgr.moneyOps.enter()) { return #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+      try { await* settleCore(signature, expectedAmount, false, null) } finally { sessionsMgr.moneyOps.leave() };
     };
 
     /// 2.24.0: settle an EVM charge the payer sent to a split payee instead of to this canister:
@@ -1284,7 +1375,8 @@ module {
       if (not isEvmNetwork(signature.network)) {
         return #networkNotSupported("settleToSplit is for EVM payments only, not " # signature.network);
       };
-      await* settleCore(signature, expectedAmount, false, ?split);
+      if (not sessionsMgr.moneyOps.enter()) { return #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+      try { await* settleCore(signature, expectedAmount, false, ?split) } finally { sessionsMgr.moneyOps.leave() };
     };
 
     /// 2.24.0: set the ceiling on a split payee's finder share, in basis points (1 to 9,999), or
@@ -1314,6 +1406,18 @@ module {
     let RATE_LIMITED = "Rate limited: global facilitator admission bucket exhausted (shared across settle/verify/session-open). Transient — retry with backoff; heavy /verify traffic can starve settlement.";
 
     let SERVER_NONCE_EXPIRED = "Server nonce expired, already used, or bound to a different network/token — nonces are single-use and expire (default 5 min). Re-request the resource to get a fresh 402 challenge and pay with its nonce.";
+
+    // Whether the authorization of a payment whose simulation reverted was used (or cancelled) on chain
+    // before. An answer that cannot be read counts as used: the payer must look before paying again.
+    func usedBefore(sender : EvmSender.Sender, revert : Text, chainId : Nat, token : Text, from : [Nat8], authNonce : [Nat8]) : async* Bool {
+      switch (EvmSender.revertSaysUsed(revert)) {
+        case (?used) { used };
+        case (null) {
+          let state = try { await sender.authorizationState(chainId, token, from, authNonce) } catch (e) { #unknown(Error.message(e)) };
+          state != #unused;
+        };
+      };
+    };
 
     // 2.26.0: lock a verified EVM payment's server nonce for that payment (no-op without one). In
     // the same message as the peek in settleCore, so nothing changed in between. A nonce already
@@ -1600,6 +1704,17 @@ module {
           case (#ok) {};
         };
 
+        // Its funds may have moved, or did, and no receipt is issued: keep the server nonce locked (its
+        // settlement is no longer in flight) and list the charge for the operator (unconfirmedCharges).
+        func unresolved() {
+          nonceManager.markOutcomeUnknown(signature.nonce);
+          sender.broadcastAuthorizations.noteUnconfirmed(authKey, {
+            chainId; token = tokenAddr; from = authz.from; to = authz.to; amount = authz.value;
+            authNonce = authz.nonce; txHash = null; since = nowSeconds;
+          });
+          Debug.print("ic402: EVM charge without a receipt: " # Nat.toText(authz.value) # " from " # authz.from # " on chain " # Nat.toText(chainId) # ", tx " # Option.get(sender.broadcastAuthorizations.txOf(chainId, tokenAddr, authz), "unknown") # ". See unconfirmedCharges.");
+        };
+
         // 2.23.1: one inbound transfer in flight per payer (chain, token, from) — see
         // EvmSender.PayerGuard. Without it, authorizations from a wallet funded once would all pass
         // the simulation before signing while the first is unconfirmed. Claimed after the signature
@@ -1642,7 +1757,7 @@ module {
             // it may still land (PayerGuard.coolDown).
             sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.UNCONFIRMED_HOLD_SECONDS);
             policy.releaseDaily(evmSender, evmSpendDay, amount);
-            nonceManager.markOutcomeUnknown(signature.nonce);
+            unresolved();
             return #settlementPending("EIP-3009 broadcast call rejected (" # debug_show (Error.code(e)) # "): the transfer may or may not have been broadcast — NOT final: do not deliver value. Do not re-sign or pay again until the token's authorizationState for payer " # authz.from # " shows the authorization unused. " # Error.message(e));
           };
 
@@ -1656,6 +1771,11 @@ module {
               sender.broadcastAuthorizations.release(authKey); // nothing was broadcast
               nonceManager.unlock(signature.nonce);
               policy.releaseDaily(evmSender, evmSpendDay, amount);
+              // A refused simulation sent nothing, but the authorization may have paid before this
+              // canister could remember it (an upgrade in between): "failed" only when it is unused.
+              if (EvmSender.isSimulationRevert(msg) and (await* usedBefore(sender, msg, chainId, tokenAddr, fromBytes, authNonceBytes))) {
+                return #settlementPending(EvmSender.authorizationUsedText(authz.from));
+              };
               return #settlementFailed("EIP-3009 execution failed: " # msg);
             };
             case (#ok(h)) { h };
@@ -1686,6 +1806,7 @@ module {
                 sessionId = null;
                 refunded = null;
               };
+              settledCharges.put(signature.nonce, chargePaymentKey(signature), receipt);
               return #ok(receipt);
             };
             case (#reverted) {
@@ -1722,7 +1843,7 @@ module {
                     };
                     case (#executed) {
                       // The signed value reached the signed `to`: funds arrived, with no receipt.
-                      nonceManager.markOutcomeUnknown(signature.nonce); // no longer in flight
+                      unresolved(); // no longer in flight
                       let payee = switch (splitRecipient) { case (null) { "the canister's EVM address " # canisterEvmAddr }; case (?a) { "the split " # a } };
                       return #settlementPending("EIP-3009 transfer tx " # txHash # " reverted because another transaction had already executed the same authorization (transferWithAuthorization can be submitted by anyone): the payment ARRIVED through that transaction — " # Nat.toText(authz.value) # " reached " # payee # " — but no receipt is issued. The integrator or operator either delivers what was paid for or refunds payer " # authz.from # ", not both. Payments from this payer are refused for 5 minutes. Do NOT re-sign or pay again.");
                     };
@@ -1732,14 +1853,14 @@ module {
                       // unreadable chain, or a payer that spent its EIP-3009 nonce on another
                       // authorization of its own, which reverted this one at the canister's gas.
                       sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.REVERT_COOLDOWN_SECONDS);
-                      nonceManager.markOutcomeUnknown(signature.nonce); // no longer in flight
+                      unresolved(); // no longer in flight
                       return #settlementPending("EIP-3009 transfer tx " # txHash # " reverted, but the authorization is already used on chain: another transaction executed it (an earlier attempt, or anyone who copied it — transferWithAuthorization can be submitted by anyone), or the payer cancelled it, and the token's events could not tell which (" # e # "). Funds may have arrived. No receipt is issued. Payments from this payer are refused for an hour. Do NOT re-sign or pay again — check the chain for payer " # authz.from # "'s authorization before taking a new payment.");
                     };
                   };
                 };
                 case (#unknown(e)) {
                   sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.REVERT_COOLDOWN_SECONDS);
-                  nonceManager.markOutcomeUnknown(signature.nonce); // no longer in flight
+                  unresolved(); // no longer in flight
                   return #settlementPending("EIP-3009 transfer tx " # txHash # " reverted, and whether another transaction executed the authorization could not be checked (" # e # "). Funds may have arrived. No receipt is issued. Payments from this payer are refused for an hour. Do NOT re-sign or pay again until the token's authorizationState for payer " # authz.from # " shows the authorization unused.");
                 };
               };
@@ -1751,13 +1872,13 @@ module {
               // 2.23.1: hold the payer while it may still land or revert (PayerGuard.coolDown).
               sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.UNCONFIRMED_HOLD_SECONDS);
               policy.releaseDaily(evmSender, evmSpendDay, amount);
-              nonceManager.markOutcomeUnknown(signature.nonce); // 2.22.0: no longer in flight
+              unresolved(); // 2.22.0: no longer in flight
               return #settlementPending("EIP-3009 transfer broadcast but not yet confirmed (tx " # txHash # ") — NOT final: do not deliver value. Re-poll confirmEvmTransaction with this tx hash; the tx may still mine. Do not re-submit the same authorization (it is single-use on-chain). Payments from this payer are refused for 5 minutes meanwhile.");
             };
             case (#err(e)) {
               sender.inFlightPayers.coolDown(payerKey, Int.abs(Time.now() / 1_000_000_000), EvmSender.UNCONFIRMED_HOLD_SECONDS); // 2.23.1
               policy.releaseDaily(evmSender, evmSpendDay, amount);
-              nonceManager.markOutcomeUnknown(signature.nonce); // 2.22.0: no longer in flight
+              unresolved(); // 2.22.0: no longer in flight
               return #settlementPending("EIP-3009 transfer broadcast; confirmation unavailable: " # e # " (tx " # txHash # ") — NOT final: do not deliver value. Transient RPC failure; re-poll confirmEvmTransaction with this tx hash rather than re-sending. Payments from this payer are refused for 5 minutes meanwhile.");
             };
           };
@@ -1965,7 +2086,8 @@ module {
       if (not isEvmNetwork(signature.network) and signature.sender != Principal.toText(caller)) {
         return #policyDenied("Not authorized: this payment names sender " # signature.sender # " but was submitted by " # Principal.toText(caller) # " — on the ICP rail the caller must be the paying principal");
       };
-      await* settleCore(signature, expectedAmount, not isEvmNetwork(signature.network), null);
+      if (not sessionsMgr.moneyOps.enter()) { return #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+      try { await* settleCore(signature, expectedAmount, not isEvmNetwork(signature.network), null) } finally { sessionsMgr.moneyOps.leave() };
     };
 
     // ── Session (delegates to Sessions module) ──
@@ -2007,7 +2129,8 @@ module {
       clientConfig : Types.SessionConfig,
       sig : Types.PaymentSignature,
     ) : async { #ok : Types.SessionState; #err : Types.PaymentResult } {
-      await sessionsMgr.openSession(caller, intent, clientConfig, sig);
+      if (not sessionsMgr.moneyOps.enter()) { return #err(#settlementFailed(MoneyOps.PAUSED_PAYMENT)) };
+      try { await sessionsMgr.openSession(caller, intent, clientConfig, sig) } finally { sessionsMgr.moneyOps.leave() };
     };
 
     /// Verify a cumulative voucher and return the delta. Deprecated (2.17.0): prefer
@@ -2081,7 +2204,8 @@ module {
       sessionId : Text,
       amount : Nat,
     ) : async { #ok : Nat; #err : Text } {
-      await sessionsMgr.recoverEscrow(caller, ledger, sessionId, amount);
+      if (not sessionsMgr.moneyOps.enter()) { return #err(MoneyOps.PAUSED_PAYOUT) };
+      try { await sessionsMgr.recoverEscrow(caller, ledger, sessionId, amount) } finally { sessionsMgr.moneyOps.leave() };
     };
 
     /// 2.23.0: recoverEscrow, reporting what moved instead of only the block index: the amount paid
@@ -2094,7 +2218,8 @@ module {
       sessionId : Text,
       amount : Nat,
     ) : async { #ok : Types.RecoveryReceipt; #err : Text } {
-      await sessionsMgr.recoverEscrowReceipt(caller, ledger, sessionId, amount);
+      if (not sessionsMgr.moneyOps.enter()) { return #err(MoneyOps.PAUSED_PAYOUT) };
+      try { await sessionsMgr.recoverEscrowReceipt(caller, ledger, sessionId, amount) } finally { sessionsMgr.moneyOps.leave() };
     };
 
     /// 1a: Send an ERC-20 transfer from the canister's EVM address via tECDSA, if EVM is
@@ -2116,7 +2241,9 @@ module {
     public func sendErc20Transfer(chainId : Nat, token : Text, to : Text, amount : Nat) : async { #ok : Text; #err : Text } {
       switch (evmSenderInst) {
         case (?sender) {
-          switch (await sender.sendErc20Transfer(chainId, token, to, amount)) {
+          sessionsMgr.moneyOps.enterAlways();
+          let sent = try { await sender.sendErc20Transfer(chainId, token, to, amount) } finally { sessionsMgr.moneyOps.leave() };
+          switch (sent) {
             case (#ok(h)) { #ok(h) };
             case (#err(e)) { #err(e) };
             // 2.21.1: still collapsed to #err for API compatibility, but never as "safe to retry":
@@ -2145,7 +2272,10 @@ module {
       #err : Text;
     } {
       switch (evmSenderInst) {
-        case (?sender) { await sender.sendErc20TransferConfirmed(chainId, token, to, amount, 4) };
+        case (?sender) {
+          sessionsMgr.moneyOps.enterAlways();
+          try { await sender.sendErc20TransferConfirmed(chainId, token, to, amount, 4) } finally { sessionsMgr.moneyOps.leave() };
+        };
         case (null) { #err("EVM not configured (no ecdsaKeyName)") };
       };
     };
@@ -2182,7 +2312,7 @@ module {
     /// for a chain/token the swap removed fails CLEANLY at settle/open (nonce unlocked,
     /// nothing broadcast, no funds move) — the client re-requests a fresh challenge.
     ///
-    /// TRANSIENT, like setPolicy/setAdmitRate/setRequireCallerBoundSessions: reverts to the
+    /// TRANSIENT, like setAdmitRate/setRequireCallerBoundSessions: reverts to the
     /// constructor config on upgrade. Persist the choice in YOUR stable state and re-apply at
     /// init — a forgotten re-apply on a mainnet-flipped canister silently reverts it to the
     /// compiled-in chains (verify with getEvmChains after upgrades). No caller auth here:
@@ -2305,26 +2435,35 @@ module {
       // Auto-derive EVM address from tECDSA key if configured
       switch (config.ecdsaKeyName) {
         case (?keyName) {
-          ignore Timer.setTimer<system>(#seconds 0, func() : async () {
-            // 2.18.1: inline — was two self-calls (deriveEvmRecipient, deriveRecipient) before the
-            // management call, each holding a reply reservation during install/upgrade.
-            await* deriveCurrent(keyName);
-          });
+          deriveWithRetries<system>(keyName, 0);
         };
         case (null) {};
       };
     };
 
-    // The grant HMAC seed, from raw_rand in a one-shot timer. 2.22.0: a failed raw_rand is retried
-    // (5 more one-shots, 5 s to 80 s apart, about 2.5 minutes in all), since issueGrant traps until
-    // seeded (grantsReady). Already seeded (restored by loadStable on upgrade): no call at all.
+    // The EVM address derive (or, for a restored address, the check that the path derives it), in a
+    // one-shot timer. 2.34.0: tried again when the management call fails. A single attempt left the
+    // canister without an address, or its path unchecked, until the next upgrade. A path mismatch is
+    // an answer, not a failure: deriveCurrent stops the sends and returns.
+    // 2.18.1: inline, was two self-calls before the management call.
+    func deriveWithRetries<system>(keyName : Text, attempt : Nat) {
+      ignore Timer.setTimer<system>(#seconds (Utils.retryDelaySeconds(attempt)), func() : async () {
+        try { await* deriveCurrent(keyName) } catch (e) {
+          Debug.print("ic402: EVM address derive failed (" # Error.message(e) # "); trying again in " # Nat.toText(Utils.retryDelaySeconds(attempt + 1)) # " s");
+          deriveWithRetries<system>(keyName, attempt + 1);
+        };
+      });
+    };
+
+    // The grant HMAC seed, from raw_rand in a one-shot timer, tried until it works (2.22.0; without
+    // an end since 2.34.0), since issueGrant traps until seeded (grantsReady). Already seeded
+    // (restored by loadStable on upgrade): no call at all.
     func seedGrants<system>(attempt : Nat) {
-      let delay = if (attempt == 0) { 0 } else { 5 * 2 ** (attempt - 1 : Nat) };
-      ignore Timer.setTimer<system>(#seconds delay, func() : async () {
+      ignore Timer.setTimer<system>(#seconds (Utils.retryDelaySeconds(attempt)), func() : async () {
         if (grants.grantsReady()) return;
         let ic : actor { raw_rand : () -> async Blob } = actor "aaaaa-aa";
         try { ignore grants.initHmacSeed(await ic.raw_rand()); syncNonceSecret() } catch (_) {
-          if (attempt < 5) { seedGrants<system>(attempt + 1) };
+          seedGrants<system>(attempt + 1);
         };
       });
     };
@@ -2448,7 +2587,7 @@ module {
     /// voucher signer are provably the same principal. Leave OFF unless every session client uses
     /// a raw Ed25519 identity — II delegations and secp256k1/P-256 callers would be rejected.
     /// ICP rail only (an EVM session's payer identity is the EVM address, not msg.caller).
-    /// Transient: re-apply at init, like setPolicy/setEvmPoolCap.
+    /// Transient: re-apply at init, like setEvmPoolCap.
     public func setRequireCallerBoundSessions(on : Bool) {
       sessionsMgr.setRequireCallerBoundSessions(on);
     };
@@ -2476,8 +2615,10 @@ module {
     /// is stored and nothing is resolved, so nobody can collect the receipt for another payer's
     /// transfer; those charges stay #settlementPending as in 2.20.0. The nonce and its stored
     /// transfer are kept for the ledger's 24-hour window (the nonce clean-up skips them). After
-    /// that, after #TooOld or #BadFee, or after an upgrade (the stored transfer is transient), the
-    /// charge stays #settlementPending as in 2.20.0. The ledger's memo limit must be at least 32
+    /// that, or after #TooOld or #BadFee, the charge stays #settlementPending as in 2.20.0. An upgrade
+    /// forgets the stored transfer: the nonce stays locked until it expires, after which the same
+    /// payment is answered #expired although the first transfer may have landed. The payer finds it in
+    /// the ledger by its memo, the payment nonce (recovery-runbook.md §7). The ledger's memo limit must be at least 32
     /// bytes (both DFINITY ledgers allow 32); a shorter limit traps every charge. Transient:
     /// re-apply at init.
     public func setLedgerDedup(on : Bool) { ledgerDedup := on };
@@ -2568,6 +2709,61 @@ module {
     /// load finds it again and holds again. Controller-gate it at the consumer.
     public func resumePayouts() : Bool { sessionsMgr.restoreGuard.resume() };
 
+    /// Before an upgrade: stop starting anything that moves money. Charges and session opens are refused
+    /// before anything is sent or charged, closes and recoveries too, and the sweep closes nothing.
+    /// Then wait until moneyMovesInFlight and pendingEvmDepositCount are 0 (reconcileSession and
+    /// reconcileEvmDeposit go on working), stop the canister and upgrade: upgrade-safety.md. An operation
+    /// cut off by the stop can lose the hash of what it sent, or a deposit not credited yet.
+    /// ServiceRegistry has its own. Transient: an upgrade ends the pause. Controller-gate it at the
+    /// consumer.
+    public func pauseMoney(on : Bool) { sessionsMgr.moneyOps.pause(on) };
+    public func moneyPaused() : Bool { sessionsMgr.moneyOps.paused() };
+    /// Charges, opens, closes, recoveries, reconciles and sends of this gateway running now. Transactions
+    /// your canister sends with its own EvmSender or EvmSigner are not counted.
+    public func moneyMovesInFlight() : Nat { sessionsMgr.moneyOps.inFlight() };
+
+    /// Every session that has not ended, or that ended owing its payer, with what an operator needs to
+    /// settle it by hand (Types.UnfinishedSession). Controller-gate it at the consumer.
+    public func unfinishedSessions() : [Types.UnfinishedSession] { sessionsMgr.unfinishedSessions() };
+
+    /// Move ICP-ledger money by hand, where the recovery runbook says so: out of the account charges and
+    /// jobs are paid into (#main), or out of the escrow of a session that has ended (#session). It
+    /// takes any amount to any account, and checks nothing but the session's state, so look at the
+    /// ledger first and record what it did (resolveJob, for a job). `ledger` must be configured. The
+    /// ledger's fee comes on top of `amount`. On an #err that says "may have been sent", look at the ledger
+    /// before calling again. The ICP counterpart of an EVM sweep: controller-gate it at the consumer.
+    public func sweepIcp(
+      ledger : Principal,
+      from : { #main; #session : Text },
+      to : Types.Account,
+      amount : Nat,
+    ) : async { #ok : Nat; #err : Text } {
+      if (amount == 0) { return #err("Nothing to move: the amount is 0") };
+      if (Array.find<Types.TokenConfig>(config.tokens, func(t) { t.ledger == ledger }) == null) {
+        return #err("Ledger " # Principal.toText(ledger) # " is not configured on this gateway");
+      };
+      if (from == #main and config.recipient.owner != selfPrincipal) {
+        return #err("Charges are paid to " # recipientText() # ", which this canister does not control");
+      };
+      let actor_ : Types.LedgerActor = actor (Principal.toText(ledger));
+      sessionsMgr.moneyOps.enterAlways();
+      try {
+        switch (from) {
+          case (#session(id)) { await* sessionsMgr.sweepEscrow(actor_, id, to, amount) };
+          case (#main) {
+            let sent = await actor_.icrc1_transfer({
+              from_subaccount = config.recipient.subaccount; to; amount; fee = null; memo = null; created_at_time = null;
+            });
+            switch (sent) { case (#Ok(block)) { #ok(block) }; case (#Err(e)) { #err("Refused by the ledger, nothing moved: " # debug_show (e)) } };
+          };
+        };
+      } catch (e) {
+        if (Utils.rejectedBeforeExecution(Error.code(e))) { #err("The call never reached the ledger, nothing moved: " # Error.message(e)) } else {
+          #err("The ledger call was rejected, so this may have been sent: look at the ledger before calling again. " # Error.message(e));
+        };
+      } finally { sessionsMgr.moneyOps.leave() };
+    };
+
     /// Whether setIcpOverHttp is on.
     public func icpOverHttpEnabled() : Bool { icpOverHttp };
 
@@ -2601,7 +2797,8 @@ module {
     /// outcome, reads the escrow balance and reopens the session (nothing paid) or closes it with
     /// the remainder recoverable (paid). Moves no funds itself. Controller-gate it at the consumer.
     public func reconcileSession(sessionId : Text) : async { #ok : Text; #err : Text } {
-      await sessionsMgr.reconcileSession(sessionId);
+      sessionsMgr.moneyOps.enterAlways();
+      try { await sessionsMgr.reconcileSession(sessionId) } finally { sessionsMgr.moneyOps.leave() };
     };
 
     // ── M8: inbound EVM deposit drain + reconcile (delegates to Sessions; controller-gate at the consumer) ──
@@ -2624,7 +2821,8 @@ module {
     /// Reconcile a tracked pending inbound deposit: poll the receipt, refund-on-confirm to the
     /// payer's EVM address (drop on revert, leave otherwise).
     public func reconcileEvmDeposit(txHash : Text) : async { #refunded : Text; #reverted; #stillPending; #notFound; #err : Text } {
-      await sessionsMgr.reconcileEvmDeposit(txHash);
+      sessionsMgr.moneyOps.enterAlways();
+      try { await sessionsMgr.reconcileEvmDeposit(txHash) } finally { sessionsMgr.moneyOps.leave() };
     };
 
     // ── Content Delivery (delegates to Grants module) ──

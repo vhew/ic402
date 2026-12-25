@@ -17,6 +17,7 @@
 
 import Types "Types";
 import EvmUtils "EvmUtils";
+import Eip712 "Eip712";
 import Text "mo:base/Text";
 import Blob "mo:base/Blob";
 import Nat "mo:base/Nat";
@@ -85,24 +86,19 @@ module {
     };
   };
 
+  // The name the signature check will use for a token configured without one.
+  func defaultEip712Name(network : Text, token : Text) : Text {
+    let chainId = switch (Text.stripStart(network, #text "eip155:")) {
+      case (?id) { switch (Nat.fromText(id)) { case (?n) { n }; case (null) { 0 } } };
+      case (null) { 0 };
+    };
+    Eip712.defaultTokenName(chainId, EvmUtils.hexToBytes(token));
+  };
+
   /// Render the x402 v2 `accepts` array (the list of PaymentRequirements). Reused by the 402
   /// challenge and by the discovery listing. PaymentRequirements use the v2 field names
   /// (`amount`, not `maxAmountRequired`), CAIP-2 `network`, and a real `maxTimeoutSeconds`. The
   /// non-standard ic402 server nonce/expiry live under `extra` where a stock client ignores them.
-  /// EIP-712 domain-name fallback for a token configured without `tokenName`. The name is
-  /// load-bearing: it enters the domain separator the payer signs and the token contract
-  /// verifies on-chain — a wrong name makes every transferWithAuthorization revert with an
-  /// invalid signature. Configure `tokenName` explicitly; this table covers only the
-  /// canonical USDC deployments the docs and demo use. NB: Base Sepolia USDC (FiatToken
-  /// v2.2) is "USDC", NOT "USD Coin" (which is correct for Base mainnet).
-  func defaultEip712Name(network : Text, token : Text) : Text {
-    if (network == "eip155:84532" and Utils.toLower(token) == "0x036cbd53842c5426634e7929541ec2318f3dcf7e") {
-      "USDC";
-    } else {
-      "USD Coin";
-    };
-  };
-
   public func acceptsArrayJson(requirements : [Types.PaymentRequirement]) : Text {
     let now = Time.now();
     var accepts = "";
@@ -362,6 +358,14 @@ module {
       body = Text.encodeUtf8("{\"error\":\"" # Utils.escapeJsonString(message) # "\"}");
       upgrade = null;
     };
+  };
+
+  /// As httpError, with the v2 `PAYMENT-RESPONSE` header: for an error after the payment settled, so
+  /// that the payer learns it was taken, and by which transaction.
+  public func httpErrorWithSettlement(status : Nat16, message : Text, settlementJson : Text) : Types.HttpResponse {
+    let b64 = Utils.base64Encode(Blob.toArray(Text.encodeUtf8(settlementJson)));
+    let r = httpError(status, message);
+    { r with headers = Array.append(r.headers, [("PAYMENT-RESPONSE", b64)]) };
   };
 
   /// Build an upgrade response (tells HTTP gateway to retry as update call).

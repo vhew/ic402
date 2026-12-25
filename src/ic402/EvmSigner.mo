@@ -174,23 +174,24 @@ module {
           value;
           data = calldata;
         };
-        let txHash = EvmUtils.unsignedTxHash(txParams);
+        let signingHash = EvmUtils.unsignedTxHash(txParams);
 
         let signResult = await Call.signWithEcdsa({
           key_id = { name = ecdsaKeyName; curve = #secp256k1 };
           derivation_path = derivationPath;
-          message_hash = Blob.fromArray(txHash);
+          message_hash = Blob.fromArray(signingHash);
         });
         let sigBytes = Blob.toArray(signResult.signature);
         let r = Array.subArray(sigBytes, 0, 32);
         // Normalize BEFORE parity recovery, so no manual yParity flip is needed.
         let (s, _) = EvmAddress.normalizeS(Array.subArray(sigBytes, 32, 32));
-        let yParity = EvmAddress.recoverYParity(txHash, r, s, pubKey);
+        let yParity = EvmAddress.recoverYParity(signingHash, r, s, pubKey);
 
         let rawTxBytes = EvmUtils.signedRawTx(txParams, r, s, yParity);
         #ok({
           rawTx = EvmUtils.bytesToHex(rawTxBytes);
-          txHash = EvmUtils.bytesToHex(txHash);
+          // The hash the chain lists it under: of the signed bytes, not the hash that was signed.
+          txHash = EvmUtils.bytesToHex(EvmAddress.keccak256(rawTxBytes));
         });
       } catch (e) {
         #err("Signing failed: " # Error.message(e));

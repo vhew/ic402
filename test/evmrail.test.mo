@@ -221,6 +221,48 @@ await suite("2.31.0: a settled authorization is remembered as settled", func() :
     assert g.size() == 0;
   });
 
+  await test("2.34.0: a charge left without a receipt is listed, with its tx, until it settles or is forgotten", func() : async () {
+    // Mutations: noteUnconfirmed makes an entry of its own (one that was released comes back); the
+    // list keeps a charge that settled; or it shows the hash known when it was noted, not a later one.
+    let g = EvmSender.AuthorizationGuard();
+    let a = auth(signed);
+    let k = g.key(84532, tokenA, from, Blob.toArray(b32));
+    func charge(since : Nat) : EvmSender.UnconfirmedCharge = {
+      chainId = 84532; token = tokenA; from = signer; to = canisterEvm; amount = 5000; authNonce = b32; txHash = null; since;
+    };
+    g.noteUnconfirmed(k, charge(7));
+    assert g.unconfirmed().size() == 0 and g.size() == 0;
+    assert g.claim(k, a.validBefore, 0) == #ok;
+    assert g.txOf(84532, tokenA, a) == null;
+    g.noteUnconfirmed(k, charge(7));
+    assert g.unconfirmed() == [charge(7)];
+    g.noteTx(k, "0xfeed");
+    assert g.txOf(84532, tokenA, a) == ?"0xfeed";
+    assert g.txOf(8453, tokenA, a) == null;
+    assert g.unconfirmed() == [{ charge(7) with txHash = ?"0xfeed" }];
+    // Oldest first.
+    assert g.claim("older", a.validBefore, 0) == #ok;
+    g.noteUnconfirmed("older", charge(3));
+    assert Array.map<EvmSender.UnconfirmedCharge, Nat>(g.unconfirmed(), func(c) { c.since }) == [3, 7];
+    g.noteSettled(k, "0xfeed");
+    assert g.unconfirmed() == [charge(3)];
+    g.release("older");
+    assert g.unconfirmed().size() == 0;
+  });
+
+  await test("2.34.0: a simulation revert is told apart, and says whether the authorization was used where it can", func() : async () {
+    // Mutations: call a balance refusal "used" (a payer who only lacks funds is told not to pay
+    // again); or call an unknown revert "unused" (one who paid is asked to pay twice).
+    let revert = EvmSender.simulationRevertedText("execution reverted: FiatTokenV2: Authorization is used or canceled");
+    assert EvmSender.isSimulationRevert(revert);
+    assert not EvmSender.isSimulationRevert(EvmSender.simulationUnknownText("x"));
+    assert not EvmSender.isSimulationRevert(EvmSender.PAYER_BUSY);
+    assert EvmSender.revertSaysUsed(revert) == ?true;
+    assert EvmSender.revertSaysUsed(EvmSender.simulationRevertedText("ERC20: transfer amount exceeds balance")) == ?false;
+    assert EvmSender.revertSaysUsed(EvmSender.simulationRevertedText("execution reverted")) == null;
+    assert Text.contains(EvmSender.authorizationUsedText(signer), #text "Do NOT pay again");
+  });
+
   await test("AuthorizationGuard: a full guard keeps what closed within the last day, dropping one entry at a time", func() : async () {
     // Mutation: drop every expired entry when full. Then one more payment makes the canister forget
     // that a payment of minutes ago settled, and its payer is asked for a new one.

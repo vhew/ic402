@@ -409,6 +409,20 @@ module {
   /// or a session; #broadcast while it is claimed otherwise (in flight, unconfirmed, or reverted).
   public type RememberedAuthorization = { #broadcast; #settled : Text };
 
+  /// A charge whose broadcast ended without a receipt although its funds may have moved, or did
+  /// (Gateway.unconfirmedCharges). `txHash` is null when the send was rejected without one;
+  /// `since` is in Unix seconds.
+  public type UnconfirmedCharge = {
+    chainId : Nat;
+    token : Text;
+    from : Text;
+    to : Text;
+    amount : Nat;
+    authNonce : Blob;
+    txHash : ?Text;
+    since : Nat;
+  };
+
   /// The EIP-3009 authorizations a sender has broadcast, so the same one is never broadcast
   /// twice. An authorization is single-use on chain, so a second broadcast can only revert — and
   /// the canister pays its gas and holds the single-flight send lock while it does. Before 2.22.0
@@ -432,7 +446,7 @@ module {
   public class AuthorizationGuard() {
     let MAX_ENTRIES : Nat = 10_000;
     let MAX_TTL_SECONDS : Nat = 86_400;
-    type Entry = { expiresAt : Nat; txHash : ?Text; settled : Bool };
+    type Entry = { expiresAt : Nat; txHash : ?Text; settled : Bool; unconfirmed : ?UnconfirmedCharge };
     let entries = HashMap.HashMap<Text, Entry>(16, Text.equal, Text.hash);
 
     /// The guard key of an authorization.
@@ -454,7 +468,7 @@ module {
         case (null) {};
       };
       if (entries.size() >= MAX_ENTRIES) { prune(nowSeconds) };
-      entries.put(k, { expiresAt = Nat.min(validBefore, nowSeconds + MAX_TTL_SECONDS); txHash = null; settled = false });
+      entries.put(k, { expiresAt = Nat.min(validBefore, nowSeconds + MAX_TTL_SECONDS); txHash = null; settled = false; unconfirmed = null });
       #ok;
     };
 
@@ -462,14 +476,23 @@ module {
     /// would answer #seen for an authorization that did not settle. For a caller that has checked
     /// nothing yet: it changes nothing, and the lengths are checked before anything is decoded.
     public func lookup(chainId : Nat, token : Text, authz : Types.Eip3009Authorization, nowSeconds : Nat) : ?RememberedAuthorization {
-      if (authz.nonce.size() != 32 or authz.from.size() > 42 or token.size() > 42) { return null };
-      let from = EvmUtils.hexToBytes(authz.from);
-      if (from.size() != 20) { return null };
-      switch (entries.get(key(chainId, token, from, Blob.toArray(authz.nonce)))) {
+      switch (find(chainId, token, authz)) {
         case (?{ settled = true; txHash = ?tx }) { ?#settled(tx) };
         case (?e) { if (holds(e, authz.validBefore, nowSeconds)) { ?#broadcast } else { null } };
         case (null) { null };
       };
+    };
+
+    func find(chainId : Nat, token : Text, authz : Types.Eip3009Authorization) : ?Entry {
+      if (authz.nonce.size() != 32 or authz.from.size() > 42 or token.size() > 42) { return null };
+      let from = EvmUtils.hexToBytes(authz.from);
+      if (from.size() != 20) { return null };
+      entries.get(key(chainId, token, from, Blob.toArray(authz.nonce)));
+    };
+
+    /// The transaction that broadcast `authz`, or null when none is known.
+    public func txOf(chainId : Nat, token : Text, authz : Types.Eip3009Authorization) : ?Text {
+      switch (find(chainId, token, authz)) { case (?e) { e.txHash }; case (null) { null } };
     };
 
     /// Forget `k`: its send failed before anything was broadcast, so it may be sent again.
@@ -487,9 +510,26 @@ module {
     /// message that issues it.
     public func noteSettled(k : Text, txHash : Text) {
       switch (entries.get(k)) {
-        case (?e) { entries.put(k, { e with txHash = ?txHash; settled = true }) };
+        case (?e) { entries.put(k, { e with txHash = ?txHash; settled = true; unconfirmed = null }) };
         case (null) {};
       };
+    };
+
+    /// Record that the broadcast of `k` ended without a receipt although its funds may have moved.
+    public func noteUnconfirmed(k : Text, charge : UnconfirmedCharge) {
+      switch (entries.get(k)) {
+        case (?e) { entries.put(k, { e with unconfirmed = ?charge }) };
+        case (null) {};
+      };
+    };
+
+    /// The charges noteUnconfirmed recorded, oldest first, until their entries are dropped.
+    public func unconfirmed() : [UnconfirmedCharge] {
+      let found = Buffer.Buffer<UnconfirmedCharge>(4);
+      for (e in entries.vals()) {
+        switch (e.unconfirmed) { case (?c) { found.add({ c with txHash = e.txHash }) }; case (null) {} };
+      };
+      Array.sort<UnconfirmedCharge>(Buffer.toArray(found), func(a, b) { Nat.compare(a.since, b.since) });
     };
 
     /// Number of remembered authorizations (expired ones included until pruned).
@@ -569,9 +609,29 @@ module {
     };
   };
 
+  let SIMULATION_REVERTED : Text = "The token refuses this transfer: a simulation before signing reverted";
+
   /// 2.23.1: the refusal when the simulation reverts. Nothing was signed or sent.
   public func simulationRevertedText(detail : Text) : Text {
-    "The token refuses this transfer: a simulation before signing reverted (" # detail # "). Usual causes: the payer's balance is below the amount, the authorization was already used or cancelled, the token is paused, or the payer is blocked. Nothing was signed or sent; fix the cause before paying again.";
+    SIMULATION_REVERTED # " (" # detail # "). Usual causes: the payer's balance is below the amount, the authorization was already used or cancelled, the token is paused, or the payer is blocked. Nothing was signed or sent; fix the cause before paying again.";
+  };
+
+  /// Whether the #err of executeTransferWithAuthorization is a simulation that reverted.
+  public func isSimulationRevert(err : Text) : Bool { Text.startsWith(err, #text SIMULATION_REVERTED) };
+
+  /// What a simulation revert says about the authorization itself: whether it was used (or cancelled)
+  /// before, or null when the message does not tell and the token has to be asked. USDC checks the
+  /// authorization before the balance, so a balance refusal means it is unused.
+  public func revertSaysUsed(err : Text) : ?Bool {
+    let e = Text.toLowercase(err);
+    if (Text.contains(e, #text "authorization is used")) { ?true } else if (Text.contains(e, #text "exceeds balance")) { ?false } else { null };
+  };
+
+  /// The answer to a payment whose authorization turns out to be used (or cancelled) although this
+  /// canister does not remember it: it may have paid already, before an upgrade for example, so
+  /// "failed, sign a new one" could charge the payer twice.
+  public func authorizationUsedText(from : Text) : Text {
+    "This authorization was used or cancelled on chain before this attempt, or whether it was could not be read; this attempt sent nothing. If it was used, the payment has already ARRIVED (an earlier attempt, or anyone who submitted it). Do NOT pay again before looking up the token's AuthorizationUsed and AuthorizationCanceled events for payer " # from # "; the operator can then deliver or refund.";
   };
 
   /// 2.23.1: the refusal when the simulation gives no agreed answer. Nothing was signed or sent.

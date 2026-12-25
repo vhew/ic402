@@ -234,25 +234,20 @@ module {
   public func hexToNat(hex : Text) : Nat {
     var result : Nat = 0;
     var hexDigits : Nat = 0;
-    var pastPrefix = false;
-    for (c in hex.chars()) {
-      if (c == 'x' or c == 'X') {
-        result := 0;
-        hexDigits := 0;
-        pastPrefix := true;
-      } else if (c == '0' and not pastPrefix) {
-        pastPrefix := true;
-      } else {
-        let n = Char.toNat32(c);
-        let isHex = (n >= 48 and n <= 57) or (n >= 97 and n <= 102) or (n >= 65 and n <= 70);
-        if (not isHex) { return result };
-        hexDigits += 1;
-        if (hexDigits > 64) { return result };
-        let digit : Nat = if (n >= 48 and n <= 57) { Nat32.toNat(n - 48) }
-          else if (n >= 97 and n <= 102) { Nat32.toNat(n - 87) }
-          else { Nat32.toNat(n - 55) };
-        result := result * 16 + digit;
-      };
+    let digits = switch (Text.stripStart(hex, #text "0x")) {
+      case (?rest) { rest };
+      case (null) { switch (Text.stripStart(hex, #text "0X")) { case (?rest) { rest }; case (null) { hex } } };
+    };
+    for (c in digits.chars()) {
+      let n = Char.toNat32(c);
+      let isHex = (n >= 48 and n <= 57) or (n >= 97 and n <= 102) or (n >= 65 and n <= 70);
+      if (not isHex) { return result };
+      hexDigits += 1;
+      if (hexDigits > 64) { return result };
+      let digit : Nat = if (n >= 48 and n <= 57) { Nat32.toNat(n - 48) }
+        else if (n >= 97 and n <= 102) { Nat32.toNat(n - 87) }
+        else { Nat32.toNat(n - 55) };
+      result := result * 16 + digit;
     };
     result;
   };

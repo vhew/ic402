@@ -114,6 +114,26 @@ suite("Eip712", func() {
       assert(ds == expected);
     });
   });
+
+  suite("the name of a token configured without one (2.34.0)", func() {
+    test("the signature check uses the name the 402 advertises: Base Sepolia's USDC says \"USDC\"", func() {
+      // Signed with viem's signTypedData over the domain the 402 names. Mutation: fall back to
+      // "USD Coin" in recoverAuthorizationSigner: every payment in that token reads as badly signed.
+      func ok(name : ?Text) : Bool {
+        Eip712.verifyAuthorization(
+          baseSepChainId, baseSepUsdcAddr,
+          EvmUtils.hexToBytes("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"), EvmUtils.hexToBytes("0x1111111111111111111111111111111111111111"),
+          5000, 0, 9_999_999_999, Array.tabulate<Nat8>(32, func(_) { 1 }), 28,
+          EvmUtils.hexToBytes("26271703810e4722b78c26bcefcb7bd0b40fbe022fa8ea5c12ab33ba11cc58e0"),
+          EvmUtils.hexToBytes("30eabba467a0d0c3f6b2cc6df5f5a2cec5dde75c8af2322edaf85652ca9d43b9"),
+          name, null,
+        );
+      };
+      assert ok(null);
+      assert ok(?"USDC");
+      assert not ok(?"USD Coin");
+    });
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════
