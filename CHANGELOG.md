@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## v2.34.1 — 2026-12-25
+
+**For hosts that stop their timers when the canister is low on cycles.** Others can take it at any time.
+No stored-state change (`STABLE_SCHEMA_VERSION` stays 1), and no public function lost or changed a
+parameter. `@ic402/client` and `@ic402/mcp` are the same as in 2.34.0 but for the version.
 
 - **A host can stop the library's timers.** `Gateway.stopTimers()` cancels the session sweep, the hourly
   clean-up and the two install steps (the random seed and the EVM address), and the gateway arms none

@@ -418,7 +418,7 @@ async function ledgerFeeAtomic(ledger: string): Promise<bigint> {
 const server = new McpServer(
   {
     name: 'ic402',
-    version: '2.34.0',
+    version: '2.34.1',
   },
   {
     instructions:

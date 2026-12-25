@@ -5,7 +5,9 @@ chains via tECDSA) on behalf of canisters and AI agents. Security is the product
 file states the current remediation posture, what is and is not yet production-ready, the
 threat models we design against, and how to report a vulnerability.
 
-> **Current release: v2.34.0.** A pause before upgrades, tools for an operator to see and finish what
+> **Current release: v2.34.1.** 2.34.0 with a way for the host to stop the library's timers. No advisory.
+>
+> **v2.34.0** brought a pause before upgrades, tools for an operator to see and finish what
 > was interrupted, and delivery of a purchase whose answer was lost. No advisory.
 >
 > **v2.33.1** was a security release. Upgrade the canister library and the MCP server. It
