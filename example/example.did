@@ -24,9 +24,32 @@ type UnfinishedSession =
    escrowSubaccount: blob;
    id: text;
    network: text;
+   parked:
+    opt record {
+          leg: variant {
+                 Refund;
+                 Settle;
+               };
+          paid: bool;
+          txHash: opt text;
+        };
    payer: principal;
    payerEvmAddress: opt text;
+   recipient: text;
+   refundOwed: opt nat;
    status: SessionStatus;
+   token: text;
+ };
+type UnconfirmedCharge = 
+ record {
+   amount: nat;
+   authNonce: blob;
+   chainId: nat;
+   from: text;
+   since: nat;
+   to: text;
+   token: text;
+   txHash: opt text;
  };
 type SpendingPolicy = 
  record {
@@ -349,6 +372,11 @@ type AgentCard =
    services: vec ServiceEntry;
    x402Support: bool;
  };
+type Account = 
+ record {
+   owner: principal;
+   subaccount: opt blob;
+ };
 type AccessGrantResult = 
  variant {
    expired: text;
@@ -482,6 +510,11 @@ service : {
   getEvmPublicKey: () -> (blob);
   getJob: (jobId: text) -> (opt Job) query;
   getJobResult: (jobId: text) -> (opt blob) query;
+  getJobResultEvm: (jobId: text, signature: blob) ->
+   (variant {
+      err: text;
+      ok: opt blob;
+    }) query;
   getJobStatus: (jobId: text) -> (opt JobStatus) query;
   getPolicyConfig: () -> (SpendingPolicy) query;
   health: () ->
@@ -544,12 +577,21 @@ service : {
        txHash: text;
      }) query;
   listServices: () -> (vec ServiceDefinition) query;
+  listUnconfirmedCharges: () -> (vec UnconfirmedCharge) query;
   listUnfinishedSessions: () -> (vec UnfinishedSession) query;
+  moneyInFlight: () ->
+   (record {
+      evmDeposits: nat;
+      jobPayouts: nat;
+      paused: bool;
+      payments: nat;
+    }) query;
   openSession: (config: SessionConfig, sig: PaymentSignature) ->
    (variant {
       err: text;
       ok: SessionState;
     });
+  pauseMoney: (on: bool) -> ();
   pendingEvmDepositCount: () -> (nat) query;
   /// The cheap checks settle makes on an EVM payment before its signature (see
   /// Gateway.precheckEvmPayment). A real integrator calls it from its `system func inspect`.
@@ -786,6 +828,14 @@ service : {
       err: text;
       pending: text;
       reverted: text;
+    });
+  sweepIcp: (ledger: principal, from: variant {
+                                        main;
+                                        session: text;
+                                      }, to: Account, amount: nat) ->
+   (variant {
+      err: text;
+      ok: nat;
     });
   uploadContent: (id: text, mimeType: text, data: blob) ->
    (ContentStoreResult);

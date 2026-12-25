@@ -23,6 +23,8 @@ export interface DemoPayer {
  * EIP-7702-delegated on most testnets, so Circle's USDC routes it to the EIP-1271
  * path and rejects its plain ECDSA EIP-3009 signatures — the payer must be a clean
  * EOA (no code). See `evmCodeLen` in steps.ts for the preflight that enforces this.
+ * The default key is public (it is derived from the text below), so anyone can take what its address
+ * holds: fund it with small amounts of testnet tokens only, or use your own key.
  */
 export function demoPayer(): DemoPayer {
   const envKey = process.env.IC402_DEMO_EVM_KEY?.replace(/^0x/, '');

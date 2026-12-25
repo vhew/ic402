@@ -769,7 +769,7 @@ export function buildSteps(client: Client, canisterId: string, host: string): St
                         );
                         throw new KnownIssueError(
                           `${selectedChain.name}: payer has no USDC (signature accepted)`,
-                          `Fund ${testAddr} with ${selectedChain.name} USDC (faucet.circle.com). Not an ic402 bug.`,
+                          `Fund ${testAddr} with a little ${selectedChain.name} USDC (faucet.circle.com)${payer.fromEnv ? '' : '. Its key is public: anyone can take what it holds'}. Not an ic402 bug.`,
                         );
                       }
                       info(
