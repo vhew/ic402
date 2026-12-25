@@ -329,7 +329,7 @@ function serialize(value: unknown): unknown {
 const server = new McpServer(
   {
     name: 'ic402',
-    version: '2.31.0',
+    version: '2.32.0',
   },
   {
     instructions:

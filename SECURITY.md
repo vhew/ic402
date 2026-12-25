@@ -5,10 +5,13 @@ chains via tECDSA) on behalf of canisters and AI agents. Security is the product
 file states the current remediation posture, what is and is not yet production-ready, the
 threat models we design against, and how to report a vulnerability.
 
-> **Current release: v2.31.0, a security release.** Upgrade the npm packages and the canister library.
-> It fixes a price that the server or the payer could name, errors that invited a second payment, and
-> paid content or access reaching someone else. Two advisories (npm packages, library) and the
-> CHANGELOG say what is affected and what is now refused.
+> **Current release: v2.32.0.** Dependency and toolchain refresh; no source change to the library or
+> the packages since v2.31.0. No security fix; no advisory.
+>
+> **v2.31.0, a security release.** Upgrade the npm packages and the canister library. It fixes a
+> price that the server or the payer could name, errors that invited a second payment, and paid
+> content or access reaching someone else. Two advisories (npm packages, library) and the CHANGELOG
+> say what is affected and what is now refused.
 >
 > **v2.30.0:** two additions for integrators that check the cycle floor:
 > `cyclesBelowFloorAt(balance)` judges it on a balance the caller supplies (a query router reads

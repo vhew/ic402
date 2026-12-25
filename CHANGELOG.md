@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## v2.32.0 — 2026-12-25
 
-Dependency and toolchain refresh. No API, type, `PaymentResult`, stored-state or `example.did`
-change, and no library source change since 2.31.0. The library still type-checks with moc 1.16.1, and the
-example compiles with moc 2.1.0, against the new package versions.
+Minor. Dependency and toolchain refresh. No API, type, `PaymentResult`, stored-state or `example.did`
+change, and no library source change since 2.31.0, which carries the security fixes. Against the new
+package versions every suite, the replica ones included, passes with moc 2.3.1 and with moc 2.1.0,
+and the library still type-checks with moc 1.16.1.
 
 ### Changed
 
@@ -281,10 +282,10 @@ no change to a public function's signature. It upgrades in place from 2.30.0.
   session open whose EIP-3009 authorization had already ended in a receipt or a session was answered
   `#settlementPending` ("already broadcast"), or, once its server nonce was used or its window had
   closed, asked for a new payment. A payer that lost the first answer could pay twice. The answer is
-  now, while the canister remembers the authorization, `#settlementPending("This EIP-3009 authorization was already broadcast by this canister in
-  tx … and settled there: a receipt was already issued for it (or a session opened on it) and nothing
-  more is owed — do NOT retry payment. …")`, given before the server nonce, the validity window and the
-  signature are looked at. It carries no receipt and no content: the authorization is public on chain,
+  now, while the canister remembers the authorization, `#settlementPending("This EIP-3009
+  authorization was already broadcast by this canister in tx … and settled there: a receipt was
+  already issued for it (or a session opened on it) and nothing more is owed — do NOT retry payment.
+  …")`, given before the server nonce, the validity window and the signature are looked at. It carries no receipt and no content: the authorization is public on chain,
   so **do not deliver on it**.
   - It keeps the variant and the opening words of the "already broadcast" answer, so a host or a client
     that knows only that one still tells the payer not to pay again.
