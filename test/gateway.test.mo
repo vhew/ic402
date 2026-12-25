@@ -81,16 +81,6 @@ suite("Gateway.verifyPayment", func() {
     assert(v.invalidReason == ?"unsupported_asset");
   });
 
-  test("accepts a configured NON-FIRST token's asset (uses its own domain, not tokens[0])", func() {
-    // token2 is the SECOND token; the old code resolved tokens[0]'s name/version.
-    // With the fix the lookup recognizes token2 and proceeds to signature
-    // verification (which fails on the dummy sig) rather than rejecting the asset.
-    let gate = gateway();
-    let v = gate.verifyPayment(sig(), 5000, payTo, token2.address);
-    assert(not v.isValid);
-    assert(v.invalidReason == ?"invalid_exact_evm_payload_authorization_signature");
-  });
-
   test("rejects an unconfigured chain (invalid_network)", func() {
     let gate = gateway();
     let other : Types.PaymentSignature = { sig() with network = "eip155:99999" };
@@ -138,6 +128,21 @@ suite("Gateway.verifyPayment", func() {
     assert verifyWith(nonce3, 28, r28, s28).isValid;
     assert verifyWith(nonce3, 1, r28, s28).isValid;
     assert not verifyWith(nonce3, 27, r28, s28).isValid; // the other parity is someone else
+  });
+
+  test("a payment in a configured NON-FIRST token verifies under that token's own domain, and only there", func() {
+    // The same authorization signed (viem, same key) over token2's domain: Token B / 2,
+    // verifyingContract 0xbbbb…; v = 28. The old code read name/version from tokens[0], under which
+    // this signature recovers someone else. Mutation: evmPaymentChecks takes tokens[0]'s.
+    let forB = signedWith(
+      b32, 28,
+      Blob.fromArray(EvmUtils.hexToBytes("62ac779ce31dc4ab2bf4f1a4466ece041d816357bc1f22b10dbb817929a659cb")),
+      Blob.fromArray(EvmUtils.hexToBytes("6cbfaf16c36e7491505658e8d77a7f4dc1559fc2f5b5c1565feb377fda2e8c78")),
+    );
+    assert gateway().verifyPayment(forB, 5000, payTo, token2.address).isValid;
+    let asA = gateway().verifyPayment(forB, 5000, payTo, token1.address);
+    assert not asA.isValid;
+    assert asA.invalidReason == ?"invalid_exact_evm_payload_authorization_signature";
   });
 
   test("its high-s twin (n - s, other v) is refused: it recovers the signer, but USDC reverts", func() {

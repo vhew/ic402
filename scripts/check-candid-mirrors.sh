@@ -3,7 +3,7 @@ set -euo pipefail
 
 # =============================================================================
 # check-candid-mirrors.sh — guard ic402's Motoko MIRROR types of external canister
-# interfaces (the ICRC-1/2 ledger surface in src/ic402/Types.mo:LedgerActor and the
+# interfaces (the ICRC-1/2 ledger surface in Types.mo:LedgerActor and LedgerReads.mo, and the
 # EVM-RPC surface in src/ic402/EvmRpc.mo:EvmRpcCanister) against DECODE-UNSAFE drift
 # from the official interfaces — hermetically, against vendored pinned .did files.
 #
@@ -163,19 +163,28 @@ for f in "$TMPD/ledger-official.did" "$TMPD/evmrpc-official.did"; do
 done
 
 # Coverage guard: the emitted mirror dids MUST keep every method ic402 actually calls,
-# so gutting a probe file can't silently shrink what the gate protects.
-for m in icrc1_transfer icrc1_fee icrc2_transfer_from; do
-  grep -q "$m" "$TMPD/ledger-mirror.did" || {
-    echo "✗ ledger mirror .did no longer declares $m — keep all three LedgerActor methods in $PROBE_DIR/ledger-probe.mo" >&2
-    exit 1
-  }
-done
-for m in eth_getTransactionReceipt eth_getTransactionCount eth_sendRawTransaction eth_feeHistory eth_getLogs; do
-  grep -q "$m" "$TMPD/evmrpc-mirror.did" || {
-    echo "✗ EVM-RPC mirror .did no longer declares $m — keep every EvmRpcCanister method in $PROBE_DIR/evmrpc-probe.mo" >&2
-    exit 1
-  }
-done
+# so gutting a probe file can't silently shrink what the gate protects. The calls are read from
+# the source (`ledger.icrc1_fee(...)`), whatever type the callee is declared with; the names given
+# here must be there too, so a source the pattern no longer reads fails instead of passing.
+# $1=mirror did  $2=probe  $3=pattern of the calls  rest=known methods
+check_coverage() {
+  local did="$1" probe="$2" pattern="$3" m called
+  shift 3
+  called="$(sed 's|//.*||' src/ic402/*.mo | grep -oE "\\.$pattern" | tr -d . | sort -u)"
+  for m in "$@"; do
+    grep -qx "$m" <<< "$called" || { echo "✗ no call of $m found in src/ic402 — is the pattern stale?" >&2; return 1; }
+  done
+  for m in $called; do
+    grep -q "$m:" "$did" || {
+      echo "✗ src/ic402 calls $m, which $probe does not declare — add it there" >&2
+      return 1
+    }
+  done
+}
+check_coverage "$TMPD/ledger-mirror.did" "$PROBE_DIR/ledger-probe.mo" 'icrc[0-9]+_[a-z0-9_]+' \
+  icrc1_transfer icrc1_fee icrc2_transfer_from icrc1_balance_of
+check_coverage "$TMPD/evmrpc-mirror.did" "$PROBE_DIR/evmrpc-probe.mo" 'eth_[A-Za-z]+' \
+  eth_getTransactionReceipt eth_getTransactionCount eth_sendRawTransaction eth_feeHistory eth_getLogs eth_call
 
 # didc check OFFICIAL MIRROR (direction rationale in the header). $1=official $2=mirror $3=label
 check_pair() {
@@ -220,6 +229,22 @@ if [ "$MODE" = "selftest" ]; then
   if check_pair "$TMPD/evmrpc-official-mutated.did" "$TMPD/evmrpc-mirror.did" "evm-rpc (mutated)" 2>/dev/null; then
     echo "✗ SELF-TEST FAILED: a grown RpcError variant was NOT rejected — the gate is a no-op." >&2; exit 1
   fi
+  # Breaking fixture 3: an official icrc1_balance_of that takes a principal, so it would not decode
+  # the Account the library sends (LedgerReads declares that signature inline). Gate must FAIL.
+  sed 's/icrc1_balance_of : (Account)/icrc1_balance_of : (principal)/' \
+    "$TMPD/ledger-official.did" > "$TMPD/ledger-official-balance.did"
+  if cmp -s "$TMPD/ledger-official.did" "$TMPD/ledger-official-balance.did" \
+    || ! "$DIDC" check "$TMPD/ledger-official-balance.did" "$TMPD/ledger-official-balance.did" >/dev/null 2>&1; then
+    echo "✗ SELF-TEST FAILED: the icrc1_balance_of mutation did not apply, or no longer parses." >&2; exit 1
+  fi
+  if check_pair "$TMPD/ledger-official-balance.did" "$TMPD/ledger-mirror.did" "ledger (balance)" 2>/dev/null; then
+    echo "✗ SELF-TEST FAILED: another icrc1_balance_of argument was NOT rejected — it is not checked." >&2; exit 1
+  fi
+  # Coverage: a probe without a method that the library calls must FAIL.
+  grep -v 'icrc1_balance_of' "$TMPD/ledger-mirror.did" > "$TMPD/ledger-mirror-gutted.did"
+  if check_coverage "$TMPD/ledger-mirror-gutted.did" probe 'icrc[0-9]+_[a-z0-9_]+' 2>/dev/null; then
+    echo "✗ SELF-TEST FAILED: a called method missing from the probe was NOT noticed." >&2; exit 1
+  fi
   # Benign fixture: the official service GROWING a new method is a compatible evolution
   # (service width subtyping) — the gate must still PASS, or it's failing everything.
   awk '{print} /^service : /{print "    selftest_extra_method : () -> (nat);"}' \
@@ -230,7 +255,7 @@ if [ "$MODE" = "selftest" ]; then
   if ! check_pair "$TMPD/ledger-official-additive.did" "$TMPD/ledger-mirror.did" "ledger (additive)"; then
     echo "✗ SELF-TEST FAILED: a benign official change (new service method) was rejected." >&2; exit 1
   fi
-  echo "✓ self-test passed: the gate rejects grown result variants (ledger + EVM-RPC) and accepts a benign addition."
+  echo "✓ self-test passed: the gate rejects grown result variants (ledger + EVM-RPC), another balance argument and an uncovered call, and accepts a benign addition."
   exit 0
 fi
 

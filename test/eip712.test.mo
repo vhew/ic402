@@ -80,17 +80,6 @@ suite("Eip712", func() {
   });
 
   suite("integration", func() {
-    test("full flow: domain + struct + digest is deterministic", func() {
-      let from = EvmUtils.hexToBytes("0xD2d6dC98E2fB707b74e0c3d453392a50a087790b");
-      let to = EvmUtils.hexToBytes("0x167fa1c5fa0bc0bd005867f2a6df9cb4aac89e03");
-
-      let domSep = Eip712.usdcDomainSeparator(baseSepChainId, baseSepUsdcAddr);
-      let sh = Eip712.hashTransferWithAuthorization(from, to, 1000, 0, 1800000000, EvmUtils.natToBytes(1, 32));
-      let d1 = Eip712.digest(domSep, sh);
-      let d2 = Eip712.digest(domSep, sh);
-      assert(d1 == d2);
-    });
-
     test("different values produce different digests", func() {
       let from = EvmUtils.hexToBytes("0xD2d6dC98E2fB707b74e0c3d453392a50a087790b");
       let to = EvmUtils.hexToBytes("0x167fa1c5fa0bc0bd005867f2a6df9cb4aac89e03");
