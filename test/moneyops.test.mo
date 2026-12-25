@@ -77,6 +77,12 @@ func session(id : Text, status : Types.SessionStatus, consumed : Nat, idle : ?In
 
 func load(g : Gateway.Gateway, sessions : [Types.StableSession]) { g.loadStable({ g.toStable() with sessions }) };
 
+// Until the ledger has been asked for a payment (a trap, not a hang, when it never is).
+func untilPulled() : async* () {
+  var i = 0;
+  while ((await ledger.pulls()) == 0) { assert i < 1_000; i += 1; await async {} };
+};
+
 func status(g : Gateway.Gateway, id : Text) : Types.SessionStatus {
   switch (g.getSession(id)) { case (?s) { s.status }; case (null) { assert false; loop {} } };
 };
@@ -132,7 +138,7 @@ await suite("Gateway.pauseMoney", func() : async () {
       await ledger.script(5, 10, reject, false);
       let g = gateway();
       let running = g.settle(payment(g), ?5_000);
-      while ((await ledger.pulls()) == 0) { await async {} };
+      await* untilPulled();
       assert g.moneyMovesInFlight() == 1;
       g.pauseMoney(true);
       switch (await running, reject) {
@@ -142,6 +148,51 @@ await suite("Gateway.pauseMoney", func() : async () {
       };
       assert g.moneyMovesInFlight() == 0;
     };
+  });
+
+  await test("while paused, a payment that may already have been sent is never told that nothing was charged", func() : async () {
+    // Mutations: answer PAUSED_PAYMENT whatever is known of the payment (pausedAnswer); or answer a
+    // different payer's nonce, or an unused one, as sent before.
+    for (reject in [false, true].values()) {
+      await ledger.script(5, 10, reject, false);
+      let g = gateway();
+      let sig = payment(g);
+      let unused = payment(g);
+      let other = { sig with sender = Principal.toText(operatorP) };
+      let running = g.settle(sig, ?5_000);
+      await* untilPulled();
+      g.pauseMoney(true);
+      assert (await g.settle(sig, ?5_000)) == #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT);
+      assert (await g.settleFrom(payerP, sig, ?5_000)) == #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT);
+      assert (await g.settle(other, ?5_000)) == #settlementFailed(MoneyOps.PAUSED_PAYMENT);
+      assert (await g.settle(unused, ?5_000)) == #settlementFailed(MoneyOps.PAUSED_PAYMENT);
+      ignore await running;
+      // The rejected one is still unknown when it has ended.
+      let after = await g.settle(sig, ?5_000);
+      assert not reject or after == #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT);
+      assert (await ledger.pulls()) == 1;
+    };
+  });
+
+  await test("while paused, a caller whose session open is still running is told so", func() : async () {
+    // Mutation: pausedOpenAnswer does not look at the caller's open.
+    await ledger.script(5, 10, false, true); // refused in the end: an open session would arm a timer, which traps here
+    let g = gateway();
+    let intent : Types.SessionIntent = { network = "icp:1"; token = Principal.toText(ledgerP); recipient = Principal.toText(canisterP); suggestedDeposit = 50_000; minDeposit = null; expiry = 1_000_000; costPerCall = null; description = null };
+    let sig = { payment(g) with publicKey = ?Blob.fromArray(Array.tabulate<Nat8>(32, func(_) { 3 })) };
+    func open(who : Principal) : async* Types.PaymentResult {
+      switch (await g.openSession(who, intent, { maxDeposit = 50_000; autoClose = false; idleTimeout = null }, sig)) {
+        case (#err(e)) { e };
+        case (#ok(_)) { assert false; loop {} };
+      };
+    };
+    let running = g.openSession(payerP, intent, { maxDeposit = 50_000; autoClose = false; idleTimeout = null }, sig);
+    await* untilPulled();
+    g.pauseMoney(true);
+    assert (await* open(payerP)) == #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT);
+    assert (await* open(operatorP)) == #settlementFailed(MoneyOps.PAUSED_PAYMENT);
+    switch (await running) { case (#err(#settlementFailed(_))) {}; case (_) { assert false } };
+    assert (await* open(payerP)) == #settlementFailed(MoneyOps.PAUSED_PAYMENT);
   });
 
   await test("an open, a close, the sweep and a recovery move nothing and change nothing; a reconcile still works", func() : async () {

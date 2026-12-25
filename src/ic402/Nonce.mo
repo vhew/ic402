@@ -77,6 +77,9 @@ module {
     /// never recomputed).
     public func setSecret(s : Blob) { secret := Blob.toArray(s) };
 
+    /// 2.34.0: whether setSecret was called: until then anyone can compute the nonces issued.
+    public func hasSecret() : Bool { secret.size() > 0 };
+
     /// Generate a nonce bound to a specific payment context.
     /// nonce = sha256(canisterPrincipal ++ counter ++ secret) (2.26.0: the secret; see setSecret).
     public func generate(expiry : Int, amount : Nat, network : Text, token : Text) : Blob {

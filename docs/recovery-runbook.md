@@ -74,8 +74,9 @@ incident.
 **What happened:** the canister broadcast the payer's EIP-3009 `transferWithAuthorization` and
 could not confirm it within the poll budget (or the confirmation RPC failed). The tx hash is in
 the error text (2.34.0: over HTTP in the answer's `transaction` field, and controllers can list every
-such payment with `Gateway.unconfirmedCharges()`, the example's `listUnconfirmedCharges`, until an
-upgrade). The server nonce stays **locked** so that the same challenge cannot be broadcast again: for
+such payment with `Gateway.unconfirmedCharges()`, the example's `listUnconfirmedCharges`: for about a
+day after its authorization ran out, and not past an upgrade, so an empty list is no proof that all is
+well). The server nonce stays **locked** so that the same challenge cannot be broadcast again: for
 24 hours past its expiry since 2.26.0, during which the payer's re-send keeps hearing
 `#settlementPending` (after an upgrade the lock goes at the nonce's expiry, default 5 minutes; §7). The
 daily-spend reservation was already released.
@@ -146,8 +147,8 @@ Since 2.22.0 three more answers land here:
 2. **None of these: do not deliver value yet.** Nothing is owed to the payer yet either.
    **Re-poll by tx hash** — `confirmEvmTransaction(chainId, txHash)` (read-only, never
    broadcasts), or a block explorer. `confirmEvmTransaction` is a `Gateway` library method — a
-   receipt poll (`Gateway.mo:1035`); the reference example calls it internally for job reconciliation
-   (`main.mo:171`) but does **not** expose a public endpoint — expose one controller-gated, or use
+   receipt poll; the reference example calls it internally for job reconciliation (its
+   `evmConfirmHook`) but does **not** expose a public endpoint — expose one controller-gated, or use
    an explorer. `#pending` means the providers agree it is not mined yet; `#err` (2.26.0: also
    when the last poll ended in a provider error or a disagreement, which used to be `#pending`)
    means the chain could not be read. Both mean "status unknown": poll again, never re-send.
@@ -238,8 +239,9 @@ a double-pay from the shared pool), and `#closing` sessions are never GC'd.
    - `#err("A close of this session is still in flight — call again once it returns")` (2.22.0) →
      a close of this session is running. Nothing changed; wait for it to return and re-run.
      `forceResolveSession` gives the same answer.
-   - `#err("Parked close tx reverted on-chain; no funds moved — use forceResolveSession")` → the
-     parked leg reverted: whatever that leg was moving is still in the pool. Work out what is owed
+   - `#err("Parked close tx reverted on-chain; no funds moved — use forceResolveSession")`, or (2.34.0)
+     `#err("Parked refund tx reverted on-chain: the remainder is still here and owed to the payer. …")` →
+     the parked leg reverted: whatever that leg was moving is still in the pool. Work out what is owed
      from the session record (settle leg reverted ⇒ `consumed` → recipient AND remainder → payer
      both still owed; refund leg reverted ⇒ only the remainder → payer is owed — the settle leg
      had already confirmed), then `forceResolveSession` + `sweepEvm` each owed amount.
@@ -339,7 +341,8 @@ recompute the caps yourself.
 >   payer can then `recoverEscrow` it). **If the settle did not land, `forceResolveSession` strands the
 >   recipient's `consumed` share**: `recoverEscrow` returns at most `deposited − consumed` to the
 >   payer. Move the rest to the recipient with `sweepIcp` from that session (2.34.0; before, no
->   library call could).
+>   library call could), **after** the payer has recovered theirs: until then `sweepIcp` refuses. If the
+>   payer cannot act, see "Moving ICP by hand".
 > - **`#expired` at rest with its escrow intact** (a sweep close that never ran before 2.17.3, or
 >   one restored across an upgrade): the payer's `closeSession` or the controller's
 >   `forceCloseSession` closes it normally — the close guard refuses only `#closed`/`#closing`. Do
@@ -531,7 +534,7 @@ every upgrade"). The example exposes each step to its controllers under these na
    **Leave ICP sessions in `#closing` alone**: they survive the upgrade, and `reconcileSession` finishes
    them once the ledger answers. Do not use `forceResolveSession` to get the count to zero: on an ICP
    session it records only the unspent part as owed, and the consumed part stays in the escrow until you
-   move it with `sweepIcp`.
+   move it with `sweepIcp`, which you can do only once the payer has recovered theirs.
 5. Save the output of `listUnfinishedSessions()` and `listUnconfirmedCharges()`. The upgrade forgets the
    hashes in them, and §1 and §2 start from those.
 6. Upgrade. The pause ends with it. To call the upgrade off: `pauseMoney(false)`.
@@ -816,7 +819,8 @@ emptied.
    both). It looks now, and steps 3 and 4 need the hold it sets. An answer that starts with "Payouts
    wait" means the history could not be read: nothing is held yet, so call it again. Then
    `setEvmDrainMode(true)`: only payouts are held, and a payer who opened an EVM session now could not
-   close it.
+   close it. If the loaded code is 2.34.0 or later, also `pauseMoney(true)`: it keeps new sessions from
+   taking the ids of step 5. The steps below work while paused.
 2. List every transfer the canister made since the snapshot was taken: from its EVM address on a block
    explorer, and from the registry's `recipient` account (with its subaccount) on the ledger.
 3. Sessions (the example lists them: `listUnfinishedSessions`):
@@ -833,14 +837,16 @@ emptied.
    itself:
    - *An EVM session deposit:* return it with `sweepEvm`. The other way round, `listPendingEvmDeposits`
      may again show a deposit that was refunded since: do not call `reconcileEvmDeposit` for that one.
-   - *An ICP session deposit:* it is in the escrow account of a session id the canister will use again,
-     and no library method can send it back. Repay the payer from other funds, write the id down, and
-     do not reconcile a session of that id by its balance.
+   - *An ICP session deposit:* it is in the escrow account of a session id the canister will use again.
+     Return it with `sweepIcp` from `#session` with that id (2.34.0) before step 6, while no new session
+     can take the id. If one already has it, do not touch that escrow, and do not reconcile that session
+     by its balance: repay the payer from other funds.
    - *A payment for a job:* the job is gone, whether or not it was delivered. Pay the operator or repay
      the buyer: `sweepEvm`, or `sweepIcp` from `#main`. New jobs use the same ids again,
      so tell buyers to forget the old one.
-6. `resumePayouts` on both, and `setEvmDrainMode(false)`. The sweeps then pay what is still owed. A job
-   that reads `#Settling` still waits for `resolveJob` (§6).
+6. `resumePayouts` on both, and `setEvmDrainMode(false)`. If the snapshot was taken while money was
+   paused (step 1 of §5), the canister came back paused: `pauseMoney(false)`, and check that
+   `moneyInFlight().paused` is `false`. The sweeps then pay what is still owed. A job that reads `#Settling` still waits for `resolveJob` (§6).
 
 **Do not upgrade in between.** An upgrade forgets the hold. For 30 days after the load the new code finds
 the load again and holds again (after an upgrade in that time, call `resumePayouts` once more); later
@@ -865,8 +871,18 @@ escrow (`from = #session "sess-12"`). Use it wherever this runbook says to pay o
 It checks nothing about who is owed what. Look first: read the account's balance on the ledger, and make
 sure nothing in the canister will pay the same amount (`listUnfinishedSessions`, the job's status). The
 fee comes on top of `amount`. If the answer says the outcome is unknown, check the ledger before you send
-it again: a rejected call can have gone through. Afterwards bring the record in line (`resolveJob`,
-`clearRefundOwed`), since `sweepIcp` does not.
+it again: a rejected call can have gone through. Afterwards bring the record in line (`resolveJob`), since
+`sweepIcp` does not.
+
+**A session that still owes its payer is refused** ("The payer of session … is owed this escrow"), so
+that a sweep cannot take the payer's money. To pay the consumed part of a force-resolved session:
+
+- *The payer can act:* they call `recoverEscrow` first, which pays them and clears what is owed. Then
+  `sweepIcp` the consumed part.
+- *The payer cannot:* write down both amounts (`listUnfinishedSessions`: `consumed` is the recipient's,
+  `refundOwed` the payer's), call `clearRefundOwed`, and `sweepIcp` **both** parts at once, each less one
+  ledger fee. After `clearRefundOwed` nothing in the canister knows that the payer is owed anything:
+  `recoverEscrow` answers "Nothing is owed on this session".
 
 ## Method reference
 

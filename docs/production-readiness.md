@@ -54,6 +54,12 @@ line-by-line state.
   budget. `pnpm setup:local` now completes clean end-to-end (example installs, tECDSA EVM recipient
   derives, test-payer funded) — confirming no IC0505 and no crypto rewrite. A loop-based
   SHA-256/Keccak rewrite was NOT needed.
+  **2.34.0: also pass `--one-caller-inline-max-function-size=2000`.** The IC refuses a module with a
+  function of complexity over 1,000,000 ("too complex"). `wasm-opt -O` moves every function with one
+  caller into that caller, so an actor's whole start-up code becomes one function; the example's grew
+  to 245 kB and was refused at 1,017,357 (about 241 kB is the limit). With the flag its largest function
+  is 25 kB. A canister that embeds the whole library can be near the limit on any version, so use the
+  flag, and install the built module on a local replica before you ship it.
 - [~] **B1 — Upgrade incompatibility from v2.0.0 — WAIVED for the single-operator deploy.**
   The operator accepts a state-dropping fresh deploy (the library has no external consumers
   relying on in-place upgrade), so this is not a blocker for that context. Original note: `main.mo` is a

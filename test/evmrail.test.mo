@@ -240,6 +240,11 @@ await suite("2.31.0: a settled authorization is remembered as settled", func() :
     assert g.txOf(84532, tokenA, a) == ?"0xfeed";
     assert g.txOf(8453, tokenA, a) == null;
     assert g.unconfirmed() == [{ charge(7) with txHash = ?"0xfeed" }];
+    // A re-send a day later is not a new claim, which would take the charge off the list.
+    // Mutation: holds ignores `unconfirmed`.
+    assert g.claim(k, a.validBefore, 86_400) == #seen(?"0xfeed");
+    assert g.lookup(84532, tokenA, a, 86_400) == ?#broadcast;
+    assert g.unconfirmed().size() == 1;
     // Oldest first.
     assert g.claim("older", a.validBefore, 0) == #ok;
     g.noteUnconfirmed("older", charge(3));

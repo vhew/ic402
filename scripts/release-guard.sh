@@ -4,6 +4,7 @@
 #   1. the run is for a tag vX.Y.Z, and X.Y.Z is the version in mops.toml and in both published
 #      package.json files (a package.json left behind reads as "already on npm - skipping": the
 #      release goes green and that package never ships);
+#      CHANGELOG.md has a section for it, which becomes the release notes;
 #   2. the commit is on master;
 #   3. CI passed on that commit. CI still running is waited for, so the tag may be pushed together
 #      with master. After a failed CI run, re-run CI, then this job: no new tag is needed.
@@ -45,6 +46,7 @@ STUB
     printf '[package]\nname = "ic402"\nversion = "%s"\n' "$5" > "$TMP/tree/mops.toml"
     echo "{\"version\":\"$6\"}" > "$TMP/tree/packages/client/package.json"
     echo "{\"version\":\"$7\"}" > "$TMP/tree/integrations/mcp/package.json"
+    printf '# Changelog\n\n## v%s — a title\n' "${NOTED:-$5}" > "$TMP/tree/CHANGELOG.md"
     export COMPARE="$8"; shift 8
     printf '%s\n' "$@" > "$TMP/plan"; rm -f "$TMP/calls"
     local out rc=0
@@ -67,6 +69,7 @@ STUB
   case_ mops-differs      1 'mops.toml'         $T 1.2.4 1.2.3 1.2.3 identical success
   case_ client-left-behind 1 'packages/client'  $T 1.2.3 1.2.2 1.2.3 identical success
   case_ mcp-left-behind   1 'integrations/mcp'  $T 1.2.3 1.2.3 1.2.2 identical success
+  NOTED=1.2.30 case_ no-changelog 1 'CHANGELOG.md'  $T 1.2.3 1.2.3 1.2.3 identical success
   case_ not-on-master     1 'not on master'     $T 1.2.3 1.2.3 1.2.3 ahead success
   case_ diverged          1 'not on master'     $T 1.2.3 1.2.3 1.2.3 diverged success
   case_ ci-failed         1 'CI did not pass'   $T 1.2.3 1.2.3 1.2.3 behind failure
@@ -97,6 +100,8 @@ for pkg in packages/client integrations/mcp; do
   got="$(node -p "require('./$pkg/package.json').version")"
   [ "$got" = "$WANT" ] || die "$pkg/package.json says $got, not $WANT (scripts/version.sh sets them all)"
 done
+awk -v h="## v$WANT " 'index($0,h)==1{f=1} END{exit !f}' CHANGELOG.md \
+  || die "CHANGELOG.md has no section '## v$WANT ' (the release notes are taken from it)"
 
 # How the commit relates to master: "identical" is its tip, "behind" is in its history.
 relation="$(gh api "repos/$GITHUB_REPOSITORY/compare/master...$SHA" --jq .status)"

@@ -516,10 +516,21 @@ module {
       admitRate();
     };
 
-    /// facilitatorAdmit without the cycle floor: the shared rate limit only, true when it lets this check
-    /// through. For a buyer's dispute, which has a deadline, and which the buyer cannot help the
-    /// canister afford; the check itself costs about 15M cycles.
-    public func admitSignatureCheck() : Bool { admitRate() == #ok };
+    // admitSignatureCheck's own bucket, at the same burst and rate.
+    var disputeTokens : Nat = DEFAULT_SIGNATURE_CHECK_BURST;
+    var disputeLastRefill : Int = 0;
+
+    /// The rate limit for a buyer's dispute: true when it lets this check through. Without the cycle
+    /// floor, since a dispute has a deadline, and the check itself costs about 15M cycles. The bucket
+    /// is its own, so that payments cannot use up what a dispute needs, nor the reverse. Anyone can
+    /// send disputes with a bad signature, so do every cheap check first; a buyer who is refused must
+    /// try again before the window closes, so do not make that window short.
+    public func admitSignatureCheck() : Bool {
+      let step = tokenBucketStepEvery(disputeTokens, disputeLastRefill, Time.now(), facilitatorBurst, facilitatorIntervalNs());
+      disputeTokens := step.tokens;
+      disputeLastRefill := step.lastRefill;
+      step.admit;
+    };
 
     /// Just the cycle floor (no bucket). Apply it before every payment you check, on HTTP routes and
     /// Candid methods alike (the example does): settle, verifyPayment and openSession take their
@@ -1346,7 +1357,7 @@ module {
     /// any ICRC-2 approval to this canister by naming the approver. Candid methods call
     /// settleFrom with msg.caller instead, which ICP payments always go through.
     public func settle(signature : Types.PaymentSignature, expectedAmount : ?Nat) : async Types.PaymentResult {
-      if (not sessionsMgr.moneyOps.enter()) { return #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+      if (not sessionsMgr.moneyOps.enter()) { return pausedAnswer(signature) };
       try { await* settleCore(signature, expectedAmount, false, null) } finally { sessionsMgr.moneyOps.leave() };
     };
 
@@ -1375,7 +1386,7 @@ module {
       if (not isEvmNetwork(signature.network)) {
         return #networkNotSupported("settleToSplit is for EVM payments only, not " # signature.network);
       };
-      if (not sessionsMgr.moneyOps.enter()) { return #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+      if (not sessionsMgr.moneyOps.enter()) { return pausedAnswer(signature) };
       try { await* settleCore(signature, expectedAmount, false, ?split) } finally { sessionsMgr.moneyOps.leave() };
     };
 
@@ -1406,6 +1417,22 @@ module {
     let RATE_LIMITED = "Rate limited: global facilitator admission bucket exhausted (shared across settle/verify/session-open). Transient — retry with backoff; heavy /verify traffic can starve settlement.";
 
     let SERVER_NONCE_EXPIRED = "Server nonce expired, already used, or bound to a different network/token — nonces are single-use and expire (default 5 min). Re-request the resource to get a fresh 402 challenge and pay with its nonce.";
+
+    // The answer to a charge while money is paused. This same payment may have been sent before the
+    // pause: "nothing was charged" would then be false, and a payer who pays anew pays twice.
+    func pausedAnswer(signature : Types.PaymentSignature) : Types.PaymentResult {
+      switch (rememberedAuthorization(signature)) {
+        case (?#settled(tx)) { return #settlementPending(EvmSender.alreadySettledText(tx)) };
+        case (?#broadcast) { return #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT) };
+        case (null) {};
+      };
+      if (nonceManager.isLocked(signature.nonce)) {
+        // A lock without a holder came through an upgrade: it may be this payment's.
+        let holder = nonceManager.holderOf(signature.nonce);
+        if (holder == null or holder == ?chargePaymentKey(signature)) { return #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT) };
+      };
+      #settlementFailed(MoneyOps.PAUSED_PAYMENT);
+    };
 
     // Whether the authorization of a payment whose simulation reverted was used (or cancelled) on chain
     // before. An answer that cannot be read counts as used: the payer must look before paying again.
@@ -1769,13 +1796,17 @@ module {
           let txHash = switch (execResult) {
             case (#err(msg)) {
               sender.broadcastAuthorizations.release(authKey); // nothing was broadcast
-              nonceManager.unlock(signature.nonce);
               policy.releaseDaily(evmSender, evmSpendDay, amount);
               // A refused simulation sent nothing, but the authorization may have paid before this
               // canister could remember it (an upgrade in between): "failed" only when it is unused.
+              // Otherwise the server nonce stays locked, or this same payment would hear "expired, pay
+              // with a fresh 402" minutes later. Logged, not listed: it may have been delivered then.
               if (EvmSender.isSimulationRevert(msg) and (await* usedBefore(sender, msg, chainId, tokenAddr, fromBytes, authNonceBytes))) {
+                nonceManager.markOutcomeUnknown(signature.nonce);
+                Debug.print(EvmSender.usedBeforeLog("charge", amount, authz.from, authNonceBytes, chainId));
                 return #settlementPending(EvmSender.authorizationUsedText(authz.from));
               };
+              nonceManager.unlock(signature.nonce);
               return #settlementFailed("EIP-3009 execution failed: " # msg);
             };
             case (#ok(h)) { h };
@@ -1806,7 +1837,8 @@ module {
                 sessionId = null;
                 refunded = null;
               };
-              settledCharges.put(signature.nonce, chargePaymentKey(signature), receipt);
+              // Not until nonces are secret (seconds after a first install): anyone could compute this one.
+              if (nonceManager.hasSecret()) { settledCharges.put(signature.nonce, chargePaymentKey(signature), receipt) };
               return #ok(receipt);
             };
             case (#reverted) {
@@ -2086,7 +2118,7 @@ module {
       if (not isEvmNetwork(signature.network) and signature.sender != Principal.toText(caller)) {
         return #policyDenied("Not authorized: this payment names sender " # signature.sender # " but was submitted by " # Principal.toText(caller) # " — on the ICP rail the caller must be the paying principal");
       };
-      if (not sessionsMgr.moneyOps.enter()) { return #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+      if (not sessionsMgr.moneyOps.enter()) { return pausedAnswer(signature) };
       try { await* settleCore(signature, expectedAmount, not isEvmNetwork(signature.network), null) } finally { sessionsMgr.moneyOps.leave() };
     };
 
@@ -2129,7 +2161,7 @@ module {
       clientConfig : Types.SessionConfig,
       sig : Types.PaymentSignature,
     ) : async { #ok : Types.SessionState; #err : Types.PaymentResult } {
-      if (not sessionsMgr.moneyOps.enter()) { return #err(#settlementFailed(MoneyOps.PAUSED_PAYMENT)) };
+      if (not sessionsMgr.moneyOps.enter()) { return #err(sessionsMgr.pausedOpenAnswer(caller, intent, sig)) };
       try { await sessionsMgr.openSession(caller, intent, clientConfig, sig) } finally { sessionsMgr.moneyOps.leave() };
     };
 
@@ -2804,7 +2836,7 @@ module {
     // ── M8: inbound EVM deposit drain + reconcile (delegates to Sessions; controller-gate at the consumer) ──
 
     /// Count of inbound EVM deposits broadcast but not yet confirmed/reconciled. Poll this after
-    /// setEvmDrainMode(true) and upgrade only once it reaches 0 so no pending deposit is lost.
+    /// pauseMoney(true) and upgrade only once it reaches 0 so no pending deposit is lost.
     public func pendingEvmDepositCount() : Nat { sessionsMgr.pendingEvmDepositCount() };
 
     /// List the tracked pending inbound EVM deposits (observability / manual recovery).
@@ -2882,7 +2914,7 @@ module {
     /// counters, EVM allocations). TRANSIENT recovery state is NOT serialized: parked
     /// close-tx hashes, the pending inbound EVM deposit tracker, drain mode, and the
     /// facilitator rate bucket. Before upgrading, drain in-flight EVM deposits:
-    /// setEvmDrainMode(true), poll pendingEvmDepositCount() == 0, then upgrade — otherwise a
+    /// pauseMoney(true), poll pendingEvmDepositCount() == 0, then upgrade — otherwise a
     /// pending deposit's only trace after upgrade is the tx hash in its #settlementPending error.
     public func toStable() : Types.StableGatewayState {
       {

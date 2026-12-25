@@ -168,6 +168,18 @@ await suite("2.27.0: setSignatureCheckRate", func() : async () {
     assert isRateLimited(await g.settle(forged, ?5000));
   });
 
+  await test("2.34.0: disputes have a limit of their own, at the same rate as payments", func() : async () {
+    // Mutations: admitSignatureCheck takes from the payments' bucket, which a flood of payments
+    // empties until a buyer's dispute window has closed; or it admits everything.
+    let g = gateway();
+    assert g.setSignatureCheckRate({ burst = 3; perMinute = 1 }) == #ok;
+    var i = 0;
+    while (i < 3) { ignore await g.settle(forged, ?5000); i += 1 };
+    assert isRateLimited(await g.settle(forged, ?5000));
+    while (i > 0) { assert g.admitSignatureCheck(); i -= 1 };
+    assert not g.admitSignatureCheck();
+  });
+
   await test("lowering the burst drops the tokens above it at once", func() : async () {
     // Mutation: the bucket keeps refilling to the old burst (the setter or the step ignoring it).
     let g = gateway();

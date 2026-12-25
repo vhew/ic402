@@ -410,7 +410,10 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
       full = createExampleActor(agent, exampleId);
     } catch {
       skip = true;
+      return;
     }
+    // A freshly installed example derives its EVM address by a timer; until then it takes no payment.
+    await until(async () => (await full.gatewayRecipient()).length === 1);
   });
 
   // Skip-enforcement: this suite needs the example RE-POINTED at the mock (a plain
@@ -2150,9 +2153,15 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     expect(await (await pay('/search?q=x', search)).text()).toBe(results);
     expect((await pay('/search?q=y', search)).status).toBe(402);
     expect(await mock.sentTxCount()).toBe(2n);
+    // Deleted since: the answer says that the payment went through, and where. (Mutation: refuse the
+    // request before looking whether it was paid for.)
+    expect(await full.deleteContent('lost-answer')).toHaveProperty('ok');
+    const gone = await pay(path, paid);
+    expect(gone.status).toBe(404);
+    expect(settlementOf(gone)).toEqual(settlementOf(first));
   });
 
-  it('2.34.0: a payment sent but not confirmed names its tx in the answer, and the operator finds it listed until it settles', async () => {
+  it('2.34.0: a payment sent but not confirmed names its tx in the answer, and the operator finds it listed', async () => {
     // Mutations: settleResultJson names a tx only for a settled payment (the payer is told "pending"
     // with nothing to look up); or settleCore does not note the charge on its #pending path.
     if (skip) return;
@@ -2265,13 +2274,20 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     // A payment that runs when the pause begins is counted until it ends.
     await mock.reset();
     await mock.setHoldSimulations(true);
-    const running = paySearch(await searchPayment());
+    const held = await searchPayment();
+    const running = paySearch(held);
     await until(simulationReached);
     await example.pauseMoney(true);
     try {
       expect(await example.moneyInFlight()).toMatchObject({ paused: true, payments: 1n });
+      // Sent again while the first try runs: not "nothing was charged".
+      expect((await paidRouteResult(await paySearch(held))).errorReason).toBe('settlement_pending');
       await mock.setHoldSimulations(false);
       expect((await running).status).toBe(200);
+      expect((await paySearch(held)).status).toBe(200); // bought before the pause: served
+      expect((await paidRouteResult(await pay('/search?q=y', held))).errorReason).toBe(
+        'settlement_pending',
+      );
       expect(await example.moneyInFlight()).toMatchObject({ payments: 0n, jobPayouts: 0n });
       expect((await paidRouteResult(await paySearch(paid))).errorReason).toBe('settlement_retry');
       expect((await full.openSession(sessionCfg, deposit)).err).toContain('paused for an upgrade');

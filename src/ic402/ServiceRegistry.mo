@@ -996,13 +996,14 @@ module {
     };
 
     /// The result of a job for its EVM buyer, on a "read" signature (buyerActionDigest). Whoever holds
-    /// that signature can read it, and it does not run out. Synchronous: serve it as a query.
+    /// that signature can read it, and it does not run out. null in the states in which getJobResult
+    /// gives none (nothing submitted yet, disputed, refunded). Synchronous: serve it as a query.
     public func getJobResultEvm(jobId : Text, signature : [Nat8]) : { #ok : ?Blob; #err : Text } {
       let ?job = jobs.get(jobId) else return #err("Job not found");
       if (not authorizeEvmBuyer(job, "read", jobId, signature)) {
         return #err("Signature does not authorize this job's EVM buyer");
       };
-      #ok(job.result);
+      #ok(getJobResult(jobId));
     };
 
     /// EVM-buyer counterpart of confirmJob: on a valid signature from the job's EVM buyer,

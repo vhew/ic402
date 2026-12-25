@@ -111,16 +111,16 @@ between functions since.
 | operator-paid-implies-Settled-even-if-remainder-refund-fails | both | Confirmed operator pay ⇒ `#Settled`, never rolls back | `ServiceRegistry.mo: settleJob` | enforced |
 | expiry-refunds-are-single-shot | both | `#Expired` written before await + excluded from match set. 2.22.0: a rejected refund (unknown outcome) parks the job `#Settling` for `resolveJob`; a reverted one stays `#Expired` carrying its tx; only a definite failure (nothing moved) restores the job, for the sweep's backed-off retries (row JOB-RETRIES-BOUNDED). Test: jobguards.test.mo | `ServiceRegistry.mo` expireJobsCore | enforced |
 | reconcileJob-is-confirm-only | EVM | Separate read-only confirm hook; cannot re-broadcast | `ServiceRegistry.mo: reconcileJob` | enforced |
-| reconcileDecision-golden-rules | EVM | Finalize only on `#confirmed`; applied to re-fetched job | `ServiceRegistry.mo: settleJob` | enforced |
+| reconcileDecision-golden-rules | EVM | Finalize only on `#confirmed`; applied to re-fetched job | `ServiceRegistry.mo: reconcileJob` | enforced |
 | pending-inbound-settlement-never-invites-re-pay | EVM | `#settlementPending` surfaces do-NOT-retry, never a fresh 402 | `example/main.mo: submitServiceRequest` | enforced |
 | SINGLE_PAY_PER_SUBMIT_CALL | ICP | ≤1 approve + 1 paid retry per invocation; no loop | `client.ts: submitServiceRequest` | enforced |
-| PAYMENT_BOUND_TO_SERVER_NONCE (client) | both | Client echoes canister nonce verbatim | `client.ts: submitServiceRequest`, `evm.ts: chainForId` | enforced |
+| PAYMENT_BOUND_TO_SERVER_NONCE (client) | both | Client echoes canister nonce verbatim | `client.ts: submitServiceRequest`, `evm.ts: fetchX402` | enforced |
 | VOUCHERS_ARE_CUMULATIVE_IDEMPOTENT | both | Voucher signs cumulative total; replay = same amount | `client.ts: openSession` | enforced |
 | REFUND_ONLY_ON_PROVEN_NO_SETTLE | both | Refund reservation only when `!settleMayHaveMoved(e)` | `index.ts: open_session, submit_request` | **partial** |
 | SETTLE_ERRORS_ROUTED_THROUGH_SETTLE_ERROR | both | Money-may-have-moved errors thrown via settleError | `client.ts: openSession, submitServiceRequest` | enforced |
 | X402_RESERVATION_KEPT_AFTER_SIGN | EVM | After sign `#ok`, reservation never refunded | `index.ts: fetch_x402` | enforced |
-| NO_AUTO_RETRY_AFTER_402_PAID | both | Post-pay 402 ⇒ `settlement_failed`, retryable=false, whatever the body says; the same for a canister's error text on a Candid paying call. 2.31.0; before, `settlement_retry` and "retry this same payment" made it retryable. Tests: evm.test.ts, client.test.ts | `evm.ts` settlementError402, `client.ts` settleError | enforced |
-| FUNDS_MOVED_FLAG_FIDELITY | both | `fundsMoved` true iff canonical marker present on every moved-funds arm | `client.ts: safeStringify`, `example/main.mo: submitServiceRequest` | **partial** |
+| NO_AUTO_RETRY_AFTER_402_PAID | both | Post-pay 402 ⇒ `settlement_failed`, retryable=false, whatever the body says; the same for a canister's error text on a Candid paying call. 2.31.0; before, `settlement_retry` and "retry this same payment" made it retryable. 2.34.0: after a 402 that says pending or retry, a 502/503/504 or no answer, `fetchX402` and `fetch_x402` send the **same** payment again (the token takes it once); a new one is never signed for it. Tests: evm.test.ts, client.test.ts, mcp-guards.test.ts | `evm.ts` settlementError402, sendX402Payment, `client.ts` settleError | enforced |
+| FUNDS_MOVED_FLAG_FIDELITY | both | `fundsMoved` true iff canonical marker present on every moved-funds arm | `client.ts: settleError`, `example/main.mo: submitServiceRequest` | **partial** |
 | STRUCTURED_ERRORS_NO_RETRY_SIGNAL_ON_MOVED_FUNDS | both | retryable=true only for transient (and nonce_error, which nothing raises any more, 2.31.0) | `index.ts: fetch_content`, `evm.ts` Ic402Error | enforced |
 | CLIENT_BROADCAST_ONCE_ELSE_POSSIBLY_SENT | EVM | The SDK posts a signed transaction once. After any error it looks the hash up: known ⇒ returned as sent, else fundsMoved and not retryable, "insufficient funds" included, since the RPC still holds a transaction valid until its nonce is used (2.31.0). Test: evm.test.ts | `evm.ts` broadcastTransaction | enforced |
 | OPEN_SESSION_STRUCTURED_ERROR_NO_RAW_LEAK | EVM | open_session failures via errorResult, refund decision first | `index.ts: open_session` | enforced |
@@ -195,7 +195,7 @@ between functions since.
 | SUBMIT_TOTAL_INCLUDES_LEDGER_FEE | ICP | Reserves price+fee, not bare price | `index.ts: submit_request` | enforced |
 | ZERO_QUOTE_IMPLIES_NO_PAYMENT | ICP | total==0 ⇒ direct submit, no reservation | `index.ts: submit_request` | enforced |
 | ICRC2_APPROVAL_BOUNDED_AND_SCOPED | ICP | Allowance = amount + buffer, spender = target canister | `client.ts: call, openSession, submitServiceRequest` | enforced |
-| VERBATIM_ACCEPTED_CANNOT_ALTER_SIGNED_AUTH | EVM | Only unsigned `accepted` field rewritten post-sign | `evm.ts: chainForId` | enforced |
+| VERBATIM_ACCEPTED_CANNOT_ALTER_SIGNED_AUTH | EVM | Only unsigned `accepted` field rewritten post-sign | `evm.ts: applyVerbatimAccepted` | enforced |
 | REGISTER_AGENT_OPT_IN_CONFIRM_AND_FEE_CEILING | EVM | Gas-only tx, so the spend caps do not apply: off unless the operator enables admin tools, confirm-gated, and never offers more than 500 gwei per gas (2.33.0) | `guards.ts` ADMIN_TOOLS, `packages/client/src/evm.ts` registerAgent | enforced |
 | CONSERVATIVE_DEFAULT_CAPS | both | Defaults 1.00 / 5.00 USDC; a cap that is set but unparseable ⇒ the server does not start | `index.ts` `main`, `guards.ts` `resolveOperatorConfig` | enforced |
 | SPENT_COUNTER_SINGLE_WRITER_MONOTONE | both | sessionSpentAtomic written only by spendGuard/refundSpend | `index.ts` | enforced |
@@ -480,7 +480,7 @@ directions are scope-only.
 #### G22 — `FUNDS_MOVED_FLAG_FIDELITY` (marker missing on some post-settle arms)
 - **Gap.** The fund-safety half holds (refund guard relies only on the structured flag; guarded consumers emit the marker on their only moved-funds arm). But the *universal* claim is false: `getContent` has three post-`#ok`-settle arms omitting the marker (`example/main.mo: getContent`). Not consumed by any refund guard today (the generic call tool is read-only; `client.call` returns raw `#error` without setting fundsMoved).
 - **Violation path.** getContent settles (`example/main.mo: getContent`), content deleted concurrently, post-settle re-fetch returns null → `#error("Not found")` with no marker → a buyer's settled payment stranded with no delivery/refund. If ever surfaced via settleError, fundsMoved=false → over-refund.
-- **Cite.** `example/main.mo: getContent`, `client.ts: safeStringify, settleError, call`, `index.ts: call`.
+- **Cite.** `example/main.mo: getContent`, `client.ts: settleError, call`, `index.ts: call`.
 - **Fix direction.** Emit the "do NOT retry payment" marker on every getContent arm reached after `gate.settle` returns `#ok`; also convert openSession's `#err(_)` wildcard to an exhaustive match (as submit does).
 
 #### G23 — `TWO_PHASE_CONFIRM_ON_ALL_VALUE_MOVERS` (settle/broadcast reachable without confirm)

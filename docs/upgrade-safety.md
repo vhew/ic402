@@ -167,7 +167,12 @@ registry if you use one; the example's controller-only `pauseMoney(on)` does bot
    `unfinishedSessions()` and `unconfirmedCharges()` off chain: an upgrade forgets the transaction
    hashes, and you may need them afterwards.
 5. **Upgrade.** The pause is transient, so the canister starts unpaused. If you call the upgrade off,
-   `pauseMoney(false)`.
+   `pauseMoney(false)`. A canister snapshot taken while paused comes back **paused** when it is loaded:
+   lift the pause then too ([runbook §8](recovery-runbook.md)).
+
+Try the exact module on a local replica before you pause. A canister refuses a module it cannot run and
+keeps its state, but it would stay paused meanwhile. See
+[`production-readiness.md`](production-readiness.md) for the `wasm-opt` flag 2.34.0 can need.
 
 The canister cannot see an upgrade coming (the IC gives no signal), so this is a procedure you run, not
 something it does for you.
@@ -176,7 +181,7 @@ something it does for you.
 
 | | After an upgrade |
 |---|---|
-| **Set in code at every start.** On `Gateway`: `setEvmChains`, `setEvmDerivationPath`, `setEvmPoolCap`, `setEvmSplitCeiling`, `setEvmSessionLimits`, `setEvmDrainMode`, `pauseMoney`, `setIcpOverHttp`, `setLedgerDedup`, `setSignedVoucherFallback`, `setRequireCallerBoundSessions`, `setReadWaits`, `setSignatureCheckRate`, `setAdmitRate`, `setFreezingReserve`, `setSessionExpiryIntervalSeconds`. On `ServiceRegistry`: `setEvmTransfer`, `setEvmConfirm`, `setEvmBuyerConfirm`, `pauseMoney`, the expiry intervals. **All timers:** `startTimers` on the gateway, the content store **and the registry** | Back to the default. Call them in the actor body, which runs again on every upgrade. A change made at runtime is lost unless you keep it in your own stable variable |
+| **Set in code at every start.** On `Gateway`: `setEvmChains`, `setEvmDerivationPath`, `setEvmPoolCap`, `setEvmSplitCeiling`, `setEvmSessionLimits`, `setEvmDrainMode`, `pauseMoney`, `setIcpOverHttp`, `setLedgerDedup`, `setSignedVoucherFallback`, `setRequireCallerBoundSessions`, `setReadWaits`, `setSignatureCheckRate`, `setFreezingReserve`, `setSessionExpiryIntervalSeconds`. On `ServiceRegistry`: `setEvmTransfer`, `setEvmConfirm`, `setEvmBuyerConfirm`, `pauseMoney`, the expiry intervals. **All timers:** `startTimers` on the gateway, the content store **and the registry** | Back to the default. Call them in the actor body, which runs again on every upgrade. A change made at runtime is lost unless you keep it in your own stable variable |
 | **Spending policy** (`setPolicy`, global and per caller) | **Kept**, in the gateway snapshot. A `setPolicy` in the actor body that runs *before* `loadStable`, as in the example, only sets the policy of a first install: after an upgrade the stored one wins, so a tighter limit you ship in code does **not** take effect. Change the policy of a running canister with a controller-only call to `setPolicy` |
 
 ## Going back to an earlier release

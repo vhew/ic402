@@ -455,9 +455,10 @@ module {
     };
 
     // Whether `e` refuses another broadcast. Past validBefore it always does: the chain would refuse
-    // that authorization, and its payer must hear of the earlier tx, not "nothing was sent".
+    // that authorization, and its payer must hear of the earlier tx, not "nothing was sent". So does a
+    // charge listed as unconfirmed: a new claim would take it off the operator's list.
     func holds(e : Entry, validBefore : Nat, nowSeconds : Nat) : Bool {
-      e.settled or e.expiresAt > nowSeconds or validBefore <= nowSeconds;
+      e.settled or e.unconfirmed != null or e.expiresAt > nowSeconds or validBefore <= nowSeconds;
     };
 
     /// Claim `k` for a broadcast. #seen(txHash) when it is already claimed and not expired —
@@ -625,6 +626,11 @@ module {
   public func revertSaysUsed(err : Text) : ?Bool {
     let e = Text.toLowercase(err);
     if (Text.contains(e, #text "authorization is used")) { ?true } else if (Text.contains(e, #text "exceeds balance")) { ?false } else { null };
+  };
+
+  /// What the operator finds in the log when a payment or deposit gets authorizationUsedText.
+  public func usedBeforeLog(what : Text, amount : Nat, from : Text, authNonce : [Nat8], chainId : Nat) : Text {
+    "ic402: the authorization of an EVM " # what # " was used or cancelled before this attempt, or could not be read: " # Nat.toText(amount) # " from " # from # " on chain " # Nat.toText(chainId) # ", authorization nonce " # EvmUtils.bytesToHex(authNonce) # ". If it paid this canister and nothing was delivered for it, deliver or refund.";
   };
 
   /// The answer to a payment whose authorization turns out to be used (or cancelled) although this

@@ -121,6 +121,11 @@ await suite("a buyer paying from an EVM address", func() : async () {
       switch (reg.getJobResultEvm("job-1", EvmUtils.hexToBytes(bad))) { case (#err(_)) {}; case (#ok(_)) { assert false } };
     };
     switch (reg.getJobResultEvm("job-2", EvmUtils.hexToBytes(READ))) { case (#err(_)) {}; case (#ok(_)) { assert false } };
+    // Once disputed or refunded it answers as getJobResult does. Mutation: job.result in any status.
+    for (status in ([#Disputed, #Refunded] : [Types.JobStatus]).values()) {
+      let over = mk([(id, { j with result = ?Blob.fromArray([7]); status })], rails);
+      assert over.getJobResultEvm("job-1", EvmUtils.hexToBytes(READ)) == #ok(null);
+    };
   });
 
   await test("a payment already taken still gets its job", func() : async () {

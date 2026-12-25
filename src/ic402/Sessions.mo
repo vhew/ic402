@@ -105,7 +105,12 @@ module {
         };
         #stay("Parked " # (switch (leg) { case (#Settle) { "settle" }; case (#Refund) { "refund" } }) # " tx appears not to have landed (" # why # ") — verify on chain before forcing. Only if a block explorer shows it never landed: forceResolveSession, then sweepEvm what is owed: " # owed);
       };
-      case (#reverted) { #stay("Parked close tx reverted on-chain; no funds moved — use forceResolveSession") };
+      case (#reverted) {
+        #stay(switch (leg) {
+          case (#Settle) { "Parked close tx reverted on-chain; no funds moved — use forceResolveSession" };
+          case (#Refund) { "Parked refund tx reverted on-chain: the remainder is still here and owed to the payer. The consumed part was paid before it, so do not pay that again. sweepEvm the remainder to the payer, then forceResolveSession" };
+        });
+      };
       case (#err(e)) { #stay("Confirm RPC failed — stay parked: " # e) };
       case (#confirmed) {
         switch (leg) {
@@ -290,6 +295,7 @@ module {
     // Per-caller lock to prevent concurrent openSession TOCTOU.
     // Stores timestamp so stale locks (from failed async calls) auto-expire after 5 minutes.
     let sessionOpenLocks = HashMap.HashMap<Principal, Int>(8, Principal.equal, Principal.hash);
+    let OPEN_LOCK_NANOS : Int = 300_000_000_000; // a lock older than 5 minutes is stale
 
     // M8: transient tracker of INBOUND EVM deposits that were BROADCAST but not confirmed within
     // openEvmSession's poll budget — they MAY still mine into the shared pool. Keyed by tx hash.
@@ -519,10 +525,9 @@ module {
 
       // Prevent concurrent openSession calls for the same caller (TOCTOU protection).
       // Locks auto-expire after 5 minutes to prevent permanent deadlock from failed async.
-      let lockTimeout = 300_000_000_000; // 5 minutes in nanoseconds
       switch (sessionOpenLocks.get(caller)) {
         case (?lockTime) {
-          if (Time.now() - lockTime < lockTimeout) {
+          if (Time.now() - lockTime < OPEN_LOCK_NANOS) {
             return #err(#policyDenied("Session open already in progress for this caller — concurrent opens are serialized. Wait for the in-flight open to finish and retry; a lock stranded by a failed call auto-expires after 5 minutes."));
           };
           // Stale lock — expired, allow override
@@ -715,6 +720,19 @@ module {
       };
     };
 
+    /// What openSession answers while money is paused. As Gateway.pausedAnswer: "nothing was sent" only
+    /// when no earlier attempt at this open was sent, or is still running.
+    public func pausedOpenAnswer(caller : Principal, intent : Types.SessionIntent, sig : Types.PaymentSignature) : Types.PaymentResult {
+      switch (rememberedDeposit(intent, sig), sessionOpenLocks.get(caller)) {
+        case (?#settled(tx), _) { #settlementPending(EvmSender.alreadySettledText(tx)) };
+        case (null, null) { #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+        case (null, ?since) {
+          if (Time.now() - since < OPEN_LOCK_NANOS) { #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT) } else { #settlementFailed(MoneyOps.PAUSED_PAYMENT) };
+        };
+        case (_, _) { #settlementPending(MoneyOps.PAUSED_EARLIER_ATTEMPT) };
+      };
+    };
+
     /// Open a session with an EVM USDC deposit via EIP-3009.
     /// The client signs a TransferWithAuthorization for the deposit amount.
     /// The canister verifies the EIP-712 signature locally, then executes
@@ -765,10 +783,9 @@ module {
       };
 
       // Acquire lock
-      let lockTimeout = 300_000_000_000;
       switch (sessionOpenLocks.get(caller)) {
         case (?lockTime) {
-          if (Time.now() - lockTime < lockTimeout) {
+          if (Time.now() - lockTime < OPEN_LOCK_NANOS) {
             return #err(#policyDenied("Session open already in progress for this caller — concurrent opens are serialized. Wait for the in-flight open to finish and retry; a lock stranded by a failed call auto-expires after 5 minutes."));
           };
         };
@@ -1053,7 +1070,10 @@ module {
                 case (?u) { u };
                 case (null) { (try { await sender.authorizationState(chainId, intent.token, fromBytes, authNonceBytes) } catch (e) { #unknown(Error.message(e)) }) != #unused };
               };
-              if (used) { return #err(#settlementPending(EvmSender.authorizationUsedText(authz.from))) };
+              if (used) {
+                Debug.print(EvmSender.usedBeforeLog("session deposit", deposit, authz.from, authNonceBytes, chainId));
+                return #err(#settlementPending(EvmSender.authorizationUsedText(authz.from)));
+              };
             };
             return #err(#settlementFailed("EIP-3009 execution failed: " # msg));
           };
@@ -1834,7 +1854,8 @@ module {
     /// would leave the payer as owed (Types.RefundOwed): deposited − consumed, with `fee` 0 because
     /// this call cannot ask the ledger. recoverEscrow then pays the payer at most that in total, each
     /// recovery also paying the ledger's current fee out of it. If the settle never landed, the
-    /// recipient's `consumed` share stays in the escrow subaccount: no library call moves it.
+    /// recipient's `consumed` share stays in the escrow subaccount until sweepEscrow moves it, after
+    /// the payer recovered theirs.
     public func forceResolveSession(sessionId : Text) : { #ok; #err : Text } {
       switch (sessions.get(sessionId)) {
         case (null) { #err("Session not found") };

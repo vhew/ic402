@@ -22,9 +22,7 @@ import Debug "mo:base/Debug";
 import Prim "mo:⛔"; // rts_total_allocation, for the ed25519VerifyCost diagnostic only
 import IC "mo:base/ExperimentalInternetComputer";
 import Ed25519 "../src/ic402/Ed25519";
-import Array "mo:base/Array";
 import HashMap "mo:base/HashMap";
-import Iter "mo:base/Iter";
 import Utils "../src/ic402/Utils"; // escapeJsonString, for the JSON this file builds by hand
 
 persistent actor KnowledgeBase {
@@ -437,7 +435,8 @@ persistent actor KnowledgeBase {
       // 2.23.1: a refusal that sent nothing and invites the same payment again (its text says
       // "retry this same payment": busy, could not check with the chain, too many checks at once)
       // gets its own reason, so a client that can send the same payment again knows it may.
-      // @ic402/client cannot, and does not take the server's word for it: not retryable there.
+      // @ic402/client does that, but does not take the server's word that nothing was sent: a new
+      // payment is not "retryable" there.
       case (#policyDenied(r)) { Http.settlementResponseJson(false, null, network, payer, amount, ?(if (retrySamePayment(r)) "settlement_retry" else "unexpected_settle_error")) };
       case (#settlementFailed(r)) { Http.settlementResponseJson(false, null, network, payer, amount, ?(if (retrySamePayment(r)) "settlement_retry" else "invalid_transaction_state")) };
       // 2.20.0: the outcome is unknown (an EVM broadcast not yet confirmed, or an ICP ledger call
@@ -471,13 +470,17 @@ persistent actor KnowledgeBase {
   // 2.34.0: what each HTTP payment bought, by receipt id. An EVM settle can take longer than the 60
   // seconds the HTTP gateway waits, and the payer then has no answer to a payment that went through. It
   // sends the same request again with the same payment: gate.settledReceipt knows the payment, and this
-  // knows what it was for, so the same thing is handed over again and nothing is charged. In memory;
-  // emptied when full, because settledReceipt forgets a payment after an hour anyway.
-  transient let httpPaid = HashMap.HashMap<Text, { url : Text; jobId : ?Text }>(16, Text.equal, Text.hash);
+  // knows what it was for, so the same thing is handed over again and nothing is charged. In memory,
+  // for at least the last 10,000 payments: a full map becomes the older one, and that one is dropped.
+  type HttpPaid = HashMap.HashMap<Text, { url : Text; jobId : ?Text }>;
+  func noHttpPaid() : HttpPaid { HashMap.HashMap<Text, { url : Text; jobId : ?Text }>(16, Text.equal, Text.hash) };
+  transient var httpPaid = noHttpPaid();
+  transient var httpPaidOlder = noHttpPaid();
 
   func notePaid(receipt : Ic402.PaymentReceipt, url : Text, jobId : ?Text) {
     if (httpPaid.size() >= 10_000) {
-      for (id in Array.map<(Text, { url : Text; jobId : ?Text }), Text>(Iter.toArray(httpPaid.entries()), func((id, _)) { id }).values()) { httpPaid.delete(id) };
+      httpPaidOlder := httpPaid;
+      httpPaid := noHttpPaid();
     };
     httpPaid.put(receipt.id, { url; jobId });
   };
@@ -485,7 +488,7 @@ persistent actor KnowledgeBase {
   // The receipt, and the job if it bought one, when this payment already bought this URL.
   func paidBefore(sig : Ic402.PaymentSignature, url : Text) : ?{ receipt : Ic402.PaymentReceipt; jobId : ?Text } {
     let ?receipt = gate.settledReceipt(sig) else return null;
-    let ?bought = httpPaid.get(receipt.id) else return null;
+    let ?bought = (switch (httpPaid.get(receipt.id)) { case (null) { httpPaidOlder.get(receipt.id) }; case (found) { found } }) else return null;
     if (bought.url == url) { ?{ receipt; jobId = bought.jobId } } else { null };
   };
 
@@ -568,8 +571,11 @@ persistent actor KnowledgeBase {
         };
       };
     };
+    // A payment that already bought this URL is served below without a settle, so nothing that can
+    // refuse a new payment ("Nothing was charged") may answer it.
+    let already = paidBefore(sig, request.url);
     // Every paid route below goes on to settle, so an EVM payment is held to the EVM floor too.
-    if (paymentBelowFloor(sig.network, #settle)) { return Http.httpError(503, LOW_CYCLES) };
+    if (already == null and paymentBelowFloor(sig.network, #settle)) { return Http.httpError(503, LOW_CYCLES) };
 
     // Settle payment and serve content
     if (Text.startsWith(path, #text "/content/")) {
@@ -580,20 +586,22 @@ persistent actor KnowledgeBase {
       // M14/I7: verify the content is deliverable BEFORE settling — don't take payment for an
       // undeliverable resource (typo'd/nonexistent id, content deleted or replaced since the 402,
       // an unfinished upload, multi-chunk content) then return an error while keeping the funds.
-      switch (httpContentRefusal(contentId)) {
-        case (?refusal) { return refusal };
-        case (null) {};
-      };
-      let contentResult = switch (paidBefore(sig, request.url)) {
+      let contentResult = switch (already) {
         case (?paid) { #ok(paid.receipt) };
-        case (null) { await gate.settle(sig, ?5_000) };
+        case (null) {
+          switch (httpContentRefusal(contentId)) {
+            case (?refusal) { return refusal };
+            case (null) {};
+          };
+          await gate.settle(sig, ?5_000);
+        };
       };
       switch (contentResult) {
         case (#ok(receipt)) {
           // settle(sig, ?5_000) enforces the cross-resource amount internally, so receipt.amount == 5_000 here.
           let settlement = settledJson(receipt);
           notePaid(receipt, request.url, null);
-          // Deleted during the settle: the header still tells the payer that it paid, and where.
+          // Deleted during the settle, or since: the header still tells the payer that it paid, and where.
           let metadata = switch (store.getMetadata(contentId)) {
             case (null) { return Http.httpErrorWithSettlement(404, "Content not found", settlement) };
             case (?m) { m };
@@ -604,7 +612,7 @@ persistent actor KnowledgeBase {
               case (null) { return Http.httpErrorWithSettlement(500, "Read failed", settlement) };
             };
           } else {
-            // Reached only when the entry was replaced by multi-chunk content during the settle:
+            // Reached only when the entry was replaced by multi-chunk content during the settle or since:
             // httpContentRefusal turns chunked content away before any payment.
             return Http.http200JsonWithSettlement("{\"delivery\":\"chunked\",\"chunkCount\":" # Nat.toText(metadata.chunkCount) # ",\"receiptId\":\"" # receipt.id # "\"}", settlement);
           };
@@ -616,7 +624,7 @@ persistent actor KnowledgeBase {
 
     if (Text.startsWith(path, #text "/search")) {
       let q = switch (Http.getQueryParam(request.url, "q")) { case (?q) { q }; case (null) { "ic402" } };
-      let searchResult = switch (paidBefore(sig, request.url)) {
+      let searchResult = switch (already) {
         case (?paid) { #ok(paid.receipt) };
         case (null) { await gate.settle(sig, ?1_000) };
       };
@@ -645,7 +653,7 @@ persistent actor KnowledgeBase {
         case (null) { return Http.httpError(400, "Missing service ID") };
       };
       func jobJson(jobId : Text) : Text { "{\"jobId\":\"" # jobId # "\",\"status\":\"pending\",\"pollUrl\":\"/job/" # jobId # "\"}" };
-      switch (paidBefore(sig, request.url)) {
+      switch (already) {
         case (?{ receipt; jobId = ?jobId }) { return Http.http200JsonWithSettlement(jobJson(jobId), settledJson(receipt)) };
         case (_) {};
       };
@@ -1203,8 +1211,10 @@ persistent actor KnowledgeBase {
 
   public func disputeJobEvm(jobId : Text, signature : Blob, reason : Text) : async { #ok; #err : Text } {
     switch (evmBuyerActionPrecheck(jobId, signature)) { case (?refusal) { return #err(refusal) }; case (null) {} };
-    // Not the cycle floor: a dispute refused for it until the window closes pays the operator.
-    if (not gate.admitSignatureCheck()) { return #err("Rate limited: signature checks share one admission limit — retry shortly") };
+    // Not the cycle floor: a dispute refused for it until the window closes pays the operator. For
+    // the same reason the rate limit is not the one payments use. Anyone can still use it up with bad
+    // signatures; a buyer who cannot get through asks a controller for resolveDispute.
+    if (not gate.admitSignatureCheck()) { return #err("Rate limited: too many disputes are being checked — retry shortly") };
     registry.disputeJobEvm(jobId, Blob.toArray(signature), reason);
   };
 
@@ -1729,7 +1739,8 @@ persistent actor KnowledgeBase {
   };
 
   // For an ICP session only after reconcileSession, with the ledger reachable, said that it cannot
-  // finish: forcing one leaves the recipient's consumed share in the escrow (sweepIcp moves it).
+  // finish: forcing one leaves the recipient's consumed share in the escrow. sweepIcp moves it, but only once
+  // the payer has recovered what is owed to them (docs/recovery-runbook.md, "Moving ICP by hand").
   public shared(msg) func forceResolveSession(sessionId : Text) : async { #ok; #err : Text } {
     requireController(msg.caller);
     gate.forceResolveSession(sessionId);
