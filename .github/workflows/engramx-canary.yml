@@ -43,24 +43,22 @@ jobs:
     environment: canary # scopes ENGRAMX_READ_TOKEN to this job
     steps:
       - name: Checkout ic402 (HEAD under test)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: ic402
 
       - name: Checkout EngramX (private, read-only)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: vhew/engramx # <-- confirm the real owner/name
           token: ${{ secrets.ENGRAMX_READ_TOKEN }}
+          persist-credentials: false # no later step needs it
           path: engramx
 
-      - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
-        with:
-          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
-      # After setup-mops, which puts its own Node 22 first on the PATH.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26 # floating, as in ci.yml
+      - run: bash ic402/scripts/install-mops.sh
 
       # Repoint EngramX's ic402 dep from the pinned registry version to this checkout (siblings:
       # ./ic402 and ./engramx). Matches the verified local rehearsal.
