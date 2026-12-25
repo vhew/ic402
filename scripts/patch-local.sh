@@ -168,30 +168,30 @@ patch_evm_rpc() {
 # Derive tECDSA EVM address and patch recipient
 patch_evm_recipient() {
   EVM_ADDR=""
-  local raw_output pubkey_hex
-  raw_output=$(icp canister call example getEvmPublicKey '()' -e local ${IC402_LOCAL_IDENTITY:+--identity="$IC402_LOCAL_IDENTITY"} 2>/dev/null || echo "")
-  pubkey_hex=$(echo "$raw_output" | tr -d '\n (),' | awk -F'"' '{print $2}' | tr -d '\\')
+  local raw_output canister_addr
+  # Ask the canister for its own address: it derives it from its tECDSA key the way it signs
+  # (EvmAddress.fromCompressedPublicKey). This used to run the compressed key through viem's
+  # publicKeyToAddress, which expects an uncompressed key: it returned a wrong address, and from
+  # viem 2.57.20 it throws. The failure was swallowed, so the recipients silently stayed at the
+  # placeholder. A failure here now stops the setup.
+  raw_output=$(icp canister call example getEvmAddress '()' -e local ${IC402_LOCAL_IDENTITY:+--identity="$IC402_LOCAL_IDENTITY"} 2>/dev/null || echo "")
+  canister_addr=$(echo "$raw_output" | grep -oE '0x[0-9a-fA-F]{40}' | head -1 || true)
 
-  # Validate hex pubkey format (33 bytes compressed = 66 hex, or 65 bytes uncompressed = 130 hex)
-  if [[ ! "$pubkey_hex" =~ ^[0-9a-fA-F]{64,130}$ ]]; then
-    echo "  WARNING: getEvmPublicKey returned unexpected format"
-    pubkey_hex=""
+  if [ -z "$canister_addr" ] || [ "$canister_addr" = "$EVM_PLACEHOLDER" ]; then
+    echo "  ERROR: the example canister did not return its EVM address (getEvmAddress said: ${raw_output:-nothing})" >&2
+    return 1
   fi
 
-  if [ -n "$pubkey_hex" ]; then
-    EVM_ADDR=$(pnpm exec tsx -e "
-      import { publicKeyToAddress } from 'viem/utils';
-      console.log(publicKeyToAddress('0x$pubkey_hex'));
-    " 2>/dev/null || echo "")
-  fi
+  # EIP-55 checksum form, as wallets show it. Cosmetic: fall back to the canister's lowercase form.
+  EVM_ADDR=$(pnpm exec tsx -e "
+    import { getAddress } from 'viem';
+    console.log(getAddress('$canister_addr'));
+  " 2>/dev/null || echo "")
+  if [[ ! "$EVM_ADDR" =~ ^0x[0-9a-fA-F]{40}$ ]]; then EVM_ADDR="$canister_addr"; fi
 
-  if [ -n "$EVM_ADDR" ]; then
-    sedi "s/$EVM_PLACEHOLDER/$EVM_ADDR/g" example/main.mo
-    assert_patched example/main.mo "$EVM_PLACEHOLDER" "EVM recipient"
-    echo "  EVM recipient: $EVM_ADDR"
-  else
-    echo "  WARNING: Could not derive EVM address — using placeholder"
-  fi
+  sedi "s/$EVM_PLACEHOLDER/$EVM_ADDR/g" example/main.mo
+  assert_patched example/main.mo "$EVM_PLACEHOLDER" "EVM recipient"
+  echo "  EVM recipient: $EVM_ADDR"
 }
 
 # Patch tECDSA key name: mainnet "key_1" → local "dfx_test_key"
