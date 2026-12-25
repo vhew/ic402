@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Follow-ups to 2.30.0's known residuals: the example now applies the EVM floor, and a CI gate
+narrows the depth residual (it checks the source text, so it narrows it rather than closing it).
+In the library one string changes, an RPC provider URL (first entry below), plus one doc comment
+in `Gateway.mo`. Two dead RPC defaults are replaced in the client.
+
 ### Fixed
 
 - **Avalanche mainnet: the third RPC provider had stopped resolving.** `EvmRpc.rpcServices(43114)`
@@ -21,6 +26,60 @@
   - A test pins both Avalanche lists, and `scripts/probe-evm-rpc-providers.sh`, in the
     pre-release checklist, asks every provider in the table for its chain id. Nothing contacted
     them before.
+- **`@ic402/client`: the default RPC for Ethereum mainnet and for Sepolia had stopped answering.**
+  `https://eth.llamarpc.com` returns HTTP 525 and `https://rpc.sepolia.org` returns 404 (probed
+  2026-12-24; upstream has reported both for a long time: dfinity/evm-rpc-canister#660,
+  wevm/viem#2715). With no `evmRpcUrl`, `sendErc20Transfer`, `sendEthTransfer` and
+  `registerAgent` on those two chains failed at their first read, before anything was signed.
+  The defaults are now `https://ethereum-rpc.publicnode.com` and
+  `https://ethereum-sepolia-rpc.publicnode.com`. The other eight defaults answered and are
+  unchanged, and a caller that passes `evmRpcUrl` sees no change. `@ic402/mcp`'s
+  `register_agent` uses the same table when `rpcUrl` is omitted.
+  - The defaults are unauthenticated third-party endpoints with no availability promise. Set
+    your own `evmRpcUrl` in production.
+  - A no-network test now pins the table, and `scripts/probe-default-rpcs.mjs`, in the
+    pre-release checklist, asks each endpoint for its chain id. Nothing contacted them before.
+
+### Changed
+
+- **The example canister holds EVM payments to the EVM floor.** A `paymentBelowFloor(network,
+  path)` helper in `example/main.mo` applies `gate.evmPaymentBelowFloor` to an `eip155:*`
+  payment and `gate.cyclesBelowFloor` to the rest. It is used:
+  - with `#settle` on `search`, `getContent`, `submitServiceRequest` and the paid HTTP routes, and
+    on the facilitator's `/settle`, after it parses the payment;
+  - with `#sessionOpen` on `openSession`.
+
+  `/verify` sends nothing and keeps the base floor. So does the EVM buyer's confirm and dispute
+  admission (`facilitatorAdmit`). The controller-only `settleToSplit` hook has no floor check, as
+  before. Each check sits in the method that awaits `gate.settle*` or `gate.openSession`, which is
+  where the depths count from. An EVM payment between 500B and its floor now gets the route's
+  low-cycles answer before the signature check, instead of the sender's refusal after it.
+
+### CI
+
+- **`scripts/check-reserve-depth.sh`** (+ `--self-test`, in `verify-scripts`) checks the two call
+  chains under `Gateway.evmPaymentFloor` against `SETTLE_RESERVE_DEPTH` and
+  `SESSION_OPEN_RESERVE_DEPTH`:
+  - settle, settleFrom, settleToSplit → settleCore → `executeTransferWithAuthorization` (2 levels);
+  - `Gateway.openSession` → `Sessions.openSession` → `openEvmSession` → the sender (4 levels).
+
+  On the source text it requires that:
+  - each function on the chains is `async` (a level) or `async*` (none), read from the return
+    type after its parameter list;
+  - every call of the next function sits in a listed caller, and each listed caller keeps one;
+  - nothing in the library calls the entry points, EvmSender does not call its own sender, and no
+    other file calls it;
+  - no `async { }` block sits in a function on the chains;
+  - each chain's count of `async` functions equals its constant.
+- Its self-test plants a drift for each of these rules (23 in all, among them an entry point
+  delegating to another, wrappers inside and outside EvmSender, anonymous and one-line wrappers,
+  and `async` blocks), and requires each to fail with its own message. It also requires a
+  harmless edit (a record-typed parameter) to pass. Disabling any one of the gate's 19 rules makes
+  the self-test fail.
+- Limits: it reads text, not types. It assumes a block's contents are indented more than the line
+  that opens it, as everywhere in `src/`, so a multi-line wrapper formatted otherwise is not seen.
+  It ignores `/* */` comments. The example's own call sites are not checked.
+- Run under BSD awk (macOS) and under mawk and gawk (Ubuntu 24.04).
 
 ## v2.30.0 — 2026-12-04
 

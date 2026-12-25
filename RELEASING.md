@@ -133,6 +133,7 @@ bash scripts/build-example.sh /tmp/ex.wasm   # B0: example stays installable (wa
 bash scripts/gen-did.sh && git diff --exit-code example/example.did   # Candid in sync
 pnpm format:check && pnpm lint
 bash scripts/probe-evm-rpc-providers.sh      # every provider in EvmRpc.rpcServices still answers (network)
+node scripts/probe-default-rpcs.mjs          # the client's default EVM RPCs still answer (network; build:client first)
 ```
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the dev setup and [`docs/upgrade-safety.md`](docs/upgrade-safety.md)

@@ -8,7 +8,45 @@ import {
   isSettlementRetryBody,
   settlementError402,
   fetchX402,
+  createEvmClient,
 } from '../src/evm.js';
+
+// The default RPC per chain is a third-party endpoint compiled into the published client, and no
+// test or CI job contacts one. Two of them (Ethereum mainnet and Sepolia) were dead for months
+// before anyone noticed. This pins the table without touching the network, so a change to it is
+// deliberate; RELEASING.md has the probe that checks the endpoints still answer.
+describe('default RPC per chain', () => {
+  const DEFAULTS: Record<number, string> = {
+    1: 'https://ethereum-rpc.publicnode.com',
+    11155111: 'https://ethereum-sepolia-rpc.publicnode.com',
+    8453: 'https://mainnet.base.org',
+    84532: 'https://sepolia.base.org',
+    43114: 'https://api.avax.network/ext/bc/C/rpc',
+    43113: 'https://api.avax-test.network/ext/bc/C/rpc',
+    10: 'https://mainnet.optimism.io',
+    11155420: 'https://sepolia.optimism.io',
+    42161: 'https://arb1.arbitrum.io/rpc',
+    421614: 'https://sepolia-rollup.arbitrum.io/rpc',
+  };
+
+  for (const [id, url] of Object.entries(DEFAULTS)) {
+    it(`chain ${id} defaults to ${url}`, () => {
+      const client = createEvmClient(Number(id));
+      expect(client.chain?.rpcUrls.default.http).toEqual([url]);
+      expect(client.transport.url).toBe(url);
+    });
+  }
+
+  it("a caller's rpcUrl replaces the default", () => {
+    const client = createEvmClient(1, 'https://rpc.example.test');
+    expect(client.chain?.rpcUrls.default.http).toEqual(['https://rpc.example.test']);
+    expect(client.transport.url).toBe('https://rpc.example.test');
+  });
+
+  it('a chain with no default and no rpcUrl is a config_error', () => {
+    expect(() => createEvmClient(999_999)).toThrowError(/No default RPC for chain 999999/);
+  });
+});
 
 describe('probeX402 redirect re-validation (S2)', () => {
   let originalFetch: typeof globalThis.fetch;
