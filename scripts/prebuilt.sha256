@@ -1,5 +1,5 @@
 # =============================================================================
-# prebuilt.sha256 — Pinned SHA-256 checksums for prebuilt DFINITY artifacts
+# prebuilt.sha256 — Pinned SHA-256 checksums for the prebuilt artifacts a local setup deploys
 #
 # These hashes gate the supply-chain integrity of the prebuilt WASMs/Candid
 # files fetched by scripts/fetch-prebuilt.sh and consumed by scripts/setup.sh.
@@ -18,6 +18,10 @@
 #   pin, re-download the new artifacts and re-verify the fresh hashes against
 #   the digests published for the new tag, then update both the version
 #   variables in fetch-prebuilt.sh AND the hashes below.
+#
+#   zk_verifier.wasm.gz is ours, built once from example/zk-verifier and committed. No pinned toolchain
+#   or recipe rebuilds it byte for byte, so the pin says only that the file has not changed since: it makes a swapped blob
+#   show as a text change in review. See that directory's README.
 # =============================================================================
 
 # ICRC-1 ledger (ledger-suite-icrc-2026-03-09)
@@ -27,3 +31,6 @@
 # EVM RPC canister (evm_rpc-v2.9.0)
 f78a511c02440ce698342fef144ca48128e41f4a887bb3b8ac41103a59fb81cd  evm_rpc.wasm.gz
 ff64d5d3bb9225cf864157a5838924e82903df0226596458d71edc4fe2afe15b  evm_rpc.did
+
+# Reference ZK verifier (example/zk-verifier/prebuilt)
+6c16a1591bd687e36bbabca065161bd33783a1736a8cb96fe1daebc462f279df  zk_verifier.wasm.gz

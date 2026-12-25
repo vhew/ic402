@@ -17,6 +17,8 @@
 #   - EIP-712 token names (where testnet differs)
 #   - EVM recipient address (placeholder → tECDSA-derived)
 #   - EVM RPC canister principal (null → local canister ID)
+#
+# Run (not sourced) with --self-test, it checks what happens to a backup that a killed run left.
 # =============================================================================
 
 MAINNET_LEDGER="xevnm-gaaaa-aaaar-qafnq-cai"
@@ -25,12 +27,38 @@ EVM_PLACEHOLDER="0x0000000000000000000000000000000000000000"
 # Mainnet markers that MUST be present in a pristine example/main.mo.
 # Used to prove a file is unpatched before we trust it as a backup source,
 # and to prove a restore actually brought back the mainnet source.
+# The ledger is the first thing patch_for_local rewrites, so a run killed at any point shows here.
+MAINNET_MARKERS=("$MAINNET_LEDGER" 'chainId = 8453;' '"key_1"')
+
+# True if <file> holds every given marker.
+has_markers() {
+  local file="$1" marker
+  shift
+  for marker in "$@"; do grep -qF -- "$marker" "$file" 2>/dev/null || return 1; done
+}
+
+# Deal with <file>.local-bak if a killed run left one; the arguments after <file> are the markers of
+# the unpatched file. Still patched: the backup is the good copy, so it goes back. Unpatched: the
+# file was recovered some other way since (git checkout), and may be newer than the backup, which
+# is ignored by git and would silently revert it. So the file stays and the backup goes.
+recover_backup() {
+  local file="$1"
+  shift
+  [ -f "$file.local-bak" ] || return 0
+  if has_markers "$file" "$@"; then
+    echo "  A killed run left $file.local-bak, but $file is unpatched — deleting the old backup."
+    rm -f "$file.local-bak"
+  else
+    echo "  A killed run left $file patched — restoring it from $file.local-bak."
+    mv "$file.local-bak" "$file"
+  fi
+}
+
 assert_mainnet_markers() {
   local file="$1" context="$2"
-  if ! grep -q 'chainId = 8453;' "$file" 2>/dev/null \
-     || ! grep -q '"key_1"' "$file" 2>/dev/null; then
+  if ! has_markers "$file" "${MAINNET_MARKERS[@]}"; then
     echo "  ERROR: $file is missing expected MAINNET markers ($context)." >&2
-    echo "         Expected both 'chainId = 8453;' and '\"key_1\"' to be present." >&2
+    echo "         Expected all of these to be present: ${MAINNET_MARKERS[*]}" >&2
     echo "         The file appears to be testnet-patched or corrupt — refusing to proceed." >&2
     return 1
   fi
@@ -39,16 +67,11 @@ assert_mainnet_markers() {
 
 # Backup source before patching.
 # Guards against poisoning the backup with testnet-patched content:
-#   1. If a backup already exists, a prior run did not restore cleanly. Restore
-#      from it first (the backup is the pristine copy), rather than overwriting
-#      it with whatever — possibly already-patched — content is on disk now.
+#   1. If a backup already exists, a prior run did not restore cleanly: see recover_backup.
 #   2. Only treat example/main.mo as a valid backup source if it still contains
 #      the MAINNET markers. If not, abort loudly instead of capturing garbage.
 backup_source() {
-  if [ -f example/main.mo.local-bak ]; then
-    echo "  Existing backup found (a prior run did not restore) — restoring from it first..."
-    mv example/main.mo.local-bak example/main.mo
-  fi
+  recover_backup example/main.mo "${MAINNET_MARKERS[@]}"
   if ! assert_mainnet_markers example/main.mo "pre-backup pristine check"; then
     echo "  Aborting: refusing to back up testnet-patched content as the pristine source." >&2
     exit 1
@@ -211,3 +234,36 @@ patch_for_local() {
   patch_ecdsa_key
   patch_evm_rpc
 }
+
+if [ "${BASH_SOURCE[0]:-}" = "$0" ] && [ "${1:-}" = "--self-test" ]; then
+  set -euo pipefail
+  MAIN="$(cd "$(dirname "$0")/.." && pwd)/example/main.mo"
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
+  mkdir -p "$TMP/example"
+  cd "$TMP"
+  F=example/main.mo
+  # expect <name> <first line main.mo must have>: afterwards the backup is a copy of main.mo.
+  expect() {
+    if [ "$(head -1 "$F")" != "$2" ] || ! cmp -s "$F" "$F.local-bak"; then
+      echo "SELF-TEST FAILED: $1: main.mo starts '$(head -1 "$F")', wanted '$2'" >&2
+      exit 1
+    fi
+    echo "  ok   $1"
+  }
+  version() { { echo "// $1"; cat "$MAIN"; } }
+  version new > "$F"
+  backup_source >/dev/null; expect "no backup" "// new"
+  version old > "$F.local-bak"
+  backup_source >/dev/null; expect "an old backup beside an unpatched file is dropped" "// new"
+  version old > "$F.local-bak"; patch_ledger aaaaa-aa >/dev/null
+  backup_source >/dev/null; expect "killed after the first patch: restored" "// old"
+  patch_evm_testnet >/dev/null
+  backup_source >/dev/null; expect "killed after a later patch: restored" "// old"
+  rm "$F.local-bak"; patch_evm_testnet >/dev/null
+  if (backup_source) >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: a patched file without a backup was backed up as pristine" >&2; exit 1
+  fi
+  echo "  ok   patched and no backup: refused"
+  echo "self-test passed"
+fi

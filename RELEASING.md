@@ -49,16 +49,19 @@ extra to do for the stable contract.
    git commit -am "release: v2.2.5"
    git push origin master
    ```
-5. **Tag and push the tag — this is the publish.** Wait for CI on the release commit to be green
-   first; a published version can't be taken back. Annotated tag, `ic402 vX.Y.Z (…)` subject, as
-   the existing tags:
+5. **Tag and push the tag — this is the publish.** A published version can't be taken back, so the
+   workflow publishes only once CI has passed on the tagged commit; it waits for a CI run that is
+   still going. Annotated tag, `ic402 vX.Y.Z (…)` subject, as the existing tags:
    ```bash
    git tag -a v2.2.5 -m "ic402 v2.2.5 (short description)"
    git push origin v2.2.5
    ```
    The tag push runs `.github/workflows/release.yml`, which:
-   - refuses a tag that doesn't match `mops.toml`'s version;
-   - packs both npm packages and proves they install (`scripts/check-npm-pack.sh`);
+   - refuses a tag that doesn't match the version in `mops.toml` and in both published
+     `package.json` files, a commit that is not on `master`, and one whose CI did not pass
+     (`scripts/release-guard.sh`);
+   - tests, builds and packs both npm packages and proves they install, in jobs without credentials
+     (`release-build.yml`, which CI also runs on every pull request);
    - creates the GitHub Release from the version's CHANGELOG entry;
    - publishes `@ic402/client` and `@ic402/mcp` to npm by **trusted publishing** (GitHub OIDC,
      with provenance) — no npm token on any machine;
@@ -67,9 +70,11 @@ extra to do for the stable contract.
      (v2.21.0's timed out and landed), so the script checks the registry before failing and
      retries once.
 
-   Each publish skips a version its registry already has, so re-running the workflow is safe. The
-   one-time setup (npm trusted publishers, the `release` environment) is described in the header of
-   `release.yml`.
+   Each publish skips a version its registry already has, so **Re-run failed jobs** on the tag's run
+   is safe, and it is the only way to repeat a release: the workflow has no manual trigger, because
+   from a branch that would publish code no tag names. If CI failed on the commit, re-run CI first,
+   then the guard job. The one-time setup (npm trusted publishers, the `release` environment) is
+   described in the header of `release.yml`.
 6. **Verify** once the workflow is green:
    ```bash
    npm view @ic402/client@2.2.5 version     # npm can lag ~a minute after a publish; re-check before

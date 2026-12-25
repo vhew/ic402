@@ -1,0 +1,83 @@
+name: Release build
+
+# Tests, builds and packs what a release publishes. Called by release.yml on a tag, and by ci.yml on
+# every push and pull request: the same jobs, so that whatever would stop a release shows before the
+# tag. (release.yml itself only ever runs on a tag, and a failed release costs a version number.)
+#
+# No job here holds a credential, and none restores a cache: a cache can be written by any earlier CI
+# job, and these files are what gets published. scripts/check-release-workflow.mjs enforces both.
+
+on:
+  workflow_call: {}
+
+permissions:
+  contents: read
+
+jobs:
+  # The steps of release.yml's mops job, plus the tests.
+  test-motoko:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22 # what the published releases ran on; the publish is not proven on another
+      - run: bash scripts/install-mops.sh
+      # --locked: a plain `mops install` rewrites a mops.lock that disagrees with mops.toml and
+      # exits 0, so a manifest change with a forgotten lock update would pass every gate and the
+      # release would resolve afresh. With --locked that is a failure.
+      - run: mops install --locked
+      - run: mops test
+      # The key import (with a throwaway key), the file selection and the docs archive. Uploads
+      # nothing and contacts no mops registry. It does ask api.github.com for this version's release
+      # notes (mops does not match our "## vX.Y.Z" changelog headings); a 404 or a rate limit there
+      # is tolerated.
+      - run: bash scripts/publish-mops.sh --dry-run
+
+  # Builds from the frozen lockfile only, and hands over the tarballs that ship.
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:demo # the client, the MCP server and the demo client
+      - run: bash scripts/check-npm-pack.sh pack "$RUNNER_TEMP/npm-pkgs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-pkgs
+          path: ${{ runner.temp }}/npm-pkgs
+          if-no-files-found: error
+          overwrite: true # a re-run of every job packs again
+
+  # The steps of release.yml's npm job, plus the install. The install runs code that no lockfile pins
+  # (npm resolves the packages' dependencies afresh), so it is a job of its own, after the upload:
+  # what it runs cannot reach the tarballs that ship.
+  npm-install:
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+      - run: bash scripts/setup-release-npm.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-pkgs
+          path: ${{ runner.temp }}/npm-pkgs
+      - run: bash scripts/publish-npm.sh --dry-run "$RUNNER_TEMP/npm-pkgs"
+      - run: bash scripts/check-npm-pack.sh install "$RUNNER_TEMP/npm-pkgs"

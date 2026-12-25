@@ -4,7 +4,8 @@
 # npm Trusted Publishing (OIDC) needs npm >= 11.5.1, and Node 22 ships npm 10. Pinned, because the
 # publish cannot be taken back: npm 12.0.0 shipped a broken provenance publish (it broke the v2.9.0
 # run; fixed in 12.0.1). Before a new version here, run scripts/check-npm-pack.sh under it.
-# Run by release.yml, and by ci.yml's build-integrations job after the same setup steps.
+# Run by release.yml's npm job, and by release-build.yml's npm-install job (so in every CI run)
+# after the same setup steps.
 set -euo pipefail
 
 NPM_VERSION=11.21.3

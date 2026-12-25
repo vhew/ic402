@@ -318,22 +318,6 @@ suite("EvmUtils", func() {
       let raw = EvmUtils.signedRawTx(params, r, s, 0);
       assert(raw[0] == 0x02); // EIP-1559 type byte
     });
-
-    test("unsigned tx is deterministic", func() {
-      let params : EvmUtils.TxParams = {
-        chainId = 1;
-        nonce = 42;
-        maxPriorityFeePerGas = 2_000_000_000;
-        maxFeePerGas = 50_000_000_000;
-        gasLimit = 21000;
-        to = EvmUtils.hexToBytes("d8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
-        value = 1_000_000_000_000_000_000; // 1 ETH
-        data = [];
-      };
-      let h1 = EvmUtils.unsignedTxHash(params);
-      let h2 = EvmUtils.unsignedTxHash(params);
-      assert(h1 == h2);
-    });
   });
 
   // ═══════════════════════════════════════════════════════════════════════

@@ -16,13 +16,19 @@ cargo build --target wasm32-unknown-unknown --release
 
 The WASM output is at `target/wasm32-unknown-unknown/release/zk_verifier.wasm`.
 
+**Deploy your own build for anything that holds funds.** The committed `prebuilt/zk_verifier.wasm.gz`
+is for local tests, so that they need no Rust toolchain. No CI job rebuilds it from the source here,
+and a verifier that accepts a proof it should not releases the escrow. `scripts/setup.sh` checks it
+against the hash in `scripts/prebuilt.sha256`: after a rebuild, update both.
+
 ## Deploy
 
+Locally, this repository's `icp.yaml` deploys the prebuilt:
 ```bash
 icp deploy zk_verifier -e local --identity local-dev
 ```
 
-Or add to your `icp.yaml`:
+In your own project, build it from source in your `icp.yaml`:
 ```yaml
 - name: zk_verifier
   recipe:

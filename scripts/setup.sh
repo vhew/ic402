@@ -123,17 +123,19 @@ fi
 CHECKSUM_FILE="$PROJECT_ROOT/scripts/prebuilt.sha256"
 if [ -f "$CHECKSUM_FILE" ]; then
   echo "  Verifying prebuilt artifact checksums..."
-  for f in icrc1-ledger.wasm.gz icrc1-ledger.did evm_rpc.wasm.gz evm_rpc.did; do
-    [ -f ".icp/$f" ] || continue
+  for path in .icp/icrc1-ledger.wasm.gz .icp/icrc1-ledger.did .icp/evm_rpc.wasm.gz .icp/evm_rpc.did \
+    example/zk-verifier/prebuilt/zk_verifier.wasm.gz; do
+    f="$(basename "$path")"
+    [ -f "$path" ] || continue
     # Pull the pinned hash for this basename (skip comments/blank lines).
     EXPECTED=$(awk -v n="$f" '!/^[[:space:]]*#/ && NF==2 && $2==n { print $1 }' "$CHECKSUM_FILE")
     if [ -z "$EXPECTED" ]; then
-      echo "  WARNING: no pinned checksum for $f — skipping"
-      continue
+      echo "  SUPPLY-CHAIN ERROR: no pinned checksum for $f in $CHECKSUM_FILE" >&2
+      exit 1
     fi
-    ACTUAL=$(shasum -a 256 ".icp/$f" | awk '{print $1}')
+    ACTUAL=$(shasum -a 256 "$path" | awk '{print $1}')
     if [ "$ACTUAL" != "$EXPECTED" ]; then
-      echo "  SUPPLY-CHAIN ERROR: checksum mismatch for .icp/$f" >&2
+      echo "  SUPPLY-CHAIN ERROR: checksum mismatch for $path" >&2
       echo "    expected: $EXPECTED" >&2
       echo "    actual:   $ACTUAL" >&2
       echo "    Refusing to deploy a tampered/corrupt artifact. Aborting." >&2
@@ -225,6 +227,9 @@ PLACEHOLDER_MINTER="j4utn-gav76-3hfsp-uzvyt-zeriq-65gn5-dlt3z-r6fmo-wu4oz-jmkbs-
 restore_ckusdc_candid() {
   if [ -f "$INIT_CANDID_BAK" ]; then mv -f "$INIT_CANDID_BAK" "$INIT_CANDID"; fi
 }
+# A killed run's backup first, or the copy below would replace the pristine one with a patched file.
+source "$PROJECT_ROOT/scripts/patch-local.sh"
+recover_backup "$INIT_CANDID" "$PLACEHOLDER_MINTER"
 if [ -f "$INIT_CANDID" ] && [ -n "$MY_PRINCIPAL" ] && [ "$MY_PRINCIPAL" != "$PLACEHOLDER_MINTER" ]; then
   # M18: the sed below rewrites a git-TRACKED file IN PLACE. Left patched, a routine `git commit
   # -am` permanently poisons the placeholder — after which the sed silently no-ops on every other
@@ -290,9 +295,8 @@ else
   echo "  ZK verifier:   skipped (no Rust toolchain or WASM not built)"
 fi
 
-# Patch and deploy example canister (shared logic in scripts/patch-local.sh)
+# Patch and deploy example canister (shared logic in scripts/patch-local.sh, sourced above)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-source "$SCRIPT_DIR/patch-local.sh"
 register_patch_trap
 
 patch_for_local "$CKUSDC_ID"

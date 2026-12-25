@@ -900,12 +900,15 @@ describe('ic402 integration', () => {
       // Precondition: nothing to sweep. Only a session not yet #closed is work; an #open one left
       // by an earlier run (or a failed test above) correctly keeps the sweep armed.
       const unfinished = h0.sessions.open + h0.sessions.closing + h0.sessions.expired;
-      if (unfinished > 0n) {
+      if (unfinished > 0n && process.env.IC402_REQUIRE_REPLICA !== '1') {
         console.warn(
           `[integration] ${unfinished} unfinished session(s) present — sweep is correctly still armed; disarm assertion skipped.`,
         );
         return;
       }
+      // On CI's fresh canister the cases above must have finished every session they opened;
+      // skipping here would pass without checking the disarm at all.
+      expect(unfinished).toBe(0n);
       // 2.17.5: the sessions suite above opened, spent and closed sessions (I1 by the payer, I4 by
       // the sweep). Their #closed records are kept 24h for recoverEscrow, and must NOT hold the 60s
       // sweep for that day (EngramX measured ~3.4B cycles/hour while one was retained).
@@ -939,12 +942,14 @@ describe('ic402 integration', () => {
       // The service suite above settled a job (its arm site is checked there, while the job was
       // #Pending), so there is terminal job state on this canister, retained 24h for GC.
       expect(h0.jobs.total).toBeGreaterThan(0n);
-      if (h0.jobs.active + h0.jobs.settling > 0n) {
+      const unfinished = h0.jobs.active + h0.jobs.settling;
+      if (unfinished > 0n && process.env.IC402_REQUIRE_REPLICA !== '1') {
         console.warn(
           '[integration] unfinished job(s) present — job sweep correctly at its working cadence; assertion skipped.',
         );
         return;
       }
+      expect(unfinished).toBe(0n); // as for the sessions above
       // 2.17.5: terminal jobs no longer hold the working cadence; the hourly idle poll (which still
       // runs gcTerminalJobs) takes over. That can take two ticks: the settle test's armExpiryTimer
       // counts as work for the tick after it, so a job created mid-settle is never missed.
@@ -1353,7 +1358,8 @@ describe('ic402 integration', () => {
       try {
         zkId = getCanisterId('zk_verifier');
       } catch {
-        return; // ZK verifier not deployed
+        expect(process.env.IC402_REQUIRE_REPLICA, 'zk_verifier is not deployed').not.toBe('1');
+        return; // not deployed locally
       }
 
       const { IDL } = await import('@icp-sdk/core/candid');
@@ -1374,9 +1380,10 @@ describe('ic402 integration', () => {
   describe('policy', () => {
     it('setPolicy updates canister policy', async () => {
       if (skip) return;
-      // Set a custom policy and verify the canister accepts it
-      await actor.setPolicy({
-        maxPerTransaction: [100_000n],
+      const before = await actor.getPolicyConfig(); // restored below
+      const custom = {
+        // Never the current value, so that reading it back shows this call's effect.
+        maxPerTransaction: [(before.maxPerTransaction[0] ?? 0n) + 1n],
         maxPerDay: [1_000_000n],
         rateLimitPerMinute: [60n],
         maxSessionDeposit: [500_000n],
@@ -1385,9 +1392,13 @@ describe('ic402 integration', () => {
         sessionIdleTimeout: [3_600_000_000_000n],
         allowedCallers: [],
         blockedCallers: [],
-      });
-      // If we get here without throwing, the policy was accepted
-      expect(true).toBe(true);
+      };
+      try {
+        await actor.setPolicy(custom);
+        expect(await actor.getPolicyConfig()).toEqual(custom);
+      } finally {
+        await actor.setPolicy(before);
+      }
     });
   });
 
