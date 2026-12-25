@@ -1,3 +1,4 @@
+// TODO 2665: add doc to the Candid file.
 type Block = record {
   miner : text;
   totalDifficulty : opt nat;
@@ -293,6 +294,33 @@ type TransactionReceipt = record {
 type ValidationError = variant {
   Custom : text;
   InvalidHex : text;
+};
+type GetLogsBatchArgs = record {
+  args : GetLogsArgs;
+  maxBlockRange : opt nat32;
+};
+type BatchRequest = variant {
+  EthFeeHistory : FeeHistoryArgs;
+  EthGetBlockByNumber : BlockTag;
+  EthGetLogs : GetLogsBatchArgs;
+  EthGetTransactionCount : GetTransactionCountArgs;
+  EthGetTransactionReceipt : text;
+  EthSendRawTransaction : text;
+  EthCall : CallArgs;
+};
+type BatchResult = variant {
+  EthFeeHistory : FeeHistoryResult;
+  EthGetBlockByNumber : GetBlockByNumberResult;
+  EthGetLogs : GetLogsResult;
+  EthGetTransactionCount : GetTransactionCountResult;
+  EthGetTransactionReceipt : GetTransactionReceiptResult;
+  EthSendRawTransaction : SendRawTransactionResult;
+  EthCall : CallResult;
+};
+type BatchItemResult = variant { Ok : BatchResult; Err : RpcError };
+type MultiBatchItemResult = variant {
+  Consistent : BatchItemResult;
+  Inconsistent : vec record { RpcService; BatchItemResult };
 };
 type JsonRequestResult = variant { Ok : text; Err : RpcError };
 type MultiJsonRequestResult = variant {

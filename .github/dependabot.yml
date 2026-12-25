@@ -36,6 +36,7 @@ updates:
       github-actions:
         update-types: ['minor', 'patch']
     ignore:
-      # v6+ bootstraps pnpm 11 and was red on our pnpm 9 (PR #5). Revisit with the pnpm 10/11 move.
+      # Held at v5 with pnpm 10: v6+ bootstraps a newer pnpm (red in PR #5). It moves with pnpm 12
+      # and a newer Node in one change (CHANGELOG, the 2026-12 refresh, "Not changed").
       - dependency-name: 'pnpm/action-setup'
         versions: ['>= 6']

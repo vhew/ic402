@@ -5,7 +5,7 @@
 - [ICP SDK](https://internetcomputer.org/docs/building-apps/getting-started/install) — `icp` CLI for building and deploying canisters
 - [mops](https://mops.one) — Motoko package manager (like npm for Motoko)
 - [Node.js](https://nodejs.org/) >= 22.22.1
-- [pnpm](https://pnpm.io/) >= 9
+- [pnpm](https://pnpm.io/) >= 10 (it switches itself to the version `package.json` pins)
 - [Foundry](https://book.getfoundry.sh/getting-started/installation) — for Solidity contract development (optional)
 
 ## Setup
@@ -111,6 +111,14 @@ ICP canisters support in-place upgrades with stable memory preservation. If a de
    pnpm install && icp build
    icp canister install example --mode upgrade -e ic --identity <controller>
    ```
+   **Compiler.** If the deployed module was built with moc 2.2.1 or later (the pin in `mops.toml`
+   after 2.30.0) and `<previous-tag>` pins moc 2.2.0 or earlier, build the old source with the
+   compiler the deployed module was built with before `icp build`, for example
+   `mops toolchain use moc 2.3.1` in the checkout (do not commit it). A build from moc 2.2.0 or
+   earlier is refused with `Memory-incompatible program upgrade` (caffeinelabs/motoko#6452). A
+   refused upgrade leaves the canister on the newer module with its state intact; it is not the
+   stuck case of step 4.
+
    icp 1.9.0 and later compare the Candid interface you are installing with the deployed one, and
    stop for confirmation when the change is breaking. A rollback usually is breaking, because it
    removes the methods the newer release added. Read the reported changes, then confirm, or re-run

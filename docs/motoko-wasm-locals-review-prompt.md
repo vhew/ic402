@@ -29,6 +29,10 @@ older local replicas install it — but a current replica (and mainnet) **reject
   locals (non-overlapping live ranges share slots) and typically drops a 2081-local function to
   **< 150**. Requires a **recent binaryen (≥ v130)** — older/bundled `wasm-opt` (e.g. the one in
   some `ic-wasm` builds) fails on `moc`'s 64-bit table with *"Tables may not be 64-bit."*
+  From binaryen **version_132** on, add `--disable-compact-imports`: `--all-features` then includes
+  a compact import-section encoding, used whenever imports share a module name (a canister imports
+  everything from `ic0`). The IC does not turn that proposal on and acceptance can differ between
+  replica versions, so keep the classic encoding.
 
 ## Tasks
 1. **Reproduce / measure.** Build the canister Wasm (`mops`/`moc` or the project's build) and
@@ -49,7 +53,8 @@ older local replicas install it — but a current replica (and mainnet) **reject
      are oversized functions **decomposed** (the limit is *per function*)?
    - **Dependency hygiene:** are crypto/encoding deps vetted to install on a current IC?
 4. **Report + recommend.** For each gap, give the concrete fix, preferring cheapest-first:
-   (a) add a `wasm-opt -O --all-features` build step + pin binaryen ≥ v130; (b) decompose or
+   (a) add a `wasm-opt -O --all-features` build step (plus `--disable-compact-imports` from
+   binaryen version_132 on) + pin binaryen ≥ v130; (b) decompose or
    loop the offending function; (c) only if optimization can't help, vendor a loop-based
    implementation (NIST/RFC test-vector it). Always recommend adding the **CI install gate** so
    the class can't regress.

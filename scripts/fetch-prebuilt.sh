@@ -18,8 +18,8 @@ PROJECT_ROOT="$(cd "$DEPLOY_DIR/.." && pwd)"
 ICP_DIR="$PROJECT_ROOT/.icp"
 
 # --- Version pin (bump when upgrading) ----------------------------------------
-LEDGER_RELEASE="ledger-suite-icrc-2026-02-02"
-EVM_RPC_VERSION="evm_rpc-v2.8.0"
+LEDGER_RELEASE="ledger-suite-icrc-2026-03-09"
+EVM_RPC_VERSION="evm_rpc-v2.9.0"
 
 # --- Pinned integrity checksums -----------------------------------------------
 # Supply-chain defence: every downloaded artifact is verified against a pinned

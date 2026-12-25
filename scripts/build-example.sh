@@ -14,6 +14,7 @@ set -euo pipefail
 # as a portable, replica-free regression gate.
 #
 # Usage:  scripts/build-example.sh [out.wasm]   (default: .icp/example.wasm)
+#         scripts/build-example.sh --self-test  (prove the guardrail still discriminates)
 #         IC402_LOCALS_BUDGET=1900  (override the locals headroom)
 # =============================================================================
 
@@ -26,7 +27,15 @@ cd "$PROJECT_ROOT"
 . "$PROJECT_ROOT/scripts/lib/toolchain-path.sh"
 sanitize_project_path "$PROJECT_ROOT"
 
-OUT="${1:-.icp/example.wasm}"
+SELF_TEST=0
+if [ "${1:-}" = "--self-test" ]; then
+  SELF_TEST=1
+  SELF_TEST_DIR="$(mktemp -d)"
+  trap 'rm -rf "$SELF_TEST_DIR"' EXIT
+  OUT="$SELF_TEST_DIR/example.wasm"
+else
+  OUT="${1:-.icp/example.wasm}"
+fi
 RAW="$(dirname "$OUT")/.example-raw.wasm"
 LOCALS_BUDGET="${IC402_LOCALS_BUDGET:-1900}"
 
@@ -36,8 +45,9 @@ MOC="$(mops toolchain bin moc)"
 mkdir -p "$(dirname "$OUT")"
 
 echo "  moc compile -> $RAW" >&2
-# -E M0145: treat a non-exhaustive `switch` as a hard ERROR, not a warning. moc only WARNS on a
-# missing case (and this build has no -Werror), so a settle-result switch that forgot a variant —
+# -E M0145: treat a non-exhaustive `switch` as a hard ERROR, not a warning. moc 1.x only WARNS on a
+# missing case (moc 2 makes it an error by default; the flag keeps that explicit), so a
+# settle-result switch that forgot a variant —
 # e.g. dropping #settlementPending and reporting a flat "settlement failed" that invites a double-pay
 # — would otherwise ship silently. This makes every PaymentResult (and any other) switch prove it
 # covers all variants at build time. Adding a variant to a matched type now fails CI until handled.
@@ -46,9 +56,47 @@ echo "  moc compile -> $RAW" >&2
 "$MOC" $(mops sources) -E M0145 --public-metadata candid:service example/main.mo -o "$RAW"
 
 echo "  wasm-opt -O -> $OUT" >&2
-"$WASM_OPT" -O --all-features "$RAW" -o "$OUT"
-rm -f "$RAW"
+# --disable-compact-imports: since binaryen version_132, `--all-features` writes the import section
+# in the compact encoding whenever imports share a module name, and a Motoko canister imports
+# everything from `ic0`. The IC does not turn that proposal on. The local replica of 2026-12
+# installed and ran such a module all the same, while wasmtime at its defaults refuses the same
+# file, so acceptance is not something to rely on and can differ between replica versions. The
+# classic encoding is read everywhere, so the build keeps it; check-wasm-locals.js below fails the
+# build if the import section is anything else.
+"$WASM_OPT" -O --all-features --disable-compact-imports "$RAW" -o "$OUT"
+# The self-test below optimizes the raw module a second time; its trap removes the directory.
+[ "$SELF_TEST" = 1 ] || rm -f "$RAW"
 
-# Guardrail: fail loudly if any function still exceeds the locals budget.
+# Guardrail: fail loudly if any function still exceeds the locals budget, or if the import
+# section is not in the classic encoding.
 node scripts/check-wasm-locals.js "$OUT" "$LOCALS_BUDGET"
+
+if [ "$SELF_TEST" = 1 ]; then
+  # The guardrail must refuse what it exists to refuse, on this exact moc and binaryen.
+  # 1. The same module optimized WITHOUT --disable-compact-imports: refused for its imports.
+  BAD="$SELF_TEST_DIR/compact-imports.wasm"
+  "$WASM_OPT" -O --all-features "$RAW" -o "$BAD"
+  if msg="$(node scripts/check-wasm-locals.js "$BAD" "$LOCALS_BUDGET" 2>&1)"; then
+    echo "✗ self-test: a module with compact imports PASSED the check" >&2
+    exit 1
+  fi
+  case "$msg" in
+    *"import section is not in the classic encoding"*) ;;
+    *) echo "✗ self-test: the compact-imports module failed for another reason:" >&2
+       echo "$msg" >&2; exit 1 ;;
+  esac
+  # 2. A budget of 1: refused for its locals, so the check does read the code section.
+  if msg="$(node scripts/check-wasm-locals.js "$OUT" 1 2>&1)"; then
+    echo "✗ self-test: the optimized module PASSED a locals budget of 1" >&2
+    exit 1
+  fi
+  case "$msg" in
+    *"budget 1 -> FAIL"*) ;;
+    *) echo "✗ self-test: the budget-1 run failed for another reason:" >&2
+       echo "$msg" >&2; exit 1 ;;
+  esac
+  echo "✓ self-test passed: the check refuses compact imports and an over-budget function." >&2
+  exit 0
+fi
+
 echo "  build-example: optimized wasm ready at $OUT" >&2

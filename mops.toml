@@ -18,9 +18,19 @@ files = [ "src/ic402/**/*.mo" ]
 
 [dependencies]
 base = "0.16.0"
-ic = "4.2.0"
+# 5.0.0, not 6.0.0. From 6.0.0 every canister that imports mo:ic/Call (ic402 does, in three
+# modules) also imports ic0.cost_http_request_v2, which a replica without that system API refuses
+# to install, and the package's moc floor rises to 2.1.0.
+ic = "5.0.0"
 cbor = "4.1.0"
-sha2 = "0.3.2"
+# 0.3.4, not 0.4.0. 0.4.x is tuned for the 64-bit heap: SHA-256 costs 22% fewer instructions there
+# and 11% more on the 32-bit heap (moc 1.x with --legacy-persistence), and the stable types of
+# Digest and Hasher change. Its own step, with the cost of a settle measured before and after.
+sha2 = "0.3.4"
+# HELD at 8.0.1 (CHANGELOG v2.18.1; re-checked with a scratch consumer on 2026-12-24). 8.0.2 asks
+# for sha2 0.3 under the key `sha2@0`. mops resolves one version per key, so every package in a
+# consumer's build that asks for `sha2@0` moves to 0.3 with it, and ic-certification 1.1.0 then
+# stops compiling (MerkleTree.mo: "field Digest does not exist"). Re-check at each release.
 ecdsa = "8.0.1"
 hmac = "1.1.0"
 chacha = "1.0.1"
@@ -31,5 +41,12 @@ test = "2.1.2"
 sha3 = "0.1.1"
 
 [toolchain]
-moc = "2.1.0"
-wasmtime = "50.0.0"
+# The compiler for ic402's own tests, gates and example build. Consumers compile the library with
+# their own moc. One-way door for anyone who deploys a canister built here: once a canister has
+# been upgraded with a build from moc 2.2.1 or later, it cannot be downgraded to a build from moc
+# 2.2.0 or earlier (caffeinelabs/motoko#6452; CHANGELOG, "a one-way door for deployed canisters").
+moc = "2.3.1"
+# Runs the eight tests marked `// @testmode wasi`. mops fails a test on any byte wasmtime writes to
+# stderr, so a release that deprecates one of the flags mops passes turns every wasi test red:
+# run `mops test` on the new version before moving this pin.
+wasmtime = "52.0.1"

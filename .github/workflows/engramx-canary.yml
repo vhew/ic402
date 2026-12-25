@@ -56,18 +56,18 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22.12.0
+          node-version: 22 # floating, as in ci.yml (was 22.12.0, two years of patches behind)
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
-          mops-version: 3.5.1 # PINNED — see the note on ci.yml's first setup-mops step
+          mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
 
       # Repoint EngramX's ic402 dep from the pinned registry version to this checkout (siblings:
       # ./ic402 and ./engramx). Matches the verified local rehearsal.
       - name: Point EngramX at ic402 HEAD
         run: |
           sed -i 's#^ic402 = .*#ic402 = "../ic402"#' engramx/mops.toml
-          # The override changes the deps hash, so EngramX's committed mops.lock no longer matches
-          # (mops fails the integrity check in CI). Drop it — `mops install` regenerates a fresh lock.
+          # The override changes the deps hash, so EngramX's committed mops.lock no longer matches.
+          # Drop it — `mops install` writes a fresh one.
           rm -f engramx/mops.lock
           echo "override: $(grep '^ic402' engramx/mops.toml)"
 
@@ -83,3 +83,20 @@ jobs:
             echo "moc --check $f"
             "$MOC" --check $(mops sources) "$f"
           done
+
+      # `moc --check` stops before code generation, so a fault that only a full compile shows (a
+      # compiler crash such as caffeinelabs/motoko#6522, fixed after 2.1.0) passes the step above.
+      # ic402's own gates compile with ic402's moc, which can be newer than EngramX's. So compile
+      # ic402's example canister, which uses the library through its public entry point, with
+      # EngramX's compiler too.
+      - name: Compile ic402's example with EngramX's moc
+        run: |
+          MOC="$(cd engramx && mops toolchain bin moc 2>/dev/null || true)"
+          cd ic402
+          mops install --locked --no-toolchain
+          if [ -z "$MOC" ]; then
+            echo "::warning::EngramX pins no moc, so this step used ic402's own moc, which the wasm-locals job already does"
+            MOC="$(mops toolchain bin moc)"
+          fi
+          "$MOC" --version
+          "$MOC" $(mops sources) -E M0145 example/main.mo -o "$RUNNER_TEMP/example-consumer-moc.wasm"

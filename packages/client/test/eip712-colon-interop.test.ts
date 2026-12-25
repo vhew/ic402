@@ -18,7 +18,7 @@ import { concat, encodeAbiParameters, hashTypedData, keccak256, toHex } from 'vi
  *     outright with InvalidStructTypeError.
  *   - viem >= 2.57.17 (wevm/viem#5403) accepts them again and hashes them context-free: it agrees
  *     with ic402 byte-for-byte, including on a types map that also holds the first segment, and on
- *     "EIP712Domain:X" (checked against 2.57.17 and 2.57.19).
+ *     "EIP712Domain:X" (checked against 2.57.17, 2.57.19 and 2.58.15).
  *
  * So this file pins (1) the Motoko golden digest against an INDEPENDENT EIP-712 computation built
  * from keccak + ABI encoding (no struct-name validation involved), with a control proving that

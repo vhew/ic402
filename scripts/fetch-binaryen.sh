@@ -14,7 +14,10 @@ set -euo pipefail
 # All progress/diagnostics go to stderr so stdout is just the path.
 # =============================================================================
 
-BINARYEN_VERSION="version_130"
+# From version_132 on, `--all-features` includes the compact-imports encoding, which the IC does
+# not turn on: scripts/build-example.sh passes `--disable-compact-imports` and says why. The two
+# move together (version_130 does not know the flag).
+BINARYEN_VERSION="version_134.a"
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLS_DIR="$PROJECT_ROOT/.icp/tools"
 DEST="$TOOLS_DIR/binaryen-$BINARYEN_VERSION"
@@ -23,8 +26,10 @@ WASM_OPT="$DEST/bin/wasm-opt"
 # Pinned SHA-256 per release asset (supply-chain defence; keep in sync with the version).
 pinned_sha() {
   case "$1" in
-    "binaryen-$BINARYEN_VERSION-arm64-macos.tar.gz")  echo "79d3ab9f417d9e215f15f598f523d001a7d9ac1e59367e5c869fbdabd1cba72e" ;;
-    "binaryen-$BINARYEN_VERSION-x86_64-linux.tar.gz") echo "0a18362361ad05465118cd8eeb72edaeec89de6894bc283576ef4e07aa3babcc" ;;
+    "binaryen-$BINARYEN_VERSION-arm64-macos.tar.gz")   echo "59b85a599916ea2956cf2cd83d7daf26911b3aa695c2102bb1daf39b818d732c" ;;
+    "binaryen-$BINARYEN_VERSION-x86_64-macos.tar.gz")  echo "d79456af91d338282f04bce729445c84da569442b91fb1f0eab2c94175ed99ac" ;;
+    "binaryen-$BINARYEN_VERSION-x86_64-linux.tar.gz")  echo "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd" ;;
+    "binaryen-$BINARYEN_VERSION-aarch64-linux.tar.gz") echo "9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df" ;;
     *) return 1 ;;
   esac
 }
