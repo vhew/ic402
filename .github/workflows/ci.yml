@@ -55,6 +55,9 @@ jobs:
       # release job would resolve afresh. With --locked that is a failure. Same in the jobs below.
       - run: mops install --locked
       - run: mops test
+      # The publish path (file selection, docs archive) otherwise first runs in the release job,
+      # after both npm packages are out. --dry-run does the local steps and contacts no registry.
+      - run: mops publish --dry-run --no-bench --no-test
 
   # Guard the library's stable types: a breaking change to any Stable*State (which would brick a
   # consumer's upgrade) fails here unless STABLE_SCHEMA_VERSION is bumped + the baseline advanced.

@@ -28,6 +28,10 @@ This is almost every release. The `stable-compat` CI job passes on its own, so t
 extra to do for the stable contract.
 
 1. **Land your changes** on `master` and confirm **CI is green** on the commit you're about to tag.
+   - **Re-check the held dependencies.** `mops outdated --major` lists what `mops outdated` hides
+     (a new major, or a new 0.x minor). The pins in `mops.toml` say why each one stops where it
+     does: `ecdsa` 8.0.1, `ic` 5.0.0, `sha2` 0.3.4. Before moving one, build a scratch consumer
+     with `ic402`, `ic-certification` and no root pins, and `moc --check` it.
 2. **Bump the version:**
    ```bash
    ./scripts/version.sh 2.2.5          # or: patch | minor | major  (also: pnpm version:bump 2.2.5)

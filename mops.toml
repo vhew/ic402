@@ -43,8 +43,8 @@ sha3 = "0.1.1"
 [toolchain]
 # The compiler for ic402's own tests, gates and example build. Consumers compile the library with
 # their own moc. One-way door for anyone who deploys a canister built here: once a canister has
-# been upgraded with a build from moc 2.2.1 or later, upgrading it to a build from moc 2.2.0 or
-# earlier is refused (CHANGELOG, "moc 2.3.1").
+# been upgraded with a build from moc 2.2.1 or later, it cannot be downgraded to a build from moc
+# 2.2.0 or earlier (caffeinelabs/motoko#6452; CHANGELOG, "a one-way door for deployed canisters").
 moc = "2.3.1"
 # Runs the eight tests marked `// @testmode wasi`. mops fails a test on any byte wasmtime writes to
 # stderr, so a release that deprecates one of the flags mops passes turns every wasi test red:
