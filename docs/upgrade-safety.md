@@ -109,8 +109,10 @@ stableRefundOwed := gate.refundOwedToStable();
 ```
 
 Adding this variable to an existing persistent actor is upgrade-compatible (checked with
-`moc --stable-compatible` against the 2.17.7 example). If you do not persist it, the count restarts at
-0 after an upgrade and those records become GC-eligible again — the behaviour before 2.18.0. The
+`moc --stable-compatible` against the 2.17.7 example). **Persisting it is required** (since 2.22.0): if you
+do not, an upgrade drops the entries, `recoverEscrow` then tells those payers that nothing is owed, the
+session records are deleted a day later, and only you can return the money, by hand
+([runbook §3](recovery-runbook.md)). The
 `Ic402.RefundOwed` record's shape is part of the stable contract from 2.18.0 on (the stable-compat
 gate covers it). Not retroactive: a refund that failed before the canister ran 2.18.0 is not tracked.
 
@@ -138,30 +140,58 @@ since the state you are bringing back, and settle or remove those records before
 Going back to an earlier release by a normal upgrade keeps the current state, but the earlier code does
 not know what a later one stored for it to act on: drain first, as below.
 
-## Transient in-flight state — drain before upgrading
+## Before every upgrade: pause, wait, upgrade
 
-Not all ic402 state is in the four stable snapshots. Some short-lived, in-flight recovery state is
-deliberately **transient** (in-heap, not serialized in `toStable`), so it does **not** survive an
-upgrade — the same way a `transient` field would be wiped. This keeps it out of the stable contract
-(no `STABLE_SCHEMA_VERSION` bump), at the cost of being lost if you upgrade while it is non-empty.
+Some short-lived recovery state is deliberately **transient** (in the heap, not in `toStable`), so an
+upgrade wipes it. That keeps it out of the stable contract, and it means an upgrade at the wrong
+moment loses track of money that is moving: the EVM deposits still waiting for confirmation
+(`listPendingEvmDeposits`), the transactions a session close is waiting on, and the payments that were
+sent but got no receipt (`unconfirmedCharges`).
 
-The one that holds **funds** is the **inbound EVM deposit tracker** (`pendingEvmDeposits`): a session
-deposit that was broadcast but not confirmed within `openSession`'s poll budget is tracked so it can
-be reconciled (refunded) if it later mines. Upgrading while an entry is pending drops it from the
-tracker — the payer's deposit would then need manual recovery via the tx hash in the
-`#settlementPending` error.
+Since 2.34.0 one switch stops new money from moving, on both rails. Pause the gateway, and the
+registry if you use one; the example's controller-only `pauseMoney(on)` does both.
 
-To avoid that, the library exposes a **drain protocol** (controller-gated at the consumer). Before an
-upgrade:
+1. **Pause:** `gate.pauseMoney(true)` and `registry.pauseMoney(true)`. New charges, session opens,
+   closes, escrow recoveries and job payouts are refused before anything is sent, with a text that
+   says to retry the same payment shortly. The expiry sweeps skip their work. What was already running
+   finishes. (`setEvmDrainMode(true)`, from before 2.34.0, only refuses new EVM session deposits.)
+2. **Wait until nothing is moving:** poll `gate.moneyMovesInFlight()` and
+   `registry.moneyMovesInFlight()` until both are **0** (the example's `moneyInFlight()` shows both and
+   the count of step 3). An EVM payment can take a minute or more.
+3. **Resolve pending EVM deposits:** `reconcileEvmDeposit(txHash)` for each entry of
+   `listPendingEvmDeposits()` until `pendingEvmDepositCount()` is **0**. This works while paused.
+4. **Look at what is unfinished:** `gate.unfinishedSessions()` lists every session that is closing or
+   still owes its payer, with the transaction it waits on. Run `reconcileSession` on the EVM ones that
+   name a transaction. An ICP session in `#closing` survives an upgrade: leave it, or reconcile it.
+   **Do not force it** ([runbook §5](recovery-runbook.md)). Then **save the output** of
+   `unfinishedSessions()` and `unconfirmedCharges()` off chain: an upgrade forgets the transaction
+   hashes, and you may need them afterwards.
+5. **Upgrade.** The pause is transient, so the canister starts unpaused. If you call the upgrade off,
+   `pauseMoney(false)`.
 
-1. `setEvmDrainMode(true)` — new inbound EVM session opens are rejected (before any funds move).
-2. Poll `pendingEvmDepositCount()`; `reconcileEvmDeposit(txHash)` each straggler (refund-on-confirm)
-   until the count reaches **0**. `listPendingEvmDeposits()` enumerates them.
-3. Upgrade the canister.
-4. `setEvmDrainMode(false)` — resume (drain mode is itself transient, so it also auto-resets to
-   `false` on upgrade).
+The canister cannot see an upgrade coming (the IC gives no signal), so this is a procedure you run, not
+something it does for you.
 
-The canister cannot detect an imminent upgrade on its own (the IC does not signal it), so this is a
-controller-run procedure, not automatic. The parked EVM **close** txs (`closeParkedTxs`) are transient
-for the same reason; a session parked mid-close across an upgrade falls under the B1 fresh-deploy
-waiver and is recovered with `forceResolveSession` + `sweepEvm`.
+## Settings that an upgrade resets, and those it keeps
+
+| | After an upgrade |
+|---|---|
+| **Set in code at every start.** On `Gateway`: `setEvmChains`, `setEvmDerivationPath`, `setEvmPoolCap`, `setEvmSplitCeiling`, `setEvmSessionLimits`, `setEvmDrainMode`, `pauseMoney`, `setIcpOverHttp`, `setLedgerDedup`, `setSignedVoucherFallback`, `setRequireCallerBoundSessions`, `setReadWaits`, `setSignatureCheckRate`, `setAdmitRate`, `setFreezingReserve`, `setSessionExpiryIntervalSeconds`. On `ServiceRegistry`: `setEvmTransfer`, `setEvmConfirm`, `setEvmBuyerConfirm`, `pauseMoney`, the expiry intervals. **All timers:** `startTimers` on the gateway, the content store **and the registry** | Back to the default. Call them in the actor body, which runs again on every upgrade. A change made at runtime is lost unless you keep it in your own stable variable |
+| **Spending policy** (`setPolicy`, global and per caller) | **Kept**, in the gateway snapshot. A `setPolicy` in the actor body that runs *before* `loadStable`, as in the example, only sets the policy of a first install: after an upgrade the stored one wins, so a tighter limit you ship in code does **not** take effect. Change the policy of a running canister with a controller-only call to `setPolicy` |
+
+## Going back to an earlier release
+
+A normal upgrade to an earlier ic402 keeps the current state, and the earlier code reads it: the stable
+schema has been version 1 throughout. But it does not know what later code relied on. Run the procedure
+above first, and do not go below the floor of anything you use:
+
+| If the canister has … | do not go back below | because the earlier code |
+|---|---|---|
+| closed ICP sessions that still owe their payer (`sessionCounts().refundOwed` > 0) | 2.22.0 | does not limit a recovery to what is owed; before 2.18.0 it drops the records |
+| buyer-confirmed jobs whose result is delivered | 2.22.0 | refunds the buyer at the job's expiry, although the dispute window is still running and the operator is due |
+| an EVM close or job payout that was refused for lack of gas and is parked under its transaction | 2.25.0 | can send it again while the first one can still land |
+| had a snapshot loaded in the last 30 days | 2.33.0 | does not notice it, and pays again what it already paid |
+| buyer-confirmed jobs paid from an EVM address (`setEvmBuyerConfirm`) | 2.34.0 | refuses the wallet signature those buyers dispute with |
+
+No release is a safe place to go back to from a security fix: check
+[`SECURITY.md`](../SECURITY.md) for the oldest version without a known problem.

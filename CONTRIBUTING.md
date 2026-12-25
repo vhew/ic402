@@ -105,7 +105,11 @@ full runbook (bump, the stable-schema gate, tag, publish to mops + npm) is in
 ICP canisters support in-place upgrades with stable memory preservation. If a deployment introduces a regression, run each step as the canister's controller, named with `--identity`. icp's default identity is machine-wide, so another project on the same machine may have changed it.
 
 1. **Check canister status:** `icp canister status example -e ic --identity <controller>`
-2. **Redeploy the previous version:**
+2. **Check how far back you may go:** the example's own stable variables changed in 2.26.0, so an
+   upgrade from 2.26.0 or later to an earlier tag is refused (the canister keeps running the newer
+   build, with its state). [`docs/upgrade-safety.md`](docs/upgrade-safety.md), "Going back to an earlier
+   release", lists what an earlier release would get wrong. When neither fits, fix forward.
+3. **Redeploy the previous version:**
    ```bash
    git checkout <previous-tag>
    pnpm install && icp build
@@ -117,14 +121,14 @@ ICP canisters support in-place upgrades with stable memory preservation. If a de
    `mops toolchain use moc 2.3.1` in the checkout (do not commit it). A build from moc 2.2.0 or
    earlier is refused with `Memory-incompatible program upgrade` (caffeinelabs/motoko#6452). A
    refused upgrade leaves the canister on the newer module with its state intact; it is not the
-   stuck case of step 4.
+   stuck case of step 5.
 
    icp 1.9.0 and later compare the Candid interface you are installing with the deployed one, and
    stop for confirmation when the change is breaking. A rollback usually is breaking, because it
    removes the methods the newer release added. Read the reported changes, then confirm, or re-run
    with `--yes`, which skips that check.
-3. **Verify:** call `getAgentCard()` or hit the HTTP endpoint to confirm rollback.
-4. **If the canister is stuck (trap loop):** use the recovery controller to reinstall:
+4. **Verify:** call `getAgentCard()` or hit the HTTP endpoint to confirm rollback.
+5. **If the canister is stuck (trap loop):** use the recovery controller to reinstall:
    ```bash
    icp canister install example --mode reinstall -e ic --identity <recovery-controller>  # WARNING: clears stable memory
    ```

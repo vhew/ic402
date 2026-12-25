@@ -226,10 +226,15 @@ The replica-backed suites return early (green) when their fixture isn't reachabl
 | `consumeVoucherFromAtLeast(msg.caller, voucher, minDelta)` | `consumeVoucherFrom` with the per‑call price enforced: a voucher raising `cumulativeAmount` by less than `minDelta` is refused (`#policyDenied`) and consumes nothing |
 | `consumeVoucher(voucher)` | Verify + consume session voucher (deprecated: prefer `consumeVoucherFrom(msg.caller, voucher)`; refuses every voucher once `setSignedVoucherFallback(false)`) |
 | `closeSession(caller, id)` | Settle consumed, refund remainder |
-| `setPolicy(caller?, policy)` | Set spending policy |
+| `setPolicy(caller?, policy)` | Set spending policy. It is **kept across upgrades**: a call before `loadStable` in the actor body only sets the policy of a first install. Restrict to controllers |
+| `cyclesBelowFloor()` / `evmPaymentBelowFloor(…)` | Whether the canister's cycles are too low to take a payment. **You must check them** before each paid route: no library method does ([security model](docs/security-model.md), checklist row 5) |
+| `pauseMoney(on)` / `moneyMovesInFlight()` | 2.34.0, operator: refuse every new charge, session open, close and recovery before an upgrade, and see when the running ones have finished. Transient. `ServiceRegistry` has its own pair ([upgrade guide](docs/upgrade-safety.md)). Restrict to controllers |
+| `unconfirmedCharges()` / `unfinishedSessions()` | 2.34.0, operator: EVM payments that were sent but got no receipt, and sessions that are closing or still owe their payer, each with its transaction. The transaction hashes do not survive an upgrade |
+| `settledReceipt(signature)` | 2.34.0: the receipt of a payment this canister already settled, when the same payment comes again with the server nonce it settled under. Deliver again what it bought, for the same resource only ([why](docs/x402-compliance.md)) |
+| `sweepIcp(ledger, from, to, amount)` | 2.34.0, operator: an ICRC-1 transfer from the canister's account or a session's escrow, for the recovery steps done by hand ([runbook](docs/recovery-runbook.md)). Restrict to controllers |
 | `setEvmChains(chains)` / `getEvmChains()` | Swap the accepted EVM chain/token set at runtime (e.g. Base Sepolia ↔ Base mainnet) — no redeploy; open sessions drain on their original chains. Transient: persist your choice consumer-side and re-apply after upgrade |
 | `getGlobalPolicy()` | Read back the live global spending policy (example exposes it as the `getPolicyConfig` query) |
-| `issueGrant(...)` / `verifyGrant(caller, grant)` | HMAC access grants (non-transferable — `caller` must equal `grant.grantee`). No grant verifies until `initHmacSeed` has run |
+| `issueGrant(...)` / `verifyGrant(caller, grant)` | HMAC access grants (non-transferable — `caller` must equal `grant.grantee`). No grant verifies until `initHmacSeed` has run, and `issueGrant` traps until then or for a content id with a `|` in it: check `grantsReady()` and the id **before** you settle, or the payer is charged and gets a trap |
 | `startTimers<system>()` | Start background timers (session expiry is **self-arming**: it runs only while a session is not yet `#closed` and disarms itself, so an idle canister burns no per-tick cycles — see [costs §5](docs/costs-and-rails.md#5-fixed-idle-cost-recurring-timers)) |
 | `startTimersWith<system>({ hourlyGc })` | 2.19.0: `startTimers` with the hourly policy/grant clean-up optional. With `hourlyGc = false` the host **must** call `runMaintenance()` at least daily |
 | `runMaintenance()` | 2.19.0: the hourly clean-up, run by the host — synchronous, at most 10,000 removals per map per call, `more = true` to call again |
@@ -273,7 +278,11 @@ The replica-backed suites return early (green) when their fixture isn't reachabl
 | `disputeJob(buyer, jobId, reason)` | Buyer disputes |
 | `resolveDispute(jobId, refundBuyer)` | Admin: settle to operator or refund buyer (gate access). Also retries a job left `#Verified` by a failed operator payment (2.17.6) |
 | `expireJobs()` | Timer: refund stale/disputed jobs. 2.22.0: also pays the operator for a `#BuyerConfirm` job whose dispute window (> 0) has passed with no dispute, and settles a `#Verified` job an earlier settle left; a definite failure is retried at every tick 5 times, then at most once an hour, and a reverted transfer is never re-sent automatically |
-| `armExpiryTimer<system>()` | Call on the job-creating path (the example calls it just **before** `settle`, keeping it out of the money-moved ⇒ job-exists window) so expiry starts at the 60s cadence instead of waiting for the hourly idle poll — `createJobFromReceipt` is sync and cannot arm it itself |
+| `startTimers<system>()` | **Required at init.** Arms the sweep that refunds expired jobs and pays operators whose dispute window has passed. Timers do not survive an upgrade and nothing else arms this one until the next sale, so without it jobs open across an upgrade can wait for ever |
+| `pauseMoney(on)` / `moneyMovesInFlight()` | 2.34.0, operator: as on the Gateway, for job payouts and refunds. Restrict to controllers |
+| `setEvmBuyerConfirm(on)` | 2.34.0, default off: sell `#BuyerConfirm` services to EVM payers. Turn it on only if you expose the three methods below. Transient: set it at init |
+| `disputeJobEvm` / `confirmJobEvm` / `getJobResultEvm(jobId, …signature)` | A buyer who paid from an EVM address disputes, confirms or reads its job with a signature of that wallet: EIP-712 typed data (`buyerActionDigest`, 2.34.0) or the older message. Check `gate.admitSignatureCheck()` first in an update call |
+| `armExpiryTimer<system>()` | Not a substitute for `startTimers`. Call on the job-creating path (the example calls it just **before** `settle`, keeping it out of the money-moved ⇒ job-exists window) so expiry starts at the 60s cadence instead of waiting for the hourly idle poll — `createJobFromReceipt` is sync and cannot arm it itself |
 | `expiryTimerArmed()` / `expiryTimerActive()` | Whether the job sweep is armed at all / at its working cadence |
 | `setExpiryIntervalSeconds<system>(n)` / `setExpiryIdlePollSeconds<system>(n)` | Working cadence (default 60s) and idle cadence (default 3600s; `0` disarms when there are no unfinished jobs — only if every call site arms it) |
 | `toStable()` / `loadStable(data)` | Upgrade persistence |
@@ -281,6 +290,14 @@ The replica-backed suites return early (green) when their fixture isn't reachabl
 Funds are custodied at the platform recipient account; the registry pays the operator and refunds the buyer from there.
 
 **`recipient` must be the canister's own account.** Construct the registry with the same `recipient` your Gateway settles into, with `owner = Principal.fromActor(self)`, as the example does. The registry sends ICP payouts and refunds from (canister, `recipient.subaccount`) and never reads `owner`, so nothing catches a wrong one. With another owner (a treasury, say), job payments land at the treasury while payouts draw on the canister's own account: if that is empty, every payout and refund fails with `InsufficientFunds` and the job sweep keeps retrying it; if it holds other funds, those pay for the jobs.
+
+**Wire the registry in the actor body**, after `loadStable`:
+
+```motoko
+registry.setEvmTransfer(gate.sendErc20TransferConfirmed); // only if you sell jobs on EVM
+registry.setEvmConfirm(gate.confirmEvmTransaction);
+registry.startTimers<system>();
+```
 
 **EVM-paid jobs need `setEvmTransfer`, `setEvmConfirm` and `setOperatorEvmPayout` wired.** A job goes on the EVM rail whenever its receipt's network is `eip155:…`. Without the transfer hook, its refund and its operator payout fail as `#unavailable` and are retried hourly: neither moves until the hook is wired (an upgrade) or a controller refunds the buyer by hand ([recovery runbook §6](docs/recovery-runbook.md)). Without an operator payout address the operator cannot be paid on-chain, and without the confirm hook `reconcileJob` cannot check a parked transfer. A registry without them is ICP-only: offer ICP requirements for jobs, and refuse a payment whose `network` starts with `eip155:` before settling.
 

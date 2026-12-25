@@ -194,7 +194,7 @@ Two practical notes:
 
 | Doc | Read it when |
 |-----|--------------|
-| [`security-model.md`](security-model.md) | **Before mainnet.** The library is not secure-by-default — four access-control checks live only in `example/main.mo`, and the controller key is the whole trust root. |
+| [`security-model.md`](security-model.md) | **Before mainnet.** The library is not secure-by-default — six checks live only in `example/main.mo`, and the controller key is the whole trust root. |
 | [`costs-and-rails.md`](costs-and-rails.md) | Choosing ICP vs EVM vs sessions per payment size; the cycle buffer an operator must hold. |
 | [`x402-compliance.md`](x402-compliance.md) | x402 v2 conformance of the EVM rail; the facilitator library functions, for a trusted caller, and `/discovery/resources`. |
 | [`upgrade-safety.md`](upgrade-safety.md) | Upgrading a live canister that embeds ic402's stable state (and holds funds). |
