@@ -115,7 +115,7 @@ func failedAtUnconfiguredToken(r : { #ok : Types.SessionState; #err : Types.Paym
 };
 
 // Distinct callers per open (defensive vs the per-caller open lock).
-let c1 = Principal.fromText("2vxsx-fae");
+let c1 = Principal.fromText("rrkah-fqaaa-aaaaa-aaaaq-cai");
 let c2 = Principal.fromText("aaaaa-aa");
 
 await suite("Sessions.setEvmChains reaches the session-open chain lookup", func() : async () {

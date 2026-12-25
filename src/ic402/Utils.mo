@@ -175,6 +175,9 @@ module {
   /// Handles both "field":123 and "field":"123" (quoted number string).
   /// The FIRST `"field"` followed by `:` wins (0 if its value has no leading digits); JSON
   /// whitespace may surround the colon, as in extractJsonField.
+  /// A value past uint256 reads as exactly 2^256, which no uint256 check accepts: reading more
+  /// digits costs time and memory with the square of their number. So does a fraction or an
+  /// exponent (JavaScript prints 10^21 as `1e+21`): it must not read as the digits before it.
   public func extractJsonNatField(json : Text, field : Text) : Nat {
     let chars = Iter.toArray(json.chars());
     let key = Iter.toArray(("\"" # field # "\"").chars());
@@ -190,11 +193,17 @@ module {
             var pos = start;
             while (pos < len and (isJsonWs(chars[pos]) or chars[pos] == '\"')) { pos += 1 };
             // Parse digits
+            let outOfRange : Nat = 2 ** 256;
+            let first = pos;
             var result : Nat = 0;
             while (pos < len) {
-              let d = Nat32.toNat(Char.toNat32(chars[pos]));
-              if (d >= 48 and d <= 57) { result := result * 10 + (d - 48); pos += 1 }
-              else { return result };
+              let c = chars[pos];
+              let d = Nat32.toNat(Char.toNat32(c));
+              if (d >= 48 and d <= 57) {
+                result := result * 10 + (d - 48);
+                if (result >= outOfRange) { return outOfRange };
+                pos += 1;
+              } else if (pos > first and (c == '.' or c == 'e' or c == 'E')) { return outOfRange } else { return result };
             };
             return result;
           };
@@ -204,6 +213,57 @@ module {
       i += 1;
     };
     0;
+  };
+
+  /// The raw text of member `key` of the JSON object `json`, when that member is itself an object.
+  /// For text in which one part is written by someone else: unlike extractJsonField, only a member
+  /// of `json` itself counts, never a key nested inside another member's value. Null when `json` is
+  /// not one complete object, when the member is missing, repeated or not an object, or when any
+  /// key of `json` is written with an escape (`\u0070` for `p` could hide a repeated key).
+  public func jsonObjectMember(json : Text, key : Text) : ?Text {
+    let chars = Iter.toArray(json.chars());
+    let len = chars.size();
+    var i = skipJsonWs(chars, 0);
+    if (i >= len or chars[i] != '{') return null;
+    let quotedKey = Iter.toArray(("\"" # key # "\"").chars());
+    var depth : Nat = 0;
+    var start : ?Nat = null; // where the member's `{` is
+    var end : Nat = 0; // just past its `}`
+    while (i < len) {
+      let c = chars[i];
+      if (c == '\"') {
+        // A string: skip it whole, so its content is never read as structure.
+        let open = i;
+        var escaped = false;
+        i += 1;
+        while (i < len and chars[i] != '\"') {
+          if (chars[i] == '\\') { escaped := true; i += 1 };
+          i += 1;
+        };
+        let afterString = skipJsonWs(chars, i + 1);
+        if (depth == 1 and afterString < len and chars[afterString] == ':') {
+          if (escaped) return null;
+          switch (keyColonEnd(chars, quotedKey, open)) {
+            case (?afterColon) {
+              let v = skipJsonWs(chars, afterColon);
+              if (start != null or v >= len or chars[v] != '{') return null;
+              start := ?v;
+            };
+            case (null) {};
+          };
+        };
+      } else if (c == '{' or c == '[') { depth += 1 } else if (c == '}' or c == ']') {
+        depth -= 1; // never below 0: the scan starts at a `{` and stops at depth 0
+        if (depth == 1 and start != null and end == 0) { end := i + 1 };
+        if (depth == 0) {
+          if (skipJsonWs(chars, i + 1) < len) return null;
+          let ?from = start else return null;
+          return ?Text.fromIter(Array.subArray(chars, from, end - from : Nat).values());
+        };
+      };
+      i += 1;
+    };
+    null;
   };
 
   // ── Base64 ──
@@ -295,10 +355,12 @@ module {
   };
 
   /// Extract the chain ID from a CAIP-2 EVM network string (e.g., "eip155:8453" -> ?8453).
+  /// Null above 20 digits, the most a 64-bit id has: the caller writes this text, and a longer
+  /// number costs time and memory with the square of its length.
   public func extractChainId(network : Text) : ?Nat {
     let parts = Text.split(network, #char ':');
     let arr = Iter.toArray(parts);
-    if (arr.size() != 2) return null;
+    if (arr.size() != 2 or arr[1].size() > 20) return null;
     // Simple decimal parse
     var result : Nat = 0;
     for (c in arr[1].chars()) {

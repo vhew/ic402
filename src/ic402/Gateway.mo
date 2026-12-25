@@ -18,7 +18,6 @@ import Timer "mo:base/Timer";
 import Error "mo:base/Error";
 import Blob "mo:base/Blob";
 import Array "mo:base/Array";
-import SHA256 "mo:sha2/Sha256";
 import Utils "Utils";
 import LedgerReads "LedgerReads";
 import EvmAddress "EvmAddress";
@@ -175,19 +174,8 @@ module {
     #ok;
   };
 
-  /// 2.22.0 (E9): the policy principal of an EVM payer: the first 29 bytes of
-  /// SHA-256("evm:" # address), where the address is the canonical lower-case 0x form of the
-  /// 20 decoded bytes. Before 2.22.0 the raw `authorization.from` text was hashed, so each
-  /// hex-case spelling of one address got its own daily/rate buckets and escaped a blocklist
-  /// entry made from another spelling. For a lower-case 0x address the result is unchanged, so
-  /// existing buckets and blocklist entries made from lower-case addresses keep working.
-  /// A `from` that is not 20 bytes of hex is hashed as given (its signature cannot verify).
-  public func evmPolicyPrincipal(from : Text) : Principal {
-    let bytes = EvmUtils.hexToBytes(from);
-    let canonical = if (bytes.size() == 20) { EvmUtils.bytesToHex(bytes) } else { from };
-    let hash = Blob.toArray(SHA256.fromArray(#sha256, Blob.toArray(Text.encodeUtf8("evm:" # canonical))));
-    Principal.fromBlob(Blob.fromArray(Array.subArray(hash, 0, 29)));
-  };
+  /// The policy principal of an EVM payer (Policy.evmPolicyPrincipal, which EVM session opens use too).
+  public func evmPolicyPrincipal(from : Text) : Principal { Policy.evmPolicyPrincipal(from) };
 
   /// 2.22.0: who pays a charge, compared between two settles of one server nonce: the ICP
   /// `sender` text as given, or the EVM authorization's `from` as its decoded bytes (so 0x, 0X,
@@ -396,10 +384,10 @@ module {
       case (#ok) {};
     };
 
-    // SEC-1: a GLOBAL (caller-agnostic) admission gate for the UNAUTHENTICATED facilitator update
-    // endpoints (POST /verify, /settle). The per-caller policy rate limit is bypassable — an
-    // attacker varies the EVM `from`/derived principal to mint fresh buckets — so this is keyed on
-    // NOTHING: one shared token bucket caps the TOTAL facilitator-update rate, plus a cycle floor
+    // SEC-1: a GLOBAL (caller-agnostic) admission gate for the UNAUTHENTICATED payment paths (paid
+    // HTTP routes, EVM settle and session open). The per-caller policy rate limit is bypassable —
+    // an attacker varies the EVM `from`/derived principal to mint fresh buckets — so this is keyed
+    // on NOTHING: one shared token bucket caps the TOTAL signature-check rate, plus a cycle floor
     // so the canister stops doing attacker-triggerable ecrecover/RPC/sign work well before it can
     // be drained toward the freezing threshold. Transient (resets full on upgrade).
     let FACILITATOR_MIN_CYCLES : Nat = 500_000_000_000; // refuse facilitator work below ~500B
@@ -434,6 +422,10 @@ module {
     ///   forgeries drains up to about perMinute x 1,440 x 0.1B cycles a day until the cycle floor
     ///   stops payments: about 17T a day at 120 a minute, about 4T at 30. (0.24B in 2.28, about
     ///   0.4B before.)
+    /// - It bounds signature checks only. The payment header is parsed before the token is taken,
+    ///   so a flood above the rate still costs that: ~22M instructions a message, up to about 190M
+    ///   (estimated) for a header at HttpHandler.MAX_PAYMENT_HEADER_CHARS. Only the cycle floor
+    ///   stops it, so do not size a cycle buffer from the figures above alone.
     /// - A lower rate also limits honest EVM payers to that rate, and it bounds the rate of the
     ///   drain, not a daily total.
     /// `burst` is 1 to 10,000 and `perMinute` 1 to 60,000. The time before the change is credited
@@ -846,6 +838,16 @@ module {
       null;
     };
 
+    // What the EVM sender remembers of this payment's authorization (AuthorizationGuard.lookup), or
+    // null, also for an ICP payment. A map read, made before anything of the payment is verified.
+    func rememberedAuthorization(signature : Types.PaymentSignature) : ?EvmSender.RememberedAuthorization {
+      if (not isEvmNetwork(signature.network)) { return null };
+      do ? {
+        let chain = findEvmChain(extractChainId(signature.network)!)!;
+        let nowSeconds = Int.abs(Time.now() / 1_000_000_000);
+        evmSenderInst!.broadcastAuthorizations.lookup(chain.chainId, resolveEvmAsset(chain, signature.asset), signature.authorization!, nowSeconds)!;
+      };
+    };
 
     /// Resolve the EVM recipient: prefer self-derived address, fall back to config.
     func evmRecipientFor(chain : Types.EvmChainConfig) : Text {
@@ -957,7 +959,8 @@ module {
       };
     };
 
-    /// x402 v2 `GET /supported` body: the (x402Version, scheme, network) kinds this facilitator
+    /// x402 v2 `GET /supported` body, for a canister that serves the facilitator API to its own
+    /// resource servers (see verifyPayment): the (x402Version, scheme, network) kinds this facilitator
     /// can settle, plus the on-chain signer(s). Only the STANDARD EVM (`eip155:*`, `exact`) kinds
     /// are advertised — the ICP rail is non-standard and intentionally omitted so a strict v2
     /// client/facilitator sees only what it can interoperate with. `signers` maps the CAIP-2 EVM
@@ -985,6 +988,16 @@ module {
     /// the v2 verify verdict {isValid, invalidReason?, payer?}. EVM-only — the ICP rail is
     /// non-standard and not exposed as a facilitator scheme. `asset` is the requirement's
     /// token (EIP-712 verifyingContract); name/version come from the per-chain config.
+    /// `payTo` must be this canister's own derived EVM address, the only recipient `settle` accepts
+    /// ("invalid_exact_evm_payload_recipient_mismatch"; "evm_address_not_derived" before it is
+    /// derived). So it is for `settle` only and refuses a referral split: check a payment to one
+    /// with precheckEvmPayment(..., ?split), then settleToSplit. Valid does not mean
+    /// settled: `settle` also applies policy, the payer guards and a simulation, so deliver only on
+    /// its receipt.
+    ///
+    /// TRUSTED CALLER ONLY: `expectedAmount`, `payTo` and `asset` must come from the resource
+    /// server that sells the resource, never from the payer, and a `/verify` or `/settle` route
+    /// must authenticate that server (see HttpHandler.parseFacilitatorRequest).
     public func verifyPayment(signature : Types.PaymentSignature, expectedAmount : Nat, payTo : Text, asset : Text) : {
       isValid : Bool;
       invalidReason : ?Text;
@@ -993,6 +1006,15 @@ module {
       let c = switch (evmPaymentChecks(signature, expectedAmount, payTo, asset, false)) {
         case (#ok(c)) { c };
         case (#err(e)) { return { isValid = false; invalidReason = ?e.reason; payer = e.payer } };
+      };
+      // The checks above compare `to` with the caller's payTo; settle pays only this canister.
+      switch (evmRecipient) {
+        case (null) { return { isValid = false; invalidReason = ?"evm_address_not_derived"; payer = ?c.authz.from } };
+        case (?addr) {
+          if (not EvmUtils.addressesEqual(c.authz.to, addr)) {
+            return { isValid = false; invalidReason = ?"invalid_exact_evm_payload_recipient_mismatch"; payer = ?c.authz.from };
+          };
+        };
       };
       // SEC-0: the global bucket meters the signature check below (~14M instructions since
       // 2.29.0; 180M before 2.28.0), shared with settle and openSession. 2.26.0: taken only after every cheap check
@@ -1018,8 +1040,9 @@ module {
     // The checks verifyPayment makes before the signature, as reasons in its vocabulary: network,
     // fields that fit uint256, validity window (validAfter, and EvmSender.MIN_VALIDITY_SECONDS left),
     // recipient == payTo, value == expectedAmount, a configured chain and asset. Pure.
-    // `held`: the payment's server nonce is already locked, so (as in settleCore) the validity
-    // window, which depends on the time, is skipped: it may be the same payment re-sent.
+    // `held`: the payment's server nonce is already locked, or its authorization was already
+    // broadcast, so (as in settleCore) the validity window, which depends on the time, is skipped:
+    // it may be the same payment re-sent.
     func evmPaymentChecks(signature : Types.PaymentSignature, expectedAmount : Nat, payTo : Text, asset : Text, held : Bool) : {
       #ok : { authz : Types.Eip3009Authorization; chainId : Nat; tokenName : ?Text; tokenVersion : ?Text };
       #err : { reason : Text; payer : ?Text };
@@ -1086,7 +1109,8 @@ module {
     /// #err("unsupported_scheme") to anything else. A filter only: `inspect` runs on one replica
     /// and never for calls from other canisters, so `settle` checks everything again. As settle, it
     /// skips the validity window and the split ceiling for a payment whose server nonce is already
-    /// locked (the same payment re-sent). #err carries verifyPayment's invalidReason vocabulary.
+    /// locked (the same payment re-sent), and the window for one whose authorization this canister
+    /// already broadcast. #err carries verifyPayment's invalidReason vocabulary.
     public func precheckEvmPayment(signature : Types.PaymentSignature, expectedAmount : Nat, split : ?EvmSplits.SplitPayee) : { #ok; #err : Text } {
       if (not isEvmNetwork(signature.network)) { return #err("unsupported_scheme") };
       let recipient = switch (evmRecipient) {
@@ -1097,7 +1121,8 @@ module {
       let chain = switch (findEvmChain(chainId)) { case (?c) { c }; case (null) { return #err("invalid_network") } };
       let asset = resolveEvmAsset(chain, signature.asset);
       // As settleCore: a payment whose server nonce is already locked skips the checks that
-      // depend on time or on state the operator can change (validity window, split ceiling).
+      // depend on time or on state the operator can change (validity window, split ceiling), and one
+      // whose authorization is remembered skips the window: settle has an answer for it.
       let held = signature.nonce.size() > 0 and (switch (nonceManager.peek(signature.nonce, signature.network, resolveTokenForNonce(signature.network))) { case (#locked(_)) { true }; case (_) { false } });
       let payTo = switch (split) {
         case (null) { recipient };
@@ -1109,7 +1134,7 @@ module {
           };
         };
       };
-      switch (evmPaymentChecks(signature, expectedAmount, payTo, asset, held)) {
+      switch (evmPaymentChecks(signature, expectedAmount, payTo, asset, held or rememberedAuthorization(signature) != null)) {
         case (#ok(_)) { #ok };
         case (#err(e)) { #err(e.reason) };
       };
@@ -1143,7 +1168,9 @@ module {
 
     /// Verify and settle a charge payment (ICP via ICRC-2, or EVM via EIP-3009 broadcast + confirm).
     ///
-    /// `expectedAmount` is the price the calling resource advertised. It is REQUIRED for a
+    /// `expectedAmount` is the price the calling resource advertised, from your own code and never
+    /// from the request: a price the payer can name lets anyone have the canister send, and pay the
+    /// gas for, a transfer of one unit. It is REQUIRED for a
     /// conformant x402 client that sends no ic402 server nonce (the EVM rail), and serves as a
     /// cross-resource guard for server-nonce clients. Pass `null` to fall back to the nonce-bound
     /// amount. ICP settlement ALWAYS requires the server nonce (empty nonce → #expired).
@@ -1178,7 +1205,11 @@ module {
     /// canister's derived EVM address and authorization.value == the settled amount (exact).
     ///
     /// 2.22.0, EVM: an authorization this canister already broadcast is not broadcast again —
-    /// #settlementPending naming the earlier tx (EvmSender.AuthorizationGuard). A transfer that
+    /// #settlementPending naming the earlier tx (EvmSender.AuthorizationGuard). One that ended in a
+    /// receipt, or opened a session, answers #settlementPending(EvmSender.alreadySettledText) naming
+    /// that tx, before the server nonce, the validity window or the signature is looked at: final, no
+    /// second receipt, deliver nothing (EvmSender.alreadySettledTx tells it from one still pending). The guard is in memory, so after an upgrade such a replay
+    /// gets the answer its nonce, window or simulation gives instead. A transfer that
     /// reverts is checked against the token's authorizationState: still unused → #settlementFailed
     /// (no funds moved); used (another tx executed it, or the payer cancelled it) or unreadable →
     /// #settlementPending (funds may have arrived; no receipt). validBefore is strict, as on chain.
@@ -1289,6 +1320,16 @@ module {
       if (not payerIsCaller and not isEvmNetwork(signature.network) and not icpOverHttp) {
         return #networkNotSupported("ICP payments are not accepted through settle (the path HTTP requests use, which has no authenticated caller). Pay through the canister's Candid method, which settles with your authenticated principal.");
       };
+      // An authorization that already ended in a receipt (or a session) is answered before anything
+      // else about it is checked. Its server nonce is used up and its window may have closed, and
+      // those refusals ask for a new payment. No signature is needed for the answer: the tx it names
+      // carries this authorization in public on chain. It reads a map and changes nothing.
+      let remembered = rememberedAuthorization(signature);
+      switch (remembered) {
+        case (?#settled(tx)) { return #settlementPending(EvmSender.alreadySettledText(tx)) };
+        case (_) {};
+      };
+
       // H-2: Resolve token to verify nonce is bound to the correct network+token
       let resolvedToken = resolveTokenForNonce(signature.network);
 
@@ -1393,10 +1434,14 @@ module {
         };
         // M-4: Validate EIP-3009 time window before any further processing. 2.22.0: validBefore is
         // strict, as on chain (see verifyPayment).
+        // An authorization this canister already broadcast skips the window too, and below it the
+        // payer's policy and the split ceiling: those refusals say nothing was sent. It must still
+        // verify, and the claim, later in this same message, then answers pending and sends nothing.
         let nowSeconds = Int.abs(Time.now() / 1_000_000_000);
-        if (not evmNonceHeld and nowSeconds < authz.validAfter) { return #expired("Authorization not yet valid") };
+        let skipWindow = evmNonceHeld or remembered != null;
+        if (not skipWindow and nowSeconds < authz.validAfter) { return #expired("Authorization not yet valid") };
         // 2.23.1: and it must stay valid long enough to land (EvmSender.MIN_VALIDITY_SECONDS).
-        if (not evmNonceHeld and EvmSender.expiresTooSoon(authz.validBefore, nowSeconds)) { return #expired(EvmSender.EXPIRES_TOO_SOON) };
+        if (not skipWindow and EvmSender.expiresTooSoon(authz.validBefore, nowSeconds)) { return #expired(EvmSender.EXPIRES_TOO_SOON) };
 
         // M-1: Derive deterministic Principal from EVM sender for policy tracking.
         // M-2: Uses 29 bytes of SHA-256 (232 bits) — collision probability ~2^-116.
@@ -1408,7 +1453,7 @@ module {
         // below, but the rate hit is recorded only on #confirmed (`from` is only claimed until
         // the signature verifies, so recording here let anyone spend a payer's budget).
         switch (policy.precheckCharge(evmSender, amount)) {
-          case (#denied(r)) { if (not evmNonceHeld) { return #policyDenied(r) } };
+          case (#denied(r)) { if (not skipWindow) { return #policyDenied(r) } };
           case (#ok) {};
         };
 
@@ -1466,7 +1511,8 @@ module {
           case (?sp) {
             // 2.26.0: a payment whose nonce is already locked skips the operator's ceiling (state
             // that can change since its first attempt); its recipient must still be the split.
-            let ceiling = if (evmNonceHeld) { ?sp.finderShareBps } else { evmSplitCeilingBps };
+            // 2.31.0: so does one whose authorization is remembered. The claim then sends nothing.
+            let ceiling = if (skipWindow) { ?sp.finderShareBps } else { evmSplitCeilingBps };
             switch (EvmSplits.splitPayTo(chainId, sp.finder, canisterEvmAddr, sp.finderShareBps, tokenAddr, ceiling)) {
               case (#err(e)) { return #policyDenied(e) };
               case (#ok(splitAddr)) {
@@ -1606,6 +1652,7 @@ module {
           };
           switch (confirmation) {
             case (#confirmed) {
+              sender.broadcastAuthorizations.noteSettled(authKey, txHash); // a replay hears "already settled"
               nonceManager.consumeLocked(signature.nonce);
               policy.recordRateHit(evmSender); // I6: the settle succeeded — now it counts
               let receipt : Types.PaymentReceipt = {
@@ -1919,8 +1966,14 @@ module {
     /// The credited deposit is min(intent.suggestedDeposit, clientConfig.maxDeposit), and must
     /// meet intent.minDeposit. `sig.publicKey` MUST be the payer's 32-byte Ed25519 key (used to
     /// verify vouchers); `sig.signature` is unused for sessions. `caller` MUST be the
-    /// authenticated msg.caller — it becomes the session payer with close/refund rights.
+    /// authenticated msg.caller — it becomes the session payer with close/refund rights. The
+    /// anonymous principal is refused (#policyDenied): any caller without an identity is it.
+    /// `intent` MUST be the one this canister built, never one the caller supplied: nothing here
+    /// records what offerSession returned.
     ///
+    /// EVM: intent.recipient must be the canister's own derived address (evmSessionParams), and a
+    /// blocked paying address (evmPolicyPrincipal) is refused, both #policyDenied. A deposit
+    /// authorization that already settled answers #settlementPending(EvmSender.alreadySettledText).
     /// EVM: may return #err(#settlementPending(...)): the deposit tx was broadcast but not
     /// confirmed — NO session exists; the deposit is tracked for reconcileEvmDeposit(txHash).
     /// ICP (2.21.0): the ledger's fee is queried first; if that fails the open is refused with
@@ -2552,7 +2605,8 @@ module {
 
     /// Issue an access grant after successful payment. Traps before the HMAC seed is set
     /// (grantsReady) or for a content id containing '|' — check both before settling. A TTL above
-    /// 7 days is capped to 7 days (2.22.0: revocations are kept that long).
+    /// 7 days is capped to 7 days (2.22.0: revocations are kept that long). Do not sell one to the
+    /// anonymous principal (refuse it before settling): every caller without an identity is it.
     public func issueGrant(
       contentRef : Types.ContentRef,
       grantee : Principal,

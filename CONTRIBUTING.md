@@ -120,6 +120,10 @@ ICP canisters support in-place upgrades with stable memory preservation. If a de
    ```bash
    icp canister install example --mode reinstall -e ic --identity <recovery-controller>  # WARNING: clears stable memory
    ```
+   This forgets every open session, deposit and owed refund, so list them first. Do not restore an older
+   snapshot instead: the canister would pay again what it has already paid. See
+   [`docs/upgrade-safety.md`](docs/upgrade-safety.md), "Never bring back old state once anything was
+   paid out".
 
 **Stable state compatibility:** all stateful modules (`Gateway`, `Sessions`, `Policy`, `ContentStore`, `Identity`, `EvmEscrow`) use `toStable()`/`loadStable()`. Upgrades preserve state automatically. If a new version changes the stable state schema, document it as a breaking change in `CHANGELOG.md` and provide migration steps.
 

@@ -1,11 +1,17 @@
-import { describe, it, expect } from 'vitest';
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { HttpAgent } from '@icp-sdk/core/agent';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { Client } from '../integrations/mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
+import { InMemoryTransport } from '../integrations/mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js';
 import {
   parseAtomicAmount,
   checkSpend,
   resolveSecurityConfig,
   resolveConnection,
   resolveTargetCanister,
-  isAllowedX402Asset,
   x402TermsMismatch,
   confirmedAmountMismatch,
   reservationReleasable,
@@ -16,6 +22,37 @@ import {
   DEFAULT_HOST,
   type SecurityConfig,
 } from '../integrations/mcp/src/guards';
+
+// The server boots on import (index.ts), so the "MCP server" tests below import it with its stdio
+// transport swapped for an in-memory one and its canister actors for fakes. @ic402/client is the
+// real one (its dist: run pnpm build:client first).
+const server = vi.hoisted(() => ({
+  transport: undefined as unknown,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  actors: {} as Record<string, any>,
+  created: [] as Array<{ canisterId: string; agent: unknown }>,
+}));
+vi.mock(
+  '../integrations/mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js',
+  () => ({
+    StdioServerTransport: class {
+      constructor() {
+        return server.transport as object;
+      }
+    },
+  }),
+);
+vi.mock('@icp-sdk/core/agent', async (original) => ({
+  ...(await original<typeof import('@icp-sdk/core/agent')>()),
+  Actor: {
+    createActor: (_idl: unknown, opts: { canisterId: string; agent: unknown }) => {
+      server.created.push(opts);
+      const actor = server.actors[opts.canisterId];
+      if (!actor) throw new Error(`no fake for canister ${opts.canisterId}`);
+      return actor;
+    },
+  },
+}));
 
 describe('parseAtomicAmount (C5: no silent uint256 truncation)', () => {
   it('passes through a non-negative bigint', () => {
@@ -217,25 +254,31 @@ describe('isCallMethodAllowed (C3: generic call is read-only)', () => {
   });
 });
 
-// 2.22.0 (I8, owner decision D3): host, canister and identity are the operator's; `configure` and a
-// per-call canisterId change them only under allowSecurityChanges.
+// 2.22.0 (I8, owner decision D3): host, canister, identity and ledger are the operator's; `configure`
+// and a per-call canisterId change them only under allowSecurityChanges.
 describe('connection pinning (I8/D3)', () => {
   const base = {
     host: 'https://icp-api.io',
     canisterId: 'rrkah-fqaaa-aaaaa-aaaaq-cai',
     identityPem: '/etc/ic402/operator.pem',
+    ledger: 'xevnm-gaaaa-aaaar-qafnq-cai', // ckUSDC
   };
   const req = {
     host: 'https://localhost.evil.example',
     canisterId: 'aaaaa-aa',
     identityPem: '/home/u/.ssh/other.pem',
+    ledger: 'mxzaz-hqaaa-aaaar-qaada-cai', // ckBTC: the same caps would allow about 1,000 times the value
   };
 
   // Fails on: resolveConnection applying the request without the allowSecurityChanges gate.
-  it('IGNORES host/canisterId/identityPem from configure unless the operator allowed changes', () => {
+  it('IGNORES host/canisterId/identityPem/ledger from configure unless the operator allowed changes', () => {
     const denied = resolveConnection(base, req, false);
     expect(denied.config).toEqual(base);
-    expect(denied.ignored.sort()).toEqual(['canisterId', 'host', 'identityPem']);
+    expect(denied.ignored.sort()).toEqual(['canisterId', 'host', 'identityPem', 'ledger']);
+    // no operator ledger is a pin too: the request does not fill the gap
+    const unset = resolveConnection({ ...base, ledger: undefined }, req, false);
+    expect(unset.config.ledger).toBeUndefined();
+    expect(unset.ignored).toContain('ledger');
     // repeating the operator's own values is not a change
     expect(resolveConnection(base, { ...base }, false).ignored).toEqual([]);
     const allowed = resolveConnection(base, req, true);
@@ -257,15 +300,21 @@ describe('connection pinning (I8/D3)', () => {
   });
 
   // Fails on: the operator connection not read from env / config file (env wins).
-  it('the operator sets host / canister / identity via env or config file; env wins', () => {
+  it('the operator sets host / canister / identity / ledger via env or config file; env wins', () => {
     const defaults = { perCallMaxAtomic: 1n, sessionMaxAtomic: 1n };
     expect(resolveOperatorConfig(null, {}, defaults).connection).toEqual({
       host: DEFAULT_HOST,
       canisterId: undefined,
       identityPem: undefined,
+      ledger: undefined,
     });
     const c = resolveOperatorConfig(
-      { host: 'https://file.example', canisterId: 'aaaaa-aa', identityPem: '/file.pem' },
+      {
+        host: 'https://file.example',
+        canisterId: 'aaaaa-aa',
+        identityPem: '/file.pem',
+        ledger: base.ledger,
+      },
       { IC402_MCP_HOST: 'https://icp-api.io', ICP_IDENTITY_PEM: '/env.pem' },
       defaults,
     );
@@ -273,7 +322,12 @@ describe('connection pinning (I8/D3)', () => {
       host: 'https://icp-api.io',
       canisterId: 'aaaaa-aa',
       identityPem: '/env.pem',
+      ledger: base.ledger,
     });
+    expect(
+      resolveOperatorConfig({ ledger: 'aaaaa-aa' }, { IC402_MCP_LEDGER: base.ledger }, defaults)
+        .connection.ledger,
+    ).toBe(base.ledger);
     expect(
       resolveOperatorConfig(
         null,
@@ -284,21 +338,10 @@ describe('connection pinning (I8/D3)', () => {
   });
 });
 
-// 2.22.0 (I3): fetch_x402 pays only USDC on the supported chains, and only the confirmed terms.
+// 2.22.0 (I3): fetch_x402 pays only the confirmed terms. (Only in USDC: see "MCP server" below.)
 describe('fetch_x402 payment terms (I3)', () => {
   const BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
   const SEPOLIA_USDC = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
-
-  // Fails on: isAllowedX402Asset accepting any asset (or ignoring the chain).
-  it('allows only the USDC contract of the payment chain', () => {
-    expect(isAllowedX402Asset(8453, BASE_USDC)).toBe(true);
-    expect(isAllowedX402Asset(8453, BASE_USDC.toLowerCase())).toBe(true);
-    expect(isAllowedX402Asset(84532, SEPOLIA_USDC)).toBe(true);
-    expect(isAllowedX402Asset(8453, SEPOLIA_USDC)).toBe(false); // another chain's USDC
-    expect(isAllowedX402Asset(8453, '0x' + '11'.repeat(20))).toBe(false); // a lookalike token
-    expect(isAllowedX402Asset(56, BASE_USDC)).toBe(false); // unsupported chain
-    expect(isAllowedX402Asset(8453, '')).toBe(false);
-  });
 
   const fresh = {
     amount: 10_000n,
@@ -372,5 +415,373 @@ describe('confirmedAmountMismatch (confirm binding)', () => {
     expect(confirmedAmountMismatch('amount', '10100', 20_100n)).toMatch(/now asks 20100/);
     expect(confirmedAmountMismatch('maxDeposit', '50000', 40_000n)).toMatch(/maxDeposit 50000/);
     expect(confirmedAmountMismatch('maxDeposit', '0x10', 16n)).toMatch(/Invalid maxDeposit/);
+  });
+});
+
+describe('MCP server (index.ts over an in-memory transport)', () => {
+  const CANISTER = 'rrkah-fqaaa-aaaaa-aaaaq-cai';
+  const CKUSDC = 'xevnm-gaaaa-aaaar-qafnq-cai';
+  const CKBTC = 'mxzaz-hqaaa-aaaar-qaada-cai';
+  const OPERATOR = {
+    IC402_MCP_HOST: 'https://icp-api.io',
+    IC402_MCP_CANISTER_ID: CANISTER,
+    IC402_MCP_AUTO_PAYMENT: '1',
+    IC402_MCP_LEDGER: CKUSDC,
+  };
+
+  const ledger = (approve: unknown = { Ok: 1n }) => ({
+    icrc1_fee: vi.fn(async () => 10_000n),
+    icrc2_approve: vi.fn(async (_args: { amount: bigint }) => approve),
+  });
+  /** A canister selling service "svc" for 10,100 and suggesting a 50,000 session deposit. */
+  const canister = (over: Record<string, unknown> = {}) => ({
+    requestSession: vi.fn(async () => ({
+      network: 'icp:1',
+      token: CKUSDC,
+      recipient: CANISTER,
+      suggestedDeposit: 50_000n,
+      minDeposit: 1n,
+      costPerCall: [500n],
+    })),
+    openSession: vi.fn(
+      async (cfg: { maxDeposit: bigint }, _sig: { signature: ArrayLike<number> }) => ({
+        ok: { id: 's1', deposited: cfg.maxDeposit, consumed: 0n },
+      }),
+    ),
+    quoteServiceRequest: vi.fn(async () => ({
+      ok: { amount: 100n, fee: 10_000n, total: 10_100n, pricingKind: 'Fixed', enabled: true },
+    })),
+    submitServiceRequest: paidService({ ok: { jobId: 'j1' } }),
+    ...over,
+  });
+  /** Asks `price` when no payment is attached, then answers the paid call with `answer`. */
+  const paidService = (answer: unknown, price = 10_100n) =>
+    vi.fn(async (_id: string, _params: number[], sig: unknown[]) => {
+      if (sig.length === 0) {
+        return { paymentRequired: [{ amount: price, nonce: new Uint8Array(32).fill(1) }] };
+      }
+      if (answer instanceof Error) throw answer;
+      return answer;
+    });
+
+  /** Start a fresh server with this operator environment; returns a caller that parses JSON results. */
+  async function start(env: Record<string, string>, actors: Record<string, unknown>) {
+    for (const k of Object.keys(process.env)) {
+      if (k.startsWith('IC402_MCP_') || k === 'ICP_IDENTITY_PEM') vi.stubEnv(k, undefined);
+    }
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+    const banner = vi.spyOn(console, 'error').mockImplementation(() => {});
+    server.actors = actors;
+    server.created.length = 0;
+    const [mine, theirs] = InMemoryTransport.createLinkedPair();
+    server.transport = theirs;
+    vi.resetModules();
+    await import('../integrations/mcp/src/index');
+    const mcp = new Client({ name: 'test', version: '0' });
+    await mcp.connect(mine);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const call = async (name: string, args: Record<string, unknown> = {}): Promise<any> => {
+      const res = await mcp.callTool({ name, arguments: args });
+      const text = (res.content as Array<{ text: string }>)[0].text;
+      try {
+        return JSON.parse(text);
+      } catch {
+        return text;
+      }
+    };
+    return { call, banner: () => banner.mock.calls.flat().join('\n') };
+  }
+  /** Propose, then confirm exactly what was proposed. */
+  type Call = Awaited<ReturnType<typeof start>>['call'];
+  const pay = async (call: Call, tool: string, args: Record<string, unknown>) => {
+    const { confirmWith } = await call(tool, args);
+    return call(tool, { ...args, ...confirmWith, confirm: true });
+  };
+  const reserved = async (call: Call) =>
+    (await call('submit_request', { serviceId: 'svc' })).caps.sessionSpentAtomic;
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  // Fails on: the ledger taken from configure, or a proposal that does not name it.
+  it("ignores a ledger the model picks; every ICP proposal names the operator's", async () => {
+    const { call, banner } = await start(OPERATOR, {
+      [CANISTER]: canister(),
+      [CKUSDC]: ledger(),
+      [CKBTC]: ledger(),
+    });
+    expect(banner()).toContain(CKUSDC);
+    const configured = await call('configure', { ledger: CKBTC });
+    expect(configured).toContain(`ledger: ${CKUSDC}`);
+    expect(configured).toContain('IGNORED security params ["ledger"]');
+
+    const session = (await call('open_session')).proposal;
+    expect(session).toMatchObject({ amount: '70000', asset: CKUSDC, chain: 'icp:1' });
+    expect(session.note).toContain(`leaves the wallet on ledger ${CKUSDC}`);
+    const request = (await call('submit_request', { serviceId: 'svc' })).proposal;
+    expect(request).toMatchObject({ amount: '30100', asset: CKUSDC, chain: 'icp:1' });
+    expect(request.note).toContain(`leaves the wallet on ledger ${CKUSDC}`);
+    expect(server.created.map((a) => a.canisterId)).not.toContain(CKBTC);
+  });
+
+  // Fails on: an ICP payment made or proposed while the token it would spend is unknown.
+  it('makes no ICP payment when the operator set no ledger, whatever configure asks for', async () => {
+    const { IC402_MCP_LEDGER: _, ...env } = OPERATOR;
+    const c = canister();
+    const { call } = await start(env, { [CANISTER]: c, [CKBTC]: ledger() });
+    expect(await call('configure', { ledger: CKBTC })).toContain('ledger: none');
+    for (const confirm of [false, true]) {
+      const opened = await call('open_session', { maxDeposit: '50000', confirm });
+      expect(opened.error).toMatchObject({ kind: 'config_error', retryable: false });
+      expect(opened.error.message).toContain('IC402_MCP_LEDGER');
+      const asked = await call('submit_request', { serviceId: 'svc', amount: '10100', confirm });
+      expect(asked.status).toBe('payment_required');
+      expect(asked.instruction).toContain('must set IC402_MCP_LEDGER=');
+    }
+    expect(c.openSession).not.toHaveBeenCalled();
+    expect(c.submitServiceRequest).not.toHaveBeenCalled();
+    expect(server.created.map((a) => a.canisterId)).not.toContain(CKBTC);
+  });
+
+  // Fails on: the agent created without an identity (it then calls as 2vxsx-fae), or a key per configure.
+  it('without a PEM acts as a key of its own, new at each start, and says so', async () => {
+    const actors = { [CANISTER]: canister(), [CKUSDC]: ledger() };
+    const principals: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const { call, banner } = await start(OPERATOR, actors);
+      const text: string = await call('configure');
+      const principal = /identity: ([a-z0-9-]+)/.exec(text)![1];
+      expect(principal).not.toMatch(/^(anonymous|2vxsx-fae)$/);
+      expect(text).toContain('EPHEMERAL');
+      expect(text).toContain('After a restart the server cannot use or close the sessions');
+      expect(banner()).toContain(`${principal} (ephemeral`);
+      expect(await call('configure')).toContain(`identity: ${principal}`);
+      await call('request_session');
+      const { agent } = server.created[0];
+      expect((await (agent as HttpAgent).getPrincipal()).toText()).toBe(principal);
+      principals.push(principal);
+    }
+    expect(principals[0]).not.toBe(principals[1]);
+  });
+
+  it('with a PEM acts as that key and mentions no ephemeral identity', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ic402-mcp-'));
+    try {
+      const pem = join(dir, 'id.pem');
+      const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'secp256k1' });
+      writeFileSync(pem, privateKey.export({ type: 'sec1', format: 'pem' }));
+      const { call } = await start({ ...OPERATOR, ICP_IDENTITY_PEM: pem }, {});
+      const text = await call('configure');
+      expect(text).toMatch(/identity: [a-z0-9]{5}(-[a-z0-9]{3,5})+/);
+      expect(text).not.toContain('EPHEMERAL');
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+
+  // Fails on: a ceiling left out (the SDK then refuses to pay), or taken from the canister.
+  it('pays up to what was confirmed, never a number the canister sends later', async () => {
+    const l = ledger();
+    const c = canister();
+    const { call } = await start(OPERATOR, { [CANISTER]: c, [CKUSDC]: l });
+    await call('configure');
+    const { confirmWith } = await call('open_session');
+    c.requestSession.mockResolvedValue({
+      ...(await c.requestSession()),
+      suggestedDeposit: 900_000n,
+    });
+    const opened = await call('open_session', { ...confirmWith, confirm: true });
+    expect(opened).toMatchObject({ sessionId: 's1', deposited: '50000', totalCost: '70000' });
+    expect(c.openSession.mock.calls[0][0].maxDeposit).toBe(50_000n);
+    expect(l.icrc2_approve.mock.calls[0][0].amount).toBe(60_000n); // the deposit + the transfer fee
+
+    expect(await pay(call, 'submit_request', { serviceId: 'svc' })).toMatchObject({
+      status: 'ok',
+      jobId: 'j1',
+      paidAmount: '10100',
+    });
+    expect(l.icrc2_approve.mock.calls[1][0].amount).toBe(20_100n);
+
+    // The update call asks more than the quote the human confirmed: refused before any approval.
+    c.submitServiceRequest = paidService({ ok: { jobId: 'j2' } }, 999_999n);
+    const before = await reserved(call);
+    const dearer = await pay(call, 'submit_request', { serviceId: 'svc' });
+    expect(dearer.error.message).toMatch(/asks 999999, above maxAmount 10100/);
+    expect(l.icrc2_approve).toHaveBeenCalledTimes(2);
+    expect(await reserved(call)).toBe(before);
+  });
+
+  // Fails on: a reservation released because the error is not flagged fundsMoved, or because the
+  // canister's text invites a retry. Only an answer that proves nothing was sent releases it.
+  it('keeps the reservation of a payment that may have been sent', async () => {
+    const cases: Array<[string, unknown, unknown, string]> = [
+      ['a lost reply', new Error('Request timed out'), { Ok: 1n }, '30100'],
+      ['a busy answer', { error: 'busy — retry this same payment' }, { Ok: 1n }, '30100'],
+      ['a refusal after paying', { error: 'expired' }, { Ok: 1n }, '30100'],
+      ['a new price after paying', { paymentRequired: [] }, { Ok: 1n }, '30100'],
+      ['a refused approve', { ok: { jobId: 'j' } }, { Err: 'InsufficientFunds' }, '0'],
+    ];
+    for (const [name, answer, approve, left] of cases) {
+      const { call } = await start(OPERATOR, {
+        [CANISTER]: canister({ submitServiceRequest: paidService(answer) }),
+        [CKUSDC]: ledger(approve),
+      });
+      await call('configure');
+      const res = await pay(call, 'submit_request', { serviceId: 'svc' });
+      expect(res.error, name).toMatchObject({ retryable: false });
+      expect(await reserved(call), name).toBe(left);
+    }
+    const { call } = await start(OPERATOR, {
+      [CANISTER]: canister({ openSession: vi.fn(async () => ({ err: 'busy' })) }),
+      [CKUSDC]: ledger(),
+    });
+    await call('configure');
+    expect((await pay(call, 'open_session', {})).error).toMatchObject({ retryable: false });
+    expect(await reserved(call)).toBe('70000');
+  });
+
+  const evmNetwork = 'eip155:84532';
+  const evm = {
+    maxDeposit: '50000',
+    evmToken: '0x036CbD53842c5426634e7929541eC2318f3dCF7e',
+    authorization: {
+      from: '0x' + '11'.repeat(20),
+      to: '0x' + '22'.repeat(20),
+      value: '50000',
+      validAfter: '0',
+      validBefore: '1893456000',
+      nonce: new Array(32).fill(0),
+      v: 27,
+      r: new Array(32).fill(1),
+      s: new Array(32).fill(1),
+    },
+  };
+
+  // Fails on: an EVM session treated as an ICP one (a ledger required, or its fees counted), or the
+  // network given to configure forgotten.
+  it('opens an EVM session on an EVM network, without the ICP ledger', async () => {
+    const { IC402_MCP_LEDGER: _, ...env } = OPERATOR;
+    for (const [config, args] of [
+      [{}, { ...evm, evmNetwork }],
+      [{ network: evmNetwork }, evm],
+    ]) {
+      const c = canister();
+      const { call } = await start(env, { [CANISTER]: c });
+      await call('configure', config);
+      expect((await call('open_session', args)).proposal).toMatchObject({
+        amount: '50000',
+        asset: evm.evmToken,
+        chain: evmNetwork,
+      });
+      expect((await pay(call, 'open_session', args)).sessionId).toBe('s1');
+      const sig = c.openSession.mock.calls[0][1];
+      expect(sig).toMatchObject({ network: evmNetwork, authorization: [{ value: 50_000n }] });
+      expect(sig.signature).toHaveLength(0); // no made-up transaction hash
+    }
+  });
+
+  // Fails on: the rail guessed from the EVM fields. The canister goes by the network, so it opens an
+  // ICP session, past the missing ledger and with no token named in the proposal.
+  it('refuses EVM fields on an ICP network, with or without a ledger', async () => {
+    const { IC402_MCP_LEDGER: _, ...noLedger } = OPERATOR;
+    for (const env of [OPERATOR, noLedger]) {
+      const c = canister();
+      const { call } = await start(env, { [CANISTER]: c, [CKUSDC]: ledger() });
+      await call('configure');
+      for (const field of [
+        { evmTxHash: '0x' + '11'.repeat(32) },
+        { authorization: evm.authorization },
+        { evmToken: evm.evmToken },
+        { evmSender: evm.authorization.from },
+        { evmRecipient: evm.authorization.to },
+      ]) {
+        for (const confirm of [false, true]) {
+          const res = await call('open_session', { ...field, maxDeposit: '50000', confirm });
+          expect(res.error).toMatchObject({ kind: 'config_error', retryable: false });
+          expect(res.error.message).toContain('pass evmNetwork');
+        }
+      }
+      expect(c.openSession).not.toHaveBeenCalled();
+    }
+  });
+
+  // Fails on: the check dropped (the proposal names an EVM chain for an ICP ledger, and the confirmed
+  // call approves on that ledger a payment the canister must refuse).
+  it('submit_request refuses to pay while the configured network is an EVM one', async () => {
+    const l = ledger();
+    const c = canister();
+    const { call } = await start(OPERATOR, { [CANISTER]: c, [CKUSDC]: l });
+    await call('configure', { network: evmNetwork });
+    for (const confirm of [false, true]) {
+      const res = await call('submit_request', { serviceId: 'svc', amount: '10100', confirm });
+      expect(res.error).toMatchObject({ kind: 'config_error', retryable: false });
+      expect(res.error.message).toContain(evmNetwork);
+    }
+    expect(l.icrc2_approve).not.toHaveBeenCalled();
+    expect(c.submitServiceRequest).not.toHaveBeenCalled();
+    await call('configure');
+    expect(await reserved(call)).toBe('0');
+  });
+
+  // Fails on: a ceiling above 0 for a service the quote calls free (nobody confirmed a price).
+  it('pays nothing when a service quoted as free then asks a price', async () => {
+    const l = ledger();
+    const free = { amount: 0n, fee: 0n, total: 0n, pricingKind: 'Session', enabled: true };
+    const c = canister({ quoteServiceRequest: vi.fn(async () => ({ ok: free })) });
+    const { call } = await start(OPERATOR, { [CANISTER]: c, [CKUSDC]: l });
+    await call('configure');
+    const res = await call('submit_request', { serviceId: 'svc' });
+    expect(res.error.message).toMatch(/asks 10100, above maxAmount 0/);
+    expect(l.icrc2_approve).not.toHaveBeenCalled();
+    expect(c.submitServiceRequest).toHaveBeenCalledTimes(1); // the unpaid request only
+  });
+
+  // Fails on: fetch_x402 taking the server's cheapest token (the caps count USDC), paying on a chain
+  // with no known USDC, or a refused payment reported as retryable.
+  it("fetch_x402 signs only for the chain's USDC and keeps a refused payment's reservation", async () => {
+    const usdc = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
+    const option = { network: 'eip155:84532', payTo: '0x' + '22'.repeat(20) };
+    const accepts = [
+      { ...option, asset: '0x' + '33'.repeat(20), amount: '1' },
+      { ...option, asset: usdc.toLowerCase(), amount: '10000' },
+      { ...option, network: 'eip155:56', asset: usdc, amount: '1' },
+    ];
+    const signX402Payment = vi.fn(async (..._args: unknown[]) => ({
+      ok: { header: btoa('{}'), paidAmount: 10_000n, authorization: { validBefore: 1893456000n } },
+    }));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const paid = new Headers(init?.headers).has('X-Payment');
+        const body = paid ? { errorReason: 'settlement_retry' } : { accepts };
+        return new Response(JSON.stringify(body), { status: 402 });
+      }),
+    );
+    const { call } = await start(OPERATOR, {
+      [CANISTER]: canister({ signX402Payment }),
+      [CKUSDC]: ledger(),
+    });
+    await call('configure');
+    const url = 'https://8.8.8.8/paid'; // a literal public address, so no DNS lookup
+
+    const elsewhere = await call('fetch_x402', { url, chainId: 56 });
+    expect(elsewhere.error.message).toMatch(/No USDC payment option for eip155:56/);
+
+    const { proposal } = await call('fetch_x402', { url });
+    expect(proposal).toMatchObject({ amount: '10000', asset: usdc.toLowerCase(), chain: 84532 });
+    const res = await pay(call, 'fetch_x402', { url });
+    expect(signX402Payment.mock.calls).toHaveLength(1);
+    expect(signX402Payment.mock.calls[0].slice(0, 4)).toEqual([
+      84532,
+      usdc.toLowerCase(),
+      option.payTo,
+      10_000n,
+    ]);
+    expect(res.error.retryable).toBe(false);
+    expect(res.error.message).toContain('until unix time 1893456000');
+    expect(await reserved(call)).toBe('10000');
   });
 });

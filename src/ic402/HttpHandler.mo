@@ -32,13 +32,42 @@ import Utils "Utils";
 
 module {
 
+  /// The longest payment header the parsers below read, in characters. A real one is 1 to 2 KB.
+  /// Parsing costs about 20M instructions a KB and comes before any rate limit, so a longer header
+  /// is refused (null) unread.
+  public let MAX_PAYMENT_HEADER_CHARS : Nat = 8_192;
+
+  /// The longest facilitator request body parseFacilitatorRequest reads, in characters: a payment
+  /// (at most 6 KB once decoded) and its requirement.
+  public let MAX_FACILITATOR_BODY_CHARS : Nat = 16_384;
+
+  /// The longest URL and headers together that oversizedRequest lets through, in characters (the
+  /// limit Node.js servers put on headers by default).
+  public let MAX_REQUEST_HEAD_CHARS : Nat = 16_384;
+
+  /// The refusal to send for a request too large to be a real one, or null for any other: 431 when
+  /// its URL and headers together pass MAX_REQUEST_HEAD_CHARS, 413 when its body passes
+  /// `maxBodyBytes`. Call it first, in http_request (where a refusal costs no update call) and
+  /// again in http_request_update, which anyone can call directly.
+  public func oversizedRequest(request : Types.HttpRequest, maxBodyBytes : Nat) : ?Types.HttpResponse {
+    var head = request.url.size();
+    for ((name, value) in request.headers.values()) { head += name.size() + value.size() };
+    if (head > MAX_REQUEST_HEAD_CHARS) { return ?httpError(431, "Request URL and headers too large") };
+    if (request.body.size() > maxBodyBytes) { return ?httpError(413, "Request body too large") };
+    null;
+  };
+
   /// Standard CORS + x402 header-transport headers attached to every response, so a
   /// browser agent can (a) pass the OPTIONS preflight carrying the custom
   /// `PAYMENT-SIGNATURE` request header and (b) actually READ the `PAYMENT-REQUIRED` /
   /// `PAYMENT-RESPONSE` response headers (without `Access-Control-Expose-Headers`,
   /// `Allow-Origin: *` hides all non-safelisted response headers from JS).
+  /// `Cache-Control: no-store` is here so that no response can miss it. The ICP HTTP gateway caches
+  /// a 200 that does not say otherwise and its cache key leaves out the payment header, so one
+  /// buyer's paid content could be served to the next request for the same URL.
   public func corsHeaders() : [(Text, Text)] {
     [
+      ("Cache-Control", "no-store"),
       ("Access-Control-Allow-Origin", "*"),
       ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
       ("Access-Control-Allow-Headers", "PAYMENT-SIGNATURE, X-Payment, Content-Type"),
@@ -182,7 +211,8 @@ module {
       # errPart # "}";
   };
 
-  /// x402 v2 facilitator `POST /verify` response: { isValid, invalidReason?, payer? }.
+  /// x402 v2 facilitator `POST /verify` response: { isValid, invalidReason?, payer? }, from
+  /// Gateway.verifyPayment's verdict. For a trusted caller only: see parseFacilitatorRequest.
   public func verifyResponseJson(isValid : Bool, invalidReason : ?Text, payer : ?Text) : Text {
     let reasonPart = switch (invalidReason) {
       case (?r) { ",\"invalidReason\":\"" # Utils.escapeJsonString(r) # "\"" };
@@ -198,28 +228,42 @@ module {
   /// Parse a facilitator `POST /verify`|`/settle` body: { x402Version, paymentPayload, paymentRequirements }.
   /// Returns the exact-EVM authorization as a PaymentSignature (with an EMPTY server nonce — the
   /// facilitator path binds the amount via the supplied requirement, not a server nonce) plus the
-  /// authoritative amount/payTo/asset taken from `paymentRequirements` (NOT the client's echoed
-  /// `accepted`, which a malicious client could understate).
+  /// amount/payTo/asset taken from `paymentRequirements` (NOT the client's echoed `accepted`, which
+  /// a malicious client could understate).
+  ///
+  /// The payer writes `paymentPayload`; the resource server forwards it and adds
+  /// `paymentRequirements`. So each is read only from its own member of the body
+  /// (Utils.jsonObjectMember), and the authorization only from `paymentPayload.payload`: nothing the
+  /// payer writes can stand in for the server's requirement. Null for a body in which the key
+  /// `"paymentRequirements"` does not occur exactly once, anywhere, and for one over
+  /// MAX_FACILITATOR_BODY_CHARS. Inside the requirement each field is the first of its name at any
+  /// depth (Utils.extractJsonField), so a server must not send an `extra` that has an `amount`,
+  /// `payTo`, `asset` or `network` of its own ahead of the real one.
+  ///
+  /// TRUSTED CALLER ONLY: whoever sends the body names the price, so serve this only to resource
+  /// servers you authenticate. On a public route anyone can have the canister sign, send and pay the
+  /// gas for a payment of one unit. A route of your own that sells something needs none of this:
+  /// parse the header (parseX402PaymentHeader) and pass your own price to Gateway.settle.
   public func parseFacilitatorRequest(json : Text) : ?{ sig : Types.PaymentSignature; amount : Nat; payTo : Text; asset : Text } {
-    // Isolate the paymentRequirements sub-object so amount/payTo/asset come from the server's
-    // requirement, not from an `accepted`/`amount` that appears earlier inside paymentPayload.
-    let reqParts = Iter.toArray(Text.split(json, #text "\"paymentRequirements\""));
-    let reqPart = if (reqParts.size() >= 2) { reqParts[1] } else { json };
+    if (json.size() > MAX_FACILITATOR_BODY_CHARS) return null;
+    if (Iter.size(Text.split(json, #text "\"paymentRequirements\"")) != 2) return null;
+    let ?requirement = Utils.jsonObjectMember(json, "paymentRequirements") else return null;
+    let ?payment = Utils.jsonObjectMember(json, "paymentPayload") else return null;
+    let ?signed = Utils.jsonObjectMember(payment, "payload") else return null;
 
-    let network = Utils.extractJsonField(reqPart, "network");
-    let payTo = Utils.extractJsonField(reqPart, "payTo");
-    let asset = Utils.extractJsonField(reqPart, "asset");
-    let amount = Utils.extractJsonNatField(reqPart, "amount");
-    if (network == "" or payTo == "" or amount == 0) return null;
+    let network = Utils.extractJsonField(requirement, "network");
+    let payTo = Utils.extractJsonField(requirement, "payTo");
+    let asset = Utils.extractJsonField(requirement, "asset");
+    let amount = Utils.extractJsonNatField(requirement, "amount");
+    if (network == "" or payTo == "" or amount == 0 or not EvmUtils.isUint256(amount)) return null;
 
-    // Authorization fields are unique within the body (requirements have no from/to/value).
-    let from = Utils.extractJsonField(json, "from");
-    let to = Utils.extractJsonField(json, "to");
-    let value = Utils.extractJsonNatField(json, "value");
-    let validAfter = Utils.extractJsonNatField(json, "validAfter");
-    let validBefore = Utils.extractJsonNatField(json, "validBefore");
-    let authzNonce = Utils.extractJsonField(json, "nonce");
-    let sigHex = Utils.extractJsonField(json, "signature");
+    let from = Utils.extractJsonField(signed, "from");
+    let to = Utils.extractJsonField(signed, "to");
+    let value = Utils.extractJsonNatField(signed, "value");
+    let validAfter = Utils.extractJsonNatField(signed, "validAfter");
+    let validBefore = Utils.extractJsonNatField(signed, "validBefore");
+    let authzNonce = Utils.extractJsonField(signed, "nonce");
+    let sigHex = Utils.extractJsonField(signed, "signature");
     if (from == "" or to == "" or sigHex == "" or authzNonce == "") return null;
 
     let sigBytes = hexToBytes(sigHex);
@@ -324,7 +368,7 @@ module {
   public func httpUpgrade() : Types.HttpResponse {
     {
       status_code = 200;
-      headers = [];
+      headers = corsHeaders();
       body = Blob.fromArray([]);
       upgrade = ?true;
     };
@@ -382,9 +426,10 @@ module {
   /// Legacy ICP-rail parser: the result always has `asset = null` and `authorization = null`.
   /// Do NOT use it for EVM payments — settle would fall back to the chain's first configured
   /// token (Types.PaymentSignature.asset); use parseX402PaymentHeader for the standard x402
-  /// EVM header. Returns null on any missing field; malformed hex degrades to an empty blob
-  /// (failed verification) rather than trapping.
+  /// EVM header. Returns null on any missing field, and for a header over MAX_PAYMENT_HEADER_CHARS;
+  /// malformed hex degrades to an empty blob (failed verification) rather than trapping.
   public func parsePaymentHeader(json : Text) : ?Types.PaymentSignature {
+    if (json.size() > MAX_PAYMENT_HEADER_CHARS) return null;
     let scheme = Utils.extractJsonField(json, "scheme");
     let network = Utils.extractJsonField(json, "network");
     let signature = Utils.extractJsonField(json, "signature");
@@ -408,13 +453,15 @@ module {
   };
 
   /// Parse a standard x402 X-PAYMENT header (base64-encoded JSON with EIP-3009 authorization).
-  /// Returns a PaymentSignature with the authorization field populated.
+  /// Returns a PaymentSignature with the authorization field populated, or null when it cannot be
+  /// read or is over MAX_PAYMENT_HEADER_CHARS.
   ///
   /// Expected base64-decoded JSON:
   /// {"x402Version":1,"scheme":"exact","network":"eip155:84532",
   ///  "payload":{"signature":"0x...","authorization":{"from":"0x...","to":"0x...","value":"1000",
   ///  "validAfter":"0","validBefore":"...","nonce":"0x..."}}}
   public func parseX402PaymentHeader(base64Header : Text) : ?Types.PaymentSignature {
+    if (base64Header.size() > MAX_PAYMENT_HEADER_CHARS) return null;
     let decoded = Utils.base64Decode(base64Header);
     if (decoded.size() == 0) return null;
     let json = switch (Text.decodeUtf8(Blob.fromArray(decoded))) {

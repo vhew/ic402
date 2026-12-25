@@ -1,14 +1,191 @@
 # Changelog
 
-## Unreleased
+## v2.31.0 — 2026-12-25
 
-Follow-ups to 2.30.0's known residuals: the example now applies the EVM floor, and a CI gate
-narrows the depth residual (it checks the source text, so it narrows it rather than closing it).
-In the library one string changes, an RPC provider URL (first entry below), plus one doc comment
-in `Gateway.mo`. Two dead RPC defaults are replaced in the client.
+**Security release. Upgrade the client, the MCP server and the canister, in any order.**
+It fixes problems our own audit of 2.30.0 found: a server or payer naming the price, errors that
+invited a second payment, and paid content or access reaching someone else. No loss is known. Two
+advisories, one for the npm packages and one for the library, list the affected versions.
+
+**These changes are the most likely to stop working code.** Each refuses something that was unsafe:
+
+| Who | What now happens | What to do |
+|---|---|---|
+| Users of `@ic402/client` | A paying call without a limit from you is refused before anything is signed or approved | Pass `maxAmount` (`call`, `submitServiceRequest`, `fetchX402`) or `maxDeposit` (`openSession`, or `config.sessions`) |
+| The same | No error after a payment was sent is `retryable`; `fetchContent` follows no redirect, calls only `getChunk` and stops at 100 MiB; automatic payment is refused while `config.network` is an `eip155:` one | Check the flags `fundsMoved` and `paymentNotSent`; pass `chunkMethods` or `maxBytes` |
+| Operators of `@ic402/mcp` | ICP payments need the ledger from the operator, not from the model | Set `IC402_MCP_LEDGER`, or `"ledger"` in the config file |
+| Canisters that copied the example's `/verify`, `/settle` | The routes are gone from the example, because on a public route the caller names the price. In a copy, the parser and `verifyPayment` are now stricter | Remove them, or put authentication in front of them |
+| Canisters that open paid sessions | The anonymous principal cannot open one; an EVM session pays out only to the canister's own address | Have callers sign in; use the recipient `Gateway.evmSessionParams` returns, and move revenue with a controller-only method like the example's `sweepEvm` |
+| Canisters with referral splits or operator payouts | `verifyPayment` refuses a payment to a split; `setOperatorEvmPayout` refuses a caller who operates no service | Call `precheckEvmPayment` with the split instead; register the service first |
+
+In the library: no stored-state change (`STABLE_SCHEMA_VERSION` stays 1), no Candid type change and
+no change to a public function's signature. It upgrades in place from 2.30.0.
+
+### Security: `@ic402/client`
+
+- **Nothing is paid without a limit from the caller.** The canister or server being paid names the
+  price, and the client signed or approved it as asked unless the caller had set a ceiling.
+  `fetchX402` had no ceiling to set.
+  - `fetchX402` (method and function form) takes `maxAmount`, `asset` and `payTo`. Without
+    `maxAmount` a 402 is refused before anything is signed. It pays only in the chain's USDC
+    (`X402_USDC_BY_CHAIN`, now exported) unless `asset` names another token contract. The terms are
+    checked on the option that is signed. The function form's `signPayment` also receives the
+    `asset` and `network` that were checked, and must sign for those.
+  - `call` and `submitServiceRequest` refuse a price when `maxAmount` is missing.
+  - `openSession` refuses when neither the call nor `config.sessions` sets `maxDeposit`. The
+    canister's `suggestedDeposit` was the default ceiling. It also refuses an `authorization` whose
+    signed value is above `maxDeposit`.
+  - `call` and `submitServiceRequest` refuse a demand for a payment of 0: each one cost two ledger fees,
+    and passed a `maxAmount` of `0n`.
+  - Each refusal is an `Ic402Error` with `paymentNotSent` set; a missing limit also names the price and
+    the option to pass. Free calls and free URLs need no limit.
+  - **Not covered:** the ledger fee is added to the approval as the ledger's `icrc1_fee` query answers it.
+    Set `approvalFeeBuffer` to the fee you know to leave that query out.
+- **An EVM session no longer approves the deposit on the ICP ledger as well.** With `autoPayment` and
+  a ledger configured, `openSession` with an EIP-3009 `authorization` and no `evmTxHash` also made an
+  ICRC-2 approval of the same deposit, which stood for 5 minutes.
+  - The network alone now decides the rail, as it does in the canister. `openSession` refuses
+    `authorization` or `evmTxHash` without an `eip155:` network, before it approves or opens
+    anything. With an `authorization` alone, such a call opened an ICP session and pulled the deposit
+    from the ledger.
+  - `call` and `submitServiceRequest` refuse automatic payment while `config.network` is an
+    `eip155:` one. They approved on the ICP ledger for a payment the canister then refused.
+- **After a payment has been sent, nothing the server says makes the error `retryable`.** A 402 with
+  `errorReason: "settlement_retry"`, or a canister error containing "retry this same payment", came
+  back as `transient`. The client cannot send the same payment again, so each retry signed or
+  approved a new one beside the first. The error is now `settlement_failed` (HTTP) or `sign_failed`
+  (Candid).
+- **A lost reply to a broadcast no longer invites a second transfer.** `sendErc20Transfer`,
+  `sendEthTransfer`, `registerAgent` and `broadcastTransaction` posted the transaction up to four
+  times and could report "nonce too low" about their own transaction as a retryable error. The
+  transaction is now posted once. After any error it is looked up by its hash and returned as sent if
+  the RPC knows it. An answer other than the transaction's own hash is treated the same way. Otherwise
+  the error has `fundsMoved` set, is not retryable, and carries the hash in `detail.txHash`. This includes "insufficient funds": the RPC still holds a signed transaction
+  that stays valid until its nonce is used. The client no longer raises `nonce_error`.
+- **The SDK's `fetchContent` holds a delivery to limits.** The canister picks the URL, the query method and the
+  chunk count. Redirects, query methods outside `chunkMethods` (default `['getChunk']`), more than
+  10,000 chunks and fetched content over `maxBytes` (default 100 MiB) are now refused. Content the
+  canister sent inline is already in memory and is not measured. A new `validateUrl`
+  hook sees each URL before it is fetched. Without it, any http(s) address the host can reach is
+  still fetched, so pass one when you do not trust the canister. A runtime whose `fetch` ignores
+  `redirect: 'manual'` still follows redirects.
+
+### Security: `@ic402/mcp`
+
+- **The ledger that ICP payments spend from is the operator's.** The spend caps are bare numbers, so
+  the ledger decides what they are worth, and until now `configure` took any ledger the model named:
+  with ckBTC in place of ckUSDC, the same cap allowed roughly a thousand times the value. A `ledger`
+  passed to `configure` is now ignored and reported, like the host, canister and identity, unless
+  `IC402_MCP_ALLOW_SECURITY_CHANGES=1`.
+  - Without `IC402_MCP_LEDGER`, an ICP `open_session` is refused and a paid `submit_request` answers
+    `payment_required`, naming what the operator must set. Nothing is sent in either case. EVM
+    payments do not need it.
+  - Every ICP proposal names the ledger, in `asset` and in the note; `configure` and the startup
+    banner show it too.
+- **Without a PEM the server no longer acts as the anonymous principal.** Everyone without an identity
+  shares that one, so others could act on what the server opened with it. It now makes a key at
+  startup and keeps it only in memory. After a restart it cannot use or close the sessions it opened,
+  or move tokens its principal holds; `configure` says so. Set `ICP_IDENTITY_PEM` for anything that
+  must outlive the process.
+- `submit_request` refuses to pay while the network set in `configure` is an `eip155:` one, and
+  `open_session` refuses any `evm*` field or `authorization` without an EVM network. Both paid or
+  approved on the ICP ledger before.
+
+### Security: the library
+
+- **`HttpHandler.parseFacilitatorRequest` takes the price only from the body's own
+  `paymentRequirements`.** It read the first one in the text, which the payer could plant inside the
+  payment: a payment of one unit could pass for the full price. It now returns null unless that key
+  occurs exactly once in the whole body, and reads the authorization only from
+  `paymentPayload.payload`. Inside the requirement, which your resource server writes, each field is
+  still the first of its name at any depth: do not send an `extra` with an `amount`, `payTo`, `asset`
+  or `network` of its own ahead of the real one.
+  - Use it, and `Gateway.verifyPayment`, only for a caller you trust: the request names the price.
+- **`Gateway.verifyPayment` refuses a `payTo` that is not the canister's own derived EVM address**
+  (`invalid_exact_evm_payload_recipient_mismatch`, or `evm_address_not_derived` before there is one),
+  as `settle` does. It used to answer valid for a payment `settle` would refuse.
+  - **This includes a payment to a 0xSplits referral split.** If you call `verifyPayment` before
+    `settleToSplit`, call `precheckEvmPayment(signature, price, ?{ finder; finderShareBps })`
+    instead. It makes the cheap checks; `settleToSplit` checks the signature.
+- **Every response from `HttpHandler` carries `Cache-Control: no-store`.** The ICP HTTP gateway caches
+  a 200 that does not say otherwise, and its cache key leaves out the payment header, so one buyer's
+  paid content could be served to the next request for the same URL. The header is in
+  `HttpHandler.corsHeaders()`; add it yourself to any response you build by hand. This was found by
+  reading the gateway's documented behaviour, not by a test through a live gateway.
+- **Numbers and sizes in an HTTP payment are bounded.** Reading a long number cost time and memory with
+  the square of its length, before any rate limit.
+  - `Utils.extractJsonNatField` reads a number past uint256, or one with a fraction or an exponent, as
+    exactly 2^256, which every uint256 check refuses. It is never cut to a smaller value.
+  - A chain id over 20 digits is refused, as is a payment header over 8,192 characters or a
+    facilitator body over 16,384.
+  - New `HttpHandler.oversizedRequest(request, maxBodyBytes)` gives the 431 or 413 to answer. Call it
+    first in `http_request` and in `http_request_update`, as the example does.
+- **No grant verifies before the grant key is seeded.** Until `initHmacSeed` has run (from
+  `startTimers`, seconds after install), the HMAC key is a hash of the public canister id, so anyone
+  could make a grant that `verifyGrant` accepted. It now answers
+  `#invalidGrant("The grant key is not ready yet")`. Grants already issued are not affected.
+- **An EVM session pays out only to the canister's own EVM address.** `openSession` took the recipient
+  from the intent, and a close pays the consumed part there, so a canister that passed the caller's
+  intent through let the payer direct it anywhere. An intent naming another address is refused with
+  `#policyDenied` before anything is sent. Sessions already open close as before.
+- **The anonymous principal can no longer open a paid session**, on either rail (`#policyDenied`,
+  before anything is charged). Every caller without an identity is that principal, so anyone could
+  close such a session or use up its limits. Sessions it already holds can still be closed.
+- **A blocked EVM address can no longer fund a session.** An EVM session open checked the policy
+  blocklist only for the calling principal. It now also checks the paying address
+  (`Ic402.evmPolicyPrincipal`), before the signature check. The allowlist and the limits still apply
+  to the calling principal.
+- **`setOperatorEvmPayout` accepts only the operator of a registered service.** Any principal could add
+  an entry, and 10,000 of them shut out every new operator. Register the service first; it need not
+  be enabled. A map already full is cleared of everyone who operates no service when a new operator
+  registers an address. No upgrade step.
+
+### Security: the example
+
+- **It serves no facilitator routes.** `/verify`, `/settle` and `/supported` answer 404. Anyone could
+  have the canister sign, send and pay the gas for a payment of one unit.
+- `keccak256`, `ed25519Verify` and `ed25519VerifyCost` are controller-only. Anyone can call a query as
+  an update, which the canister pays for, outside every rate limit.
+- `getContent` refuses the anonymous principal before quoting: a grant sold to it works for everyone.
+- It refuses oversized requests (256 KiB of body), and checks the cycle floor before it parses a
+  payment header.
 
 ### Fixed
 
+- **A replay of an EVM payment that already settled now says so, and names the tx.** A settle or
+  session open whose EIP-3009 authorization had already ended in a receipt or a session was answered
+  `#settlementPending` ("already broadcast"), or, once its server nonce was used or its window had
+  closed, asked for a new payment. A payer that lost the first answer could pay twice. The answer is
+  now, while the canister remembers the authorization, `#settlementPending("This EIP-3009 authorization was already broadcast by this canister in
+  tx … and settled there: a receipt was already issued for it (or a session opened on it) and nothing
+  more is owed — do NOT retry payment. …")`, given before the server nonce, the validity window and the
+  signature are looked at. It carries no receipt and no content: the authorization is public on chain,
+  so **do not deliver on it**.
+  - It keeps the variant and the opening words of the "already broadcast" answer, so a host or a client
+    that knows only that one still tells the payer not to pay again.
+    `EvmSender.alreadySettledTx(text)` gives the tx, and null for a payment still pending.
+  - The example's HTTP routes answer `settlement_pending` with the tx in `transaction`, which is empty
+    while the payment is really pending.
+  - A payment still pending keeps its answer word for word, now also after its window has closed
+    (that refusal said nothing had been sent).
+  - Nor does a payment still pending hear a refusal by the payer's limits, the blocklist or the split
+    ceiling when `settle` gets it again. On a session open, drain mode, the caller's own limits, the
+    minimum deposit and the blocklist are still answered first.
+  - The record is in memory. After an upgrade a replay gets the older answers. It holds 10,000
+    authorizations; when full, it drops those closed for more than a day, then the one whose window
+    closes first. It used to drop every closed one at once.
+- **A session deposit still pending is no longer answered "request a fresh intent"** when its
+  `openSession` is re-sent after the intent expired. A payer could sign a second deposit while the
+  first could still land. It is answered `#settlementPending`, naming the first tx.
+- **Recovery runbook: three steps could pay someone twice.** §1 now looks first for a receipt, a session
+  or an earlier refund, sends session deposits to §4, and says to resend a purchase only to whoever it
+  was first delivered to, or to someone who signs with the paying address. A charge paid to a split is
+  never refunded in full from the canister's address, which never held it. §7: no manual refund or
+  delivery while the payer can still re-send the charge and turn it into a receipt.
+- **`evmTxHash` is no longer described as proof of a deposit.** The MCP's `open_session` text, its
+  README and the SDK's type comment called it proof of the deposit. The canister does not read
+  that field for a session: it needs an EIP-3009 `authorization`. USDC sent on its own opens nothing.
+  The refund on close goes to `authorization.from`, not to `evmSender`.
 - **Avalanche mainnet: the third RPC provider had stopped resolving.** `EvmRpc.rpcServices(43114)`
   listed `https://avax.meowrpc.com`, whose host no longer resolves (probed 2026-12-24;
   DefiLlama/chainlist#3249 reported it in 2026-10). ic402 queries all three providers and needs
@@ -45,15 +222,44 @@ in `Gateway.mo`. Two dead RPC defaults are replaced in the client.
 - **The example canister holds EVM payments to the EVM floor.** A `paymentBelowFloor(network,
   path)` helper in `example/main.mo` applies `gate.evmPaymentBelowFloor` to an `eip155:*`
   payment and `gate.cyclesBelowFloor` to the rest. It is used:
-  - with `#settle` on `search`, `getContent`, `submitServiceRequest` and the paid HTTP routes, and
-    on the facilitator's `/settle`, after it parses the payment;
+  - with `#settle` on `search`, `getContent`, `submitServiceRequest` and the paid HTTP routes;
   - with `#sessionOpen` on `openSession`.
 
-  `/verify` sends nothing and keeps the base floor. So does the EVM buyer's confirm and dispute
-  admission (`facilitatorAdmit`). The controller-only `settleToSplit` hook has no floor check, as
+  The EVM buyer's confirm and dispute admission (`facilitatorAdmit`) keeps the base floor. The
+  controller-only `settleToSplit` hook has no floor check, as
   before. Each check sits in the method that awaits `gate.settle*` or `gate.openSession`, which is
   where the depths count from. An EVM payment between 500B and its floor now gets the route's
   low-cycles answer before the signature check, instead of the sender's refusal after it.
+- **`@ic402/client`: the error for a 402 answer to a paid request has a new message, and `detail`.**
+  The message was the first 200 characters of the server's body. It now continues with the time until
+  which the signed payment can still be settled, so do not parse it or pass it to
+  `isSettlementPendingBody` or `isSettlementRetryBody`. `detail` is `{ body, validBefore }`: the
+  server's whole answer, and that time in unix seconds as a `bigint` (`JSON.stringify` of the error
+  throws without a replacer). `settlementError402` takes an optional `validBefore`.
+- **`@ic402/client`:** `findPaymentOption` and `probeX402` take an optional `asset` and then return the
+  cheapest option in that token.
+- **MCP `fetch_x402`** pays the cheapest USDC option on the requested chain. Before, a cheaper offer in
+  another token on that chain made it refuse.
+- **MCP `open_session`** no longer sends a placeholder transaction hash with an EIP-3009 authorization.
+- **Dependencies.** `viem` 2.58.15, which brings `ws` 8.23.1 (GHSA-37g9-w4hg-h9qr; the client opens no
+  WebSocket itself), and `@icp-sdk/core` 6.1.5, which refuses a query answer that carries
+  no signature. If your app uses `@icp-sdk/core` itself, move it to 6.1.5 too.
+
+### Added
+
+- **Example: `precheckEvmPayment(sig, expectedAmount)`**, a controller-only query over
+  `Gateway.precheckEvmPayment`.
+
+### Documentation
+
+- **Never bring back old state once a canister has paid anything out** (a snapshot, a reinstall with an old
+  copy, `skip_pre_upgrade`): it pays again what it already paid. New section in `docs/upgrade-safety.md`.
+  This is not new in this version, and nothing in the code prevents it yet.
+- **The signature-check rate does not bound the whole cost of a flood.** The payment header is parsed
+  before the bucket: about 22M instructions for an ordinary 1 KB header, up to about 190M for one at the
+  new 8,192-character cap, and 260M in the example, which then tries the legacy parser (the last two are
+  estimates). Only the cycle floor stops that. The `perMinute x 1,440 x 0.1B` figure covers the
+  signature checks only, so do not size a cycle buffer from it alone.
 
 ### CI
 

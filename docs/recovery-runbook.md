@@ -45,13 +45,14 @@ incident.
 | `openSession` returned `#err(#settlementPending("EVM deposit broadcast but not yet confirmed (tx …) — no session was created…"))` | Deposit may or may not have landed in the shared pool; **no session exists** | §4 |
 | You are about to upgrade the canister | Transient recovery state (parked txs, pending-deposit tracker) would be wiped | §5 |
 | A marketplace job returned `"Settlement failed: …"` and rests in `#Verified` | Nothing moved; the buyer's payment is still in the pool | §6 |
-| EVM charge or `openSession` returned `#settlementPending("This EIP-3009 authorization was already broadcast by this canister …")` (2.22.0) | Nothing new was sent; the earlier broadcast named in the text may have paid | §1 |
+| EVM charge or `openSession` returned `#settlementPending("This EIP-3009 authorization was already broadcast by this canister …")` (2.22.0) | Nothing new was sent; the earlier broadcast named in the text may have paid, and may have been refunded or delivered since | §4 if the earlier tx was a session deposit (the answer does not say; §1, step 1 tells how to see it), else §1 |
+| The same, but the text goes on "… in tx … **and settled there**: a receipt was already issued for it …" (2.31.0; over HTTP, `settlement_pending` with that tx in `transaction`) | The payer paid once, in that tx, and a receipt was issued for it (or a session opened on it) | Not stuck — never refund or deliver on this answer alone. If the payer says it got nothing, look that tx up in your own records (§1, step 1) |
 | EVM charge returned `#settlementPending("EIP-3009 transfer tx … reverted, but the authorization is already used on chain …")` (2.22.0), or `openSession` the same for its deposit | Another tx may have moved the payer's funds to the canister's EVM address; **no receipt, no session** | §1 (charge), §4 (deposit) |
 | EVM charge returned `#settlementPending("EIP-3009 broadcast call rejected (…)…")`, or `openSession` `#err(#settlementPending("EIP-3009 deposit call failed and whether it was broadcast is unknown …"))` (2.22.0) | **Unknown**, and there is **no tx hash**: the authorization may or may not have been broadcast | §1 (charge), §4 (deposit) |
 | ICP charge `settle()`/`settleFrom()` returned `#settlementPending("Ledger call rejected (…)")` (2.20.0) | **Unknown**: the payer may have been charged; no receipt; the nonce stays locked. 2.21.0, with `setLedgerDedup` on and a `settleFrom` charge: the payer's `settleFrom` with the same payment resolves it | §7 |
 | A charge returned `#policyDenied("A settlement with this payment is already in progress — retry this same payment …")` (2.22.0) | Nothing of this payer's is known to have moved: an attempt naming a **different** payer holds this payment | Not stuck — retry the same payment shortly (preferred), or pay anew |
 | An EVM charge or session open returned `#policyDenied("Another payment from this payer … is still settling … retry this same payment …")`, or a "Could not check this transfer …" / "The canister's budget for checking payments … is spent …" refusal (2.23.1; over HTTP, `errorReason: "settlement_retry"`) | Nothing was signed or sent | Not stuck — retry the same payment shortly |
-| An EVM payer is refused with "This payer's last transfer, sent by this canister, reverted on chain … or has not confirmed yet … refused until …" (2.23.1) | Its sent transfer reverted with the authorization unused (funds moved, a payer with code, or a token paused), or cancelled by the payer (the token's events show it, Unreleased), or its events could not tell which (Unreleased; before, 5 minutes): an hour. Or the authorization was used and executed first by another transaction (the funds arrived), or the transfer had not confirmed within the polls: 5 minutes | Read the answer the payment got (§1/§4): if another transaction executed the authorization, the payment arrived without a receipt; if it says the events "could not tell which", check the chain. Then wait, or once the cause is fixed lift it with `Gateway.liftEvmPayerCooldown(chainId, token, from)`, or every one with `Gateway.clearEvmPayerCooldowns()` (the example's controller-only methods) |
+| An EVM payer is refused with "This payer's last transfer, sent by this canister, reverted on chain … or has not confirmed yet … refused until …" (2.23.1) | Its sent transfer reverted with the authorization unused (funds moved, a payer with code, or a token paused), or cancelled by the payer (the token's events show it, 2.26.0), or its events could not tell which (2.26.0; before, 5 minutes): an hour. Or the authorization was used and executed first by another transaction (the funds arrived), or the transfer had not confirmed within the polls: 5 minutes | Read the answer the payment got (§1/§4): if another transaction executed the authorization, the payment arrived without a receipt; if it says the events "could not tell which", check the chain. Then wait, or once the cause is fixed lift it with `Gateway.liftEvmPayerCooldown(chainId, token, from)`, or every one with `Gateway.clearEvmPayerCooldowns()` (the example's controller-only methods) |
 | An EVM charge, session open, close or sweep failed with "Insufficient ETH for gas …", or is refused with "This canister cannot pay gas on chain … refused until …" (2.23.2) | A stop's refusal sent nothing. The canister's EVM address holds too little of the chain's native token, and every send on that chain is stopped for 10 minutes. The send that failed with "Insufficient ETH for gas" was signed, and a provider may have accepted it | Fund the address (`getEvmAddress()` / the gateway recipient) with the chain's native token, then lift the stop with `Gateway.liftEvmGasStop(chainId)` (the example's controller-only method), or wait 10 minutes; lift only once the top-up is confirmed, since the next send signs. Expired sessions and job payouts the stop refused are retried by their sweeps and go through on the first tick after. The send that failed with "Insufficient ETH for gas" names its signed tx ("refused signed tx 0x…"). Since 2.25.0 a close leg or job payout that failed this way is parked under that tx (the close returns `#settlementPending("EVM … was signed, but the providers refused it for lack of gas …")`): reconcile it with `reconcileSession` (§2) or `reconcileJob` (§6), not by sending it again. Usually it never lands: pay it by hand only once it is shown dead, that is, the hash is not on chain, and the canister's account nonce has moved past it (a transaction the canister sent after it has been mined) or no provider knows the hash (§2, "appears not to have landed"; §6, *A parked tx that never landed*). Earlier versions reopened a payer's close and retried a payout, and a timer close rested in `#closing` with no parked tx: make the same check on that hash first, then §2, "no parked tx". A sweep or other send that failed this way: make the same check before sending the same transfer again. A chain you do not mean to fund belongs out of `evmChains` |
 | ICP `openSession` returned `#err(#settlementPending("Deposit rejected (…) … Session … is parked #closing …"))` (2.21.0) | **Unknown**: the deposit is in that session's escrow subaccount, or never arrived | §7 |
 | ICP close returned `#settlementPending("Settle leg rejected (…)")` (2.20.0), session rests `#closing` | **Unknown**: the escrow is either intact or already settled to the recipient | §7 |
@@ -80,10 +81,21 @@ Since 2.22.0 three more answers land here:
   …"); the server nonce that call came with is unlocked, since nothing of it moved. Resolve the
   named tx with the steps below. If the text says the broadcast is still in flight (no hash), wait
   for the first attempt's answer.
+  2.31.0: this answer, without "and settled there", means no receipt had been issued and no session
+  opened for that tx when it was given (the first attempt may still be running). It stays the same after you refund or deliver
+  by hand, so it is no sign that something is still owed (step 1).
+  A replay of an authorization that ended in a receipt or a session is final, and says so: "… in tx …
+  **and settled there**: a receipt was already issued for it …". Anyone can send that replay (the
+  authorization is public on chain), so it is not a claim to be paid back. Before, a settled
+  payment's replay did not say that it had settled, or, with its nonce used or its window
+  closed, asked for a new payment. The canister remembers this in memory: after an upgrade (or once
+  10,000 newer authorizations have pushed the entry out, a day past its window at the earliest
+  unless all of them came within a day) a replay gets those older answers, or a
+  failed simulation, whatever the first payment became. So check your own records first (step 1).
 - **A broadcast call that was itself rejected** ("EIP-3009 broadcast call rejected (…): the
   transfer may or may not have been broadcast …"). There is no tx hash to poll. The daily
   reservation is released and the authorization stays claimed, so the canister never sends it
-  again. Check the authorization (*Checking an authorization on chain*, below): used → step 3;
+  again. Check the authorization (*Checking an authorization on chain*, below): used → step 4;
   unused → a broadcast copy can still execute until its `validBefore`, so the payer re-pays only
   after that (golden rule 3).
 - **A revert after another tx used the authorization.** Anyone can submit
@@ -91,7 +103,7 @@ Since 2.22.0 three more answers land here:
   same authorization first. When a transfer reverts, settle reads the token's `authorizationState`:
   still unused → `#settlementFailed`, nothing moved; unreadable ("… could not be checked …") →
   `#settlementPending`, go to *Checking an authorization on chain* below. When it reads used,
-  settle then reads the token's events for that payer and nonce (Unreleased; before, every "used"
+  settle then reads the token's events for that payer and nonce (2.26.0; before, every "used"
   was the pending answer below):
   - `#settlementFailed("… the payer cancelled the authorization on chain (AuthorizationCanceled),
     so nothing moved …")` → final: nothing moved and nothing can (a cancelled authorization never
@@ -99,7 +111,7 @@ Since 2.22.0 three more answers land here:
     that, or once you lift its cooldown.
   - `#settlementPending("… reverted because another transaction had already executed the same
     authorization …: the payment ARRIVED through that transaction …")` → the funds are at the
-    canister's EVM address (or the split it settled to), with no receipt: step 3 directly, no
+    canister's EVM address (or the split it settled to), with no receipt: step 4 directly, no
     re-poll needed.
   - `#settlementPending("… reverted, but the authorization is already used on chain … and the
     token's events could not tell which (…). Funds may have arrived …")` → the event read failed,
@@ -108,23 +120,49 @@ Since 2.22.0 three more answers land here:
 
 **Do:**
 
-1. **Do not deliver value.** No receipt exists; nothing is owed to the payer yet either.
-2. **Re-poll by tx hash** — `confirmEvmTransaction(chainId, txHash)` (read-only, never
+1. **Look for what this payment already got**, before anything else. The payer may have sent it twice
+   and lost the first answer, or someone may be replaying a payment that was dealt with. Take the tx in
+   the answer, the payer and the amount, and check:
+   - **A receipt or a session**, in your own records (receipts, orders, grants, jobs by receipt;
+     sessions by `evmDeposit.txHash`). If it has one, the payment is complete: do not refund it or
+     deliver it a second time. To resend what was bought, send it only to the account or address it
+     was first delivered to, or to someone who signs a message you choose with the paying address.
+     Knowing the tx or the authorization proves nothing: both are public on chain.
+   - **A session deposit**: the tx is in `listPendingEvmDeposits()`, or the payer was opening a
+     session with it (the replay may have come in as a charge). Stop here and go to §4. Never
+     `sweepEvm` it from this section: `reconcileEvmDeposit` may have refunded it already, or would
+     refund it again.
+   - **An earlier refund or delivery by hand**: in your notes, a `#refunded` answer from
+     `reconcileEvmDeposit`, or on a block explorer a transfer of that amount from the canister's EVM
+     address to `authz.from` after the tx (it may also be another payment's: compare it with your
+     records). If there is one, stop: nothing more is owed.
+2. **None of these: do not deliver value yet.** Nothing is owed to the payer yet either.
+   **Re-poll by tx hash** — `confirmEvmTransaction(chainId, txHash)` (read-only, never
    broadcasts), or a block explorer. `confirmEvmTransaction` is a `Gateway` library method — a
    receipt poll (`Gateway.mo:1035`); the reference example calls it internally for job reconciliation
    (`main.mo:171`) but does **not** expose a public endpoint — expose one controller-gated, or use
-   an explorer. `#pending` means the providers agree it is not mined yet; `#err` (Unreleased: also
+   an explorer. `#pending` means the providers agree it is not mined yet; `#err` (2.26.0: also
    when the last poll ended in a provider error or a disagreement, which used to be `#pending`)
    means the chain could not be read. Both mean "status unknown": poll again, never re-send.
-3. **If it confirms** (`status == 1`): the funds ARE at the canister's EVM address, but no receipt
-   was issued and there is **no in-band API to mint one retroactively**. Operator decision,
-   out-of-band: deliver the value manually, or refund the payer via `sweepEvm(chainId, token,
-   authz.from, amount)`. Do not do both.
-4. **If it reverted**: the canister's tx moved nothing, but another tx may have executed the same
-   authorization. Check the authorization (below). Unused: no funds moved, and the payer can
-   re-sign a fresh authorization and pay again normally. Used: handle it as step 3.
-5. **If it stays pending**: keep polling. Only after the authorization's `validBefore` has passed
+3. **If it stays pending**: keep polling. Only after the authorization's `validBefore` has passed
    (golden rule 3) is it safe to have the payer re-pay with a fresh signature.
+4. **If it confirmed** (`status == 1`): the payment arrived, but no receipt was issued and there is
+   **no in-band API to mint one retroactively**. First see where it went: the `to` of the tx's
+   `Transfer` event.
+   - **To the canister's EVM address** (`settle`, `settleFrom`): operator decision, out-of-band:
+     deliver the value manually, or refund the payer via `sweepEvm(chainId, token, authz.from,
+     amount)`. Do not do both.
+   - **To a split** (`settleToSplit`): the canister never held the payment. The whole amount is at the
+     split's address; when someone distributes the split, the finder gets its share and the canister
+     only the rest. **Never `sweepEvm` the full amount**: it would come out of other payers' session
+     deposits in the canister's address. Deliver the value manually; that is the right end in most
+     cases. If you must refund: have the split distributed (anyone can, on the 0xSplits push split),
+     check on chain that the canister's share arrived, and `sweepEvm` at most that share to
+     `authz.from`. The finder's share never reaches the canister: agree with the payer who returns it,
+     and never take it out of the canister's address beyond revenue you know is yours.
+5. **If it reverted**: the canister's tx moved nothing, but another tx may have executed the same
+   authorization. Check the authorization (below). Unused: no funds moved, and the payer can
+   re-sign a fresh authorization and pay again normally. Used: handle it as step 4.
 
 **Checking an authorization on chain (2.22.0).** Read the token contract's view
 `authorizationState(address authorizer, bytes32 nonce)` (a block explorer's *Read Contract* tab,
@@ -132,14 +170,16 @@ or an `eth_call`). `authorizer` is the payer's address (`authorization.from`); `
 authorization's 32-byte nonce, from the payer's signed payment.
 - `false`: no tx has executed it. Nothing moved; it can still execute until `validBefore`.
 - `true`: a tx executed it, or the payer cancelled it. After a revert ic402 now reads the token's
-  events itself (Unreleased) and answers cancelled or arrived when they are clear; you need the
+  events itself (2.26.0) and answers cancelled or arrived when they are clear; you need the
   steps below only when its answer says the events "could not tell which". Read the token's
   events for that authorizer and nonce: USDC emits `AuthorizationUsed` for an execution and
   `AuthorizationCanceled` for a cancellation (confirm your token does).
   - `AuthorizationCanceled`: nothing moved.
   - `AuthorizationUsed`: look at the `Transfer` the same transaction emits right after it. From the
-    payer to the canister's EVM address (the signed `to`), of the signed value: the funds arrived
-    and no receipt exists, so treat it as step 3 (deliver or refund with `sweepEvm`, not both).
+    payer to the signed `to` (the canister's EVM address, or for `settleToSplit` the split), of the
+    signed value: the payment arrived. Check for a receipt first (step 1); if there is none, it is
+    step 4 (deliver or refund, not both; a payment to a split is never refunded in full from the
+    canister's address).
     Anything else: the payer used that nonce with another authorization it signed (an EIP-3009
     nonce belongs to the payer, not to one authorization), so nothing reached the canister through
     this payment.
@@ -194,7 +234,7 @@ a double-pay from the shared pool), and `#closing` sessions are never GC'd.
      from the session record (settle leg reverted ⇒ `consumed` → recipient AND remainder → payer
      both still owed; refund leg reverted ⇒ only the remainder → payer is owed — the settle leg
      had already confirmed), then `forceResolveSession` + `sweepEvm` each owed amount.
-   - `#err("Confirm RPC failed …")` → transient; retry later. Since Unreleased this also covers a
+   - `#err("Confirm RPC failed …")` → transient; retry later. Since 2.26.0 this also covers a
      receipt read that ended in a provider error or a disagreement (it used to read "still
      pending").
    - `#err("Session is #closing with its settle leg parked, but that leg's send was rejected and no
@@ -364,13 +404,13 @@ broadcast** (the refund leg) on confirmation. Outcomes:
   authorization unused. (Before 2.25.0 a revert alone dropped the entry, even
   when another tx had executed the authorization and the deposit had arrived.)
 - `#reverted` also when the deposit tx reverted, its authorization reads used, and the token's
-  events show the payer cancelled it (Unreleased): nothing arrived and nothing can.
+  events show the payer cancelled it (2.26.0): nothing arrived and nothing can.
 - `#err("deposit tx reverted because another transaction had already executed its authorization:
-  the deposit ARRIVED through that transaction …")` (Unreleased) → the events show the deposit
+  the deposit ARRIVED through that transaction …")` (2.26.0) → the events show the deposit
   arrived at the canister's EVM address. Return it with `sweepEvm` to the payer's EVM address. The
   entry is kept, as below: note the tx hash as handled.
 - `#err("deposit tx reverted, but its authorization is used on chain … and the token's events could
-  not tell which …")` (Unreleased; 2.25.0 without the last part)
+  not tell which …")` (2.26.0; 2.25.0 without the last part)
   or `#err("deposit tx appears not to have landed (…), but its authorization is used on chain …")`
   (2.22.0; the events are not read here, since there is no reverted tx to anchor the window) →
   the canister's deposit tx moved nothing, but another tx executed the
@@ -382,7 +422,7 @@ broadcast** (the refund leg) on confirmation. Outcomes:
   not be checked …")` or `#err("deposit tx appears not to have landed (…); whether its
   authorization was executed by another transaction could not be checked …")` → the entry is
   kept; retry later.
-- `#err("receipt poll failed: Receipt read failed (…) …")` (Unreleased) → the receipt reads ended
+- `#err("receipt poll failed: Receipt read failed (…) …")` (2.26.0) → the receipt reads ended
   in a provider error or a disagreement: the chain could not be read. Before, this answered
   `#stillPending`. The entry is kept; retry later.
 - `#err("receipt poll rejected: … — the entry is kept; retry reconcile")` (2.25.0) →
@@ -391,11 +431,14 @@ broadcast** (the refund leg) on confirmation. Outcomes:
   and `pendingEvmDepositCount()` dropped, so check the deposits listed before an upgrade against
   what you reconciled.
 - `#stillPending` → deposit tx not yet mined; entry retained — retry later.
-- `#notFound` → not tracked: wrong hash, already reconciled by a concurrent call (the entry is
-  claimed synchronously exactly so two reconciles can't double-refund), or the tracker was wiped
-  by an upgrade (§5). For the upgrade case: the tx hash from the client's `#settlementPending`
-  error is the only trace — verify it on-chain; if it mined, refund manually via `sweepEvm` to the
-  payer's EVM address.
+- `#notFound` → not tracked: wrong hash, already reconciled by an earlier or concurrent call (the
+  entry is claimed synchronously exactly so two reconciles can't double-refund), or the tracker was
+  wiped by an upgrade (§5). If the hash comes from an "already broadcast" answer (§1), it was not
+  wiped: an upgrade forgets those answers too. Then the deposit was refunded already, its refund is
+  the parked tx of an `#err` below, its tx reverted (below), its open is still running, or it was a
+  charge (§1, step 2): do not `sweepEvm` before you know which. For the upgrade case: the tx hash
+  from the client's `#settlementPending` error is the only trace — verify it on-chain; if it mined
+  and you have not refunded it, refund manually via `sweepEvm` to the payer's EVM address.
 - `#err("refund reverted on-chain …")` / `#err("refund failed (nothing broadcast): …")` → entry
   restored; retry `reconcileEvmDeposit` later.
 - `#err("refund broadcast but not confirmed (tx …) — verify on-chain before retrying to avoid
@@ -424,7 +467,7 @@ broadcast** (the refund leg) on confirmation. Outcomes:
 age) for triage; `pendingEvmDepositCount()` is the watch metric.
 
 **A deposit that reverted after another tx used its authorization (2.22.0).** No session exists
-and the deposit is **not** tracked, so `reconcileEvmDeposit` cannot reach it. Since Unreleased the
+and the deposit is **not** tracked, so `reconcileEvmDeposit` cannot reach it. Since 2.26.0 the
 open reads the token's events when the authorization reads used:
 - `#err(#settlementFailed("EVM deposit reverted on-chain (tx …) and the payer cancelled the deposit
   authorization on chain …: no funds moved …"))` → nothing arrived; nothing to do.
@@ -457,8 +500,9 @@ Parked/pending recovery state is **transient — NOT in the stable snapshots**
 ([`upgrade-safety.md`](upgrade-safety.md), "Transient in-flight state"): the pending inbound
 deposit tracker (§4), the parked close-tx hashes (§2), and the drain-mode flag itself are all
 wiped by an upgrade, and so are the record of which EIP-3009 authorizations were broadcast
-(2.22.0, §1: an upgrade allows one more broadcast per authorization) and the in-flight markers on
-closes and recoveries. Session **records** (including ones in `#closing`) and EVM pool allocations
+(2.22.0, §1: an upgrade allows one more broadcast per authorization) or already settled
+(2.31.0, §1: after it a replay is no longer told "and settled there"), and the in-flight markers
+on closes and recoveries. Session **records** (including ones in `#closing`) and EVM pool allocations
 DO survive — but a `#closing` session that crosses an upgrade loses its parked tx hash, leaving
 only the `forceResolveSession` + `sweepEvm` path.
 
@@ -501,8 +545,8 @@ an empty escrow. Marketplace jobs: §6, *Upgrading to 2.22.0*.
 ## §6 Marketplace job stuck in `#Verified` (operator payment failed)
 
 **What happened:** `settleJob` reserved `#Settling`, the payment to the operator failed (an ICRC-1
-error such as a short pool, or an EVM job whose operator never called `setEvmPayout`), and the job
-was rolled back to `#Verified`. No funds moved. (An EVM payment that was signed but refused for gas
+error such as a short pool, or an EVM job whose operator never called `setEvmPayout`; only the
+operator of a registered service can), and the job was rolled back to `#Verified`. No funds moved. (An EVM payment that was signed but refused for gas
 is not rolled back: a provider may have accepted it, so the job parks `#Settling` under its tx,
 for `reconcileJob`; see below.) Before v2.17.6 nothing could move a `#Verified` job.
 Since 2.22.0 the expiry sweep settles a `#Verified` job on its own (one whose dispute window
@@ -712,15 +756,23 @@ transfer it committed. Then:
   below.
 
 *Manual steps* (setting off, HTTP charges, or past the cases above):
+
+**Not while the payer can still re-send the charge.** While the canister keeps the transfer of a
+`settleFrom` charge made with `setLedgerDedup` on, the payer's re-send can still turn it into a
+receipt (and move the funds, if the first transfer had not). A manual refund or delivery before then
+lets the payer collect twice. Until the transfer is gone, the only resolution is the payer's own
+`settleFrom` with the same payment. It is gone once a re-send answered that the charge is past the
+ledger's 24-hour window (`#TooOld`) or that the ledger's fee changed (`#BadFee`), once the canister
+was upgraded, or 24 hours past the nonce's expiry. With the setting off, or through `settle`, none
+was kept.
+
 1. Do not deliver, and tell the payer not to pay again yet.
 2. Look on the ledger for an `icrc2_transfer_from` from the payer to the canister's recipient account
    for the charged amount, around the time of the call. With `setLedgerDedup` on, its memo is the
    payment's nonce.
-3. If it landed, deliver (or refund the payer) out of band. If it did not, the payer pays again with a
-   fresh 402 challenge. With `setLedgerDedup` on and a `settleFrom` charge still re-sendable (the
-   ledger had not answered `#TooOld`/`#BadFee`), have the payer pay anew only after their allowance
-   for the old payment has expired or been revoked; otherwise a later re-send of the old payment
-   could also land.
+3. If it landed, look for its block index in your receipts (`txHash`): a re-send may have issued one,
+   and then the charge is complete. With no receipt, deliver or refund the payer out of band, not
+   both. If it did not land, the payer pays again with a fresh 402 challenge.
 
 ## Method reference
 

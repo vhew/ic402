@@ -83,11 +83,12 @@ const client = new Ic402Client({
 });
 
 // The trailing [] is the Candid `opt PaymentSignature` — empty on the first call.
-const results = await client.call('search', ['what is x402?', []]);
+// maxAmount is the most this call may pay; the SDK refuses to pay without it.
+const results = await client.call('search', ['what is x402?', []], undefined, { maxAmount: 1_000n });
 console.log(results);
 ```
 
-**What's happening:** the first call returns `#paymentRequired` with a single-use server nonce, so the SDK does an ICRC-2 `icrc2_approve` on the ckUSDC ledger and retries with a `PaymentSignature` in the trailing argument — the canister settles via `icrc2_transfer_from` and returns `#ok`. An ICP settle costs the canister <$0.001 in cycles, which is why this rail is the right one for micropayments ([`costs-and-rails.md`](costs-and-rails.md) §3).
+**What's happening:** the first call returns `#paymentRequired` with a single-use server nonce, so the SDK checks the price against `maxAmount`, does an ICRC-2 `icrc2_approve` on the ckUSDC ledger and retries with a `PaymentSignature` in the trailing argument — the canister settles via `icrc2_transfer_from` and returns `#ok`. An ICP settle costs the canister <$0.001 in cycles, which is why this rail is the right one for micropayments ([`costs-and-rails.md`](costs-and-rails.md) §3).
 
 ## 5. A streaming session
 
@@ -102,14 +103,14 @@ const voucherKey = Ed25519KeyIdentity.generate(); // per-session signing key
 const sessionAgent = await HttpAgent.create({ host: 'http://localhost:4944', identity: voucherKey, shouldFetchRootKey: true });
 
 const session = await client.openSession(
-  {},
+  { maxDeposit: 50_000n }, // the most it may deposit; the SDK refuses to open without it
   {
     sign: (payload) => voucherKey.sign(payload),
     getPublicKey: async () => voucherKey.getPublicKey().toRaw(),
     actorFactory: (id) => createExampleActor(sessionAgent, id),
   },
 );
-// Deposits the intent's suggestedDeposit (50,000 units = $0.05 in the example).
+// Deposits min(suggestedDeposit, maxDeposit): the example suggests 50,000 units ($0.05).
 
 const answer = await session.call('sessionQuery', ['what is x402?']); // 500 units/call
 console.log(answer, session.consumed, session.remaining);
@@ -195,7 +196,7 @@ Two practical notes:
 |-----|--------------|
 | [`security-model.md`](security-model.md) | **Before mainnet.** The library is not secure-by-default — four access-control checks live only in `example/main.mo`, and the controller key is the whole trust root. |
 | [`costs-and-rails.md`](costs-and-rails.md) | Choosing ICP vs EVM vs sessions per payment size; the cycle buffer an operator must hold. |
-| [`x402-compliance.md`](x402-compliance.md) | x402 v2 conformance of the EVM rail; the self-hosted facilitator HTTP endpoints (`/verify`, `/settle`, `/supported`, `/discovery/resources`). |
+| [`x402-compliance.md`](x402-compliance.md) | x402 v2 conformance of the EVM rail; the facilitator library functions, for a trusted caller, and `/discovery/resources`. |
 | [`upgrade-safety.md`](upgrade-safety.md) | Upgrading a live canister that embeds ic402's stable state (and holds funds). |
 | [`../packages/client/README.md`](../packages/client/README.md) | Full `@ic402/client` API reference. |
 | [`../example/main.mo`](../example/main.mo) | The reference wiring for every feature — the baseline to copy, not the README quick start. |

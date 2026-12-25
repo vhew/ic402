@@ -3,6 +3,7 @@
 /// Signs and submits EVM transactions using the canister's threshold ECDSA key.
 /// Provides both generic transaction sending and ERC-20 transfer helpers.
 
+import Types "Types";
 import EvmUtils "EvmUtils";
 import EvmRpc "EvmRpc";
 import EvmAddress "EvmAddress";
@@ -379,6 +380,33 @@ module {
     # " authorization unused on chain, sign a fresh one.";
   };
 
+  /// 2.31.0: the answer to a settle or session open whose authorization already ended in a receipt or
+  /// a session: the first answer was lost, or someone copied the authorization from the chain. It
+  /// hands nothing over: the authorization is public there. #settlementPending like
+  /// alreadyBroadcastText and with the same opening, although it is final: a host that has not read
+  /// this text then still says "do not pay again", where a refusal reads as "no funds moved".
+  /// Contains "do NOT retry payment", which @ic402/client reads as funds moved, not retryable.
+  public func alreadySettledText(txHash : Text) : Text {
+    ALREADY_BROADCAST_IN # txHash # SETTLED_THERE
+    # ": a receipt was already issued for it (or a session opened on it) and nothing more is owed"
+    # " — do NOT retry payment. It is not sent again, and this answer delivers nothing. If the first"
+    # " answer was lost, give this canister's operator that tx.";
+  };
+
+  let ALREADY_BROADCAST_IN : Text = "This EIP-3009 authorization was already broadcast by this canister in tx ";
+  let SETTLED_THERE : Text = " and settled there";
+
+  /// The settling tx an alreadySettledText answer names; null for any other text, one still pending
+  /// included. An HTTP route names it beside `settlement_pending` (example/main.mo, settleResultJson).
+  public func alreadySettledTx(answer : Text) : ?Text {
+    let ?rest = Text.stripStart(answer, #text ALREADY_BROADCAST_IN) else return null;
+    let ?tx = Text.split(rest, #char ' ').next() else return null;
+    if (Text.startsWith(rest, #text(tx # SETTLED_THERE))) { ?tx } else { null };
+  };
+
+  /// What AuthorizationGuard remembers of an authorization: #settled(tx) when it ended in a receipt
+  /// or a session; #broadcast while it is claimed otherwise (in flight, unconfirmed, or reverted).
+  public type RememberedAuthorization = { #broadcast; #settled : Text };
 
   /// The EIP-3009 authorizations a sender has broadcast, so the same one is never broadcast
   /// twice. An authorization is single-use on chain, so a second broadcast can only revert — and
@@ -391,30 +419,56 @@ module {
   /// An entry is claimed synchronously before the broadcast's first await (so two concurrent
   /// settles of one authorization cannot both send), released when the send fails before
   /// broadcast, and otherwise kept until the authorization's validBefore, capped at 24 hours;
-  /// the chain refuses it after validBefore anyway. At most 10_000 entries: when full, expired
-  /// entries are dropped first, then the one expiring soonest, so an attacker filling the set
+  /// the chain refuses it after validBefore anyway. At most 10_000 entries: when full, those a day past
+  /// their expiry are dropped first (a payer may still ask about a newer one), else the one that
+  /// expired or expires soonest, so an attacker filling the set
   /// (each entry costs the canister a broadcast) can at worst re-enable one replay per entry
   /// evicted. Transient: an upgrade forgets it, which re-allows one replay per authorization.
+  ///
+  /// An entry also records that its broadcast ended in a receipt or a session (noteSettled), so a
+  /// replay hears that instead of "pending" (`lookup`). An expired entry stays until it is dropped as
+  /// above; while it does, a settled authorization, or one past its validBefore, is not claimed again.
   public class AuthorizationGuard() {
     let MAX_ENTRIES : Nat = 10_000;
     let MAX_TTL_SECONDS : Nat = 86_400;
-    let entries = HashMap.HashMap<Text, { expiresAt : Nat; txHash : ?Text }>(16, Text.equal, Text.hash);
+    type Entry = { expiresAt : Nat; txHash : ?Text; settled : Bool };
+    let entries = HashMap.HashMap<Text, Entry>(16, Text.equal, Text.hash);
 
     /// The guard key of an authorization.
     public func key(chainId : Nat, token : Text, from : [Nat8], authNonce : [Nat8]) : Text {
       Nat.toText(chainId) # ":" # EvmUtils.bytesToHex(EvmUtils.hexToBytes(token)) # ":" # EvmUtils.bytesToHex(from) # ":" # EvmUtils.bytesToHex(authNonce);
     };
 
+    // Whether `e` refuses another broadcast. Past validBefore it always does: the chain would refuse
+    // that authorization, and its payer must hear of the earlier tx, not "nothing was sent".
+    func holds(e : Entry, validBefore : Nat, nowSeconds : Nat) : Bool {
+      e.settled or e.expiresAt > nowSeconds or validBefore <= nowSeconds;
+    };
+
     /// Claim `k` for a broadcast. #seen(txHash) when it is already claimed and not expired —
     /// txHash is null while that broadcast is still in flight.
     public func claim(k : Text, validBefore : Nat, nowSeconds : Nat) : { #ok; #seen : ?Text } {
       switch (entries.get(k)) {
-        case (?e) { if (e.expiresAt > nowSeconds) { return #seen(e.txHash) } };
+        case (?e) { if (holds(e, validBefore, nowSeconds)) { return #seen(e.txHash) } };
         case (null) {};
       };
       if (entries.size() >= MAX_ENTRIES) { prune(nowSeconds) };
-      entries.put(k, { expiresAt = Nat.min(validBefore, nowSeconds + MAX_TTL_SECONDS); txHash = null });
+      entries.put(k, { expiresAt = Nat.min(validBefore, nowSeconds + MAX_TTL_SECONDS); txHash = null; settled = false });
       #ok;
+    };
+
+    /// What is remembered of `authz` on this chain and token, or null: #broadcast exactly when `claim`
+    /// would answer #seen for an authorization that did not settle. For a caller that has checked
+    /// nothing yet: it changes nothing, and the lengths are checked before anything is decoded.
+    public func lookup(chainId : Nat, token : Text, authz : Types.Eip3009Authorization, nowSeconds : Nat) : ?RememberedAuthorization {
+      if (authz.nonce.size() != 32 or authz.from.size() > 42 or token.size() > 42) { return null };
+      let from = EvmUtils.hexToBytes(authz.from);
+      if (from.size() != 20) { return null };
+      switch (entries.get(key(chainId, token, from, Blob.toArray(authz.nonce)))) {
+        case (?{ settled = true; txHash = ?tx }) { ?#settled(tx) };
+        case (?e) { if (holds(e, authz.validBefore, nowSeconds)) { ?#broadcast } else { null } };
+        case (null) { null };
+      };
     };
 
     /// Forget `k`: its send failed before anything was broadcast, so it may be sent again.
@@ -428,12 +482,21 @@ module {
       };
     };
 
+    /// Record that the broadcast of `k` in `txHash` ended in a receipt or a session. Call it in the
+    /// message that issues it.
+    public func noteSettled(k : Text, txHash : Text) {
+      switch (entries.get(k)) {
+        case (?e) { entries.put(k, { e with txHash = ?txHash; settled = true }) };
+        case (null) {};
+      };
+    };
+
     /// Number of remembered authorizations (expired ones included until pruned).
     public func size() : Nat { entries.size() };
 
     func prune(nowSeconds : Nat) {
       for ((k, e) in Iter.toArray(entries.entries()).values()) {
-        if (e.expiresAt <= nowSeconds) { entries.delete(k) };
+        if (e.expiresAt + MAX_TTL_SECONDS <= nowSeconds) { entries.delete(k) };
       };
       if (entries.size() >= MAX_ENTRIES) {
         var soonest : ?(Text, Nat) = null;
@@ -548,7 +611,7 @@ module {
   public let EXPIRES_TOO_SOON : Text = "Authorization expired, or expires too soon: it must stay valid for at least 120 more seconds, so it cannot expire between the check and its inclusion on chain. Nothing was signed or sent; sign a new one with a later validBefore.";
 
   /// 2.23.1: the refusal when the same payer already has a transfer in flight (see PayerGuard).
-  /// Contains "retry this same payment", which @ic402/client reads as transient (not funds-moved).
+  /// Contains "retry this same payment": nothing of this payment was sent. Not funds-moved.
   public let PAYER_BUSY : Text = "Another payment from this payer, on this chain and token, is still settling, so this one was not sent — retry this same payment in a few seconds, once that one returns.";
 
   /// 2.23.1: the refusal while a payer is cooling down (see PayerGuard.coolDown). Final for now:

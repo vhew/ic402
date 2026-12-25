@@ -1,5 +1,6 @@
 /// ic402 — Policy engine for spending limits, rate limiting, and access control.
 import Types "Types";
+import EvmUtils "EvmUtils";
 import Time "mo:base/Time";
 import HashMap "mo:base/HashMap";
 import Buffer "mo:base/Buffer";
@@ -12,11 +13,27 @@ import Iter "mo:base/Iter";
 import Array "mo:base/Array";
 import Char "mo:base/Char";
 import Debug "mo:base/Debug";
+import Blob "mo:base/Blob";
+import SHA256 "mo:sha2/Sha256";
 
 module {
 
   /// Spending and access control policy configuration.
   public type SpendingPolicy = Types.SpendingPolicy;
+
+  /// 2.22.0 (E9): the policy principal of an EVM payer: the first 29 bytes of
+  /// SHA-256("evm:" # address), where the address is the canonical lower-case 0x form of the
+  /// 20 decoded bytes. Before 2.22.0 the raw `authorization.from` text was hashed, so each
+  /// hex-case spelling of one address got its own daily/rate buckets and escaped a blocklist
+  /// entry made from another spelling. For a lower-case 0x address the result is unchanged, so
+  /// existing buckets and blocklist entries made from lower-case addresses keep working.
+  /// A `from` that is not 20 bytes of hex is hashed as given (its signature cannot verify).
+  public func evmPolicyPrincipal(from : Text) : Principal {
+    let bytes = EvmUtils.hexToBytes(from);
+    let canonical = if (bytes.size() == 20) { EvmUtils.bytesToHex(bytes) } else { from };
+    let hash = Blob.toArray(SHA256.fromArray(#sha256, Blob.toArray(Text.encodeUtf8("evm:" # canonical))));
+    Principal.fromBlob(Blob.fromArray(Array.subArray(hash, 0, 29)));
+  };
 
   // Day number from nanosecond timestamp (86400 seconds per day)
   func dayNumber(timestamp : Int) : Int {
@@ -89,16 +106,20 @@ module {
 
     // ── Access control checks ──
 
-    func checkAccess(policy : SpendingPolicy, caller : Principal) : { #ok; #denied : Text } {
-      // Check blocked
+    func onBlocklist(policy : SpendingPolicy, who : Principal) : Bool {
       switch (policy.blockedCallers) {
-        case (?blocked) {
-          for (b in blocked.values()) {
-            if (Principal.equal(b, caller)) return #denied("Caller is blocked");
-          };
-        };
-        case (null) {};
+        case (?blocked) { Array.find<Principal>(blocked, func(b) { Principal.equal(b, who) }) != null };
+        case (null) { false };
       };
+    };
+
+    /// Whether `who`'s effective policy blocks it. The blocklist alone, for the paying address of an
+    /// EVM session open (evmPolicyPrincipal): the session's limits and any allowlist apply to the
+    /// calling principal, and an allowlist of principals would refuse every address.
+    public func isBlocked(who : Principal) : Bool { onBlocklist(getEffectivePolicy(who), who) };
+
+    func checkAccess(policy : SpendingPolicy, caller : Principal) : { #ok; #denied : Text } {
+      if (onBlocklist(policy, caller)) return #denied("Caller is blocked");
 
       // Check allowed
       switch (policy.allowedCallers) {

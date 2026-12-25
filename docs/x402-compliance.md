@@ -22,13 +22,17 @@ and the explicit statement of what stays non‑standard by nature.
   signature and broadcasts `transferWithAuthorization` itself, via threshold‑ECDSA; since 2.23.1
   it first simulates the call and signs only what the chain says will succeed; a refusal that
   sent nothing and invites the same payment again carries the ic402 `errorReason`
-  `settlement_retry`, beside `settlement_pending`). The spec
+  `settlement_retry`, beside `settlement_pending`; 2.31.0: a replay of a payment that already
+  settled carries `settlement_pending` with the settling tx in `transaction`, which is
+  otherwise empty). The spec
   explicitly blesses "server‑as‑its‑own‑facilitator", so the fused `Gateway.settle` model is
   conformant. 2.24.0: an integrator may offer `payTo` = a 0xSplits referral split and settle it
-  with `settleToSplit` (its own route; the library's built-in challenges and `/settle` keep the
+  with `settleToSplit` (its own route; the library's built-in challenges and `settle` keep the
   canister's address). The standalone facilitator HTTP API (`/verify`, `/settle`, `/supported`) and the
-  discovery Bazaar were **optional** for resource‑server compliance (they make ic402 callable
-  *by third parties* as a facilitator) — these are **now implemented** as well (see Status).
+  discovery Bazaar are **optional** for resource‑server compliance. The example serves the Bazaar
+  listing but **not the facilitator API**: there the caller names the price, so on a public route
+  anyone could have the canister sign, send and pay the gas for a payment of one unit. The library
+  has the functions for a canister that authenticates its resource servers (see Status).
 
 ## Why this was more than a rename
 
@@ -121,9 +125,12 @@ the legacy `x-payment` as a fallback.
 ### exact‑EVM verify rule
 
 `authorization.value == amount` (exact equality, v2 §6.1.2) and `authorization.to == payTo`
-(the canister's own EVM address — this is also the C‑1 payment‑bypass guard). On mismatch the
-error reason maps to the v2 vocabulary (`invalid_exact_evm_payload_authorization_value_mismatch`,
-`recipient_mismatch`, …).
+(the canister's own EVM address — this is also the C‑1 payment‑bypass guard; `verifyPayment`
+refuses any other `payTo` it is given, a referral split included: check a payment to one with
+`precheckEvmPayment(..., ?split)`, then `settleToSplit`). On mismatch the error reason maps to the v2 vocabulary
+(`invalid_exact_evm_payload_authorization_value_mismatch`,
+`invalid_exact_evm_payload_recipient_mismatch`, …). Two are ic402's own: `rate_limited`, and
+`evm_address_not_derived` while the canister has no EVM address yet.
 
 ---
 
@@ -165,8 +172,8 @@ error reason maps to the v2 vocabulary (`invalid_exact_evm_payload_authorization
 | Client | real `resource` (drop empty `{}`), `ic402Nonce` under `extra`, remove dead v1 helper | ✅ done |
 | Client | echo the advertised `accepts[]` entry *verbatim* as `accepted` | ✅ done (client rewrites the canister-built header post-signing; `applyVerbatimAccepted`) |
 | Hardening | cross‑resource amount check on the **HTTP** handlers + at the gateway (before funds move) | ✅ done |
-| Facilitator | `GET /supported` (kinds + signers) | ✅ done |
-| Facilitator | `POST /verify` (off‑chain) + `POST /settle` (v2 `SettlementResponse`) | ✅ done |
+| Facilitator | `/supported` (kinds + signers) | library function only (`Gateway.supportedJson`); not served by the example |
+| Facilitator | `/verify` (off‑chain) + `/settle` (v2 `SettlementResponse`) | library functions only, for a trusted caller (`HttpHandler.parseFacilitatorRequest`, `Gateway.verifyPayment` / `settle`); not served by the example |
 | Discovery | `GET /discovery/resources` (Bazaar) | ✅ done |
 | Wire | HTTP settlement *failures* return a v2 `SettlementResponse` + error‑reason codes | ✅ done |
 | N/A | fiat ISO‑4217 `asset` / role‑constant `payTo` | **unsupported** (ic402 settles concrete on‑chain transfers — no settlement path) |

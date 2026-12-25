@@ -19,15 +19,12 @@ import type {
   ServiceDefinition,
   SessionIntent,
   SessionState,
-  SignedAuthorization,
   Voucher,
 } from './types.js';
 import { signVoucher, type VoucherSigner } from './voucher.js';
 import {
   Ic402Error,
-  settlementError402,
-  paidRequestError,
-  probeX402 as probeX402Url,
+  fetchX402 as fetchX402Url,
   createEvmClient,
   getEvmNonce,
   getFeeData,
@@ -35,24 +32,29 @@ import {
   registerAgent as registerAgentFlow,
   type FetchX402Result,
   type Ic402ErrorKind,
+  type X402PaymentLimits,
 } from './evm.js';
 
 export interface SessionPreferences {
   preferSession?: boolean;
+  /** The most a session may deposit, in atomic units. openSession refuses to open without one. */
   maxDeposit?: bigint;
   autoClose?: boolean;
   idleTimeout?: bigint;
-  /** For EVM sessions: the tx hash proving the USDC deposit on-chain. */
+  /** For EVM sessions: sent as the payment's `signature`. Not a way to deposit: ic402 canisters do
+   *  not read it, and USDC sent to one beforehand opens no session. Pass `authorization`. */
   evmTxHash?: string;
-  /** For EVM sessions: the CAIP-2 network (e.g., "eip155:84532"). Overrides config.network. */
+  /** For EVM sessions: the CAIP-2 network (e.g., "eip155:84532"). Overrides config.network. The
+   *  network alone makes a session an EVM one. */
   evmNetwork?: string;
-  /** For EVM sessions: the payer's EVM address (for refund on close). */
+  /** For EVM sessions: the payer's EVM address. (The refund on close goes to authorization.from.) */
   evmSender?: string;
   /** For EVM sessions: the ERC-20 token contract address. */
   evmToken?: string;
   /** For EVM sessions: the canister's EVM address (settlement recipient). */
   evmRecipient?: string;
-  /** For EVM sessions: the EIP-3009 authorization (signed by the payer). */
+  /** For EVM sessions, required: the EIP-3009 authorization, signed by the payer, that the canister
+   *  pulls the deposit with. */
   authorization?: {
     from: string;
     to: string;
@@ -76,7 +78,7 @@ export interface Ic402ClientConfig {
   identity: Ic402Identity | null;
   /** CAIP-2 network identifier (e.g., "icp:1" for ICP, "eip155:84532" for Base Sepolia) */
   network: string;
-  /** Automatically handle 402 responses (ICP: ICRC-2 approve + retry) */
+  /** Automatically handle 402 responses, up to the call's maxAmount (ICP: ICRC-2 approve + retry) */
   autoPayment?: boolean;
   /** Session preferences */
   sessions?: SessionPreferences;
@@ -112,32 +114,17 @@ export interface SessionHandle {
 const FUNDS_MOVED_MARKER = 'do NOT retry payment';
 
 /**
- * 2.22.0: the canister's busy answer ("A settlement with this payment is already in progress —
- * retry this same payment in a few seconds; …"). It is returned when another caller's attempt with
- * this payment is running, so the caller's funds did not move through that attempt: transient and
- * not funds-moved. Retrying the same payment is preferred; a new payment is also safe.
- * 2.23.1: the EVM refusals that sent nothing carry the same words — the payer has another payment
- * still settling, the chain could not be checked, or too many payments are being checked at once.
- * Over HTTP they arrive as a 402 with errorReason `settlement_retry` (settlementError402).
- */
-const SETTLE_IN_PROGRESS_MARKER = 'retry this same payment';
-
-/**
  * Build the Ic402Error for a canister-returned settle/session error, tagging `fundsMoved` when the
  * canister marked the payment as already moved. Keeps the brittle string match confined to this one
  * spot so downstream (the MCP refund guard) can rely on the structured `fundsMoved` flag instead.
  * `paymentNotSent` is true only for an answer to the UNPAID request (no payment was attached).
+ *
+ * Never retryable, even when the canister says "retry this same payment" (its busy answer): the SDK
+ * cannot re-send a payment, so a retry approves and sends a new one, on the canister's word alone.
  */
 function settleError(text: string, paymentNotSent = false): Ic402Error {
   const fundsMoved = text.includes(FUNDS_MOVED_MARKER);
-  const inProgress = !fundsMoved && text.includes(SETTLE_IN_PROGRESS_MARKER);
-  return new Ic402Error(
-    inProgress ? 'transient' : 'sign_failed',
-    text,
-    undefined,
-    fundsMoved,
-    paymentNotSent,
-  );
+  return new Ic402Error('sign_failed', text, undefined, fundsMoved, paymentNotSent);
 }
 
 /** A refusal raised before any paying call was sent (Ic402Error.paymentNotSent). */
@@ -146,16 +133,89 @@ function notSentError(kind: Ic402ErrorKind, text: string): Ic402Error {
 }
 
 /**
- * 2.22.0: refuse a payment requirement above the caller's ceiling BEFORE approving anything. The
- * ceiling bounds the payment amount; the ledger fee is approved on top (approvalFor).
+ * 2.22.0: refuse a payment requirement above the caller's ceiling BEFORE approving anything, and
+ * refuse when there is no ceiling: the canister names the price, so without one it would choose how
+ * much the payer approves. The ceiling bounds the payment amount; the ledger fee is approved on top
+ * (approvalFor).
  */
 function checkCeiling(amount: bigint, maxAmount: bigint | undefined): void {
-  if (maxAmount !== undefined && amount > maxAmount) {
+  // Not `=== undefined`: a ceiling that is not a bigint (NaN from a bad parse) would compare as "not above".
+  if (typeof maxAmount !== 'bigint') {
+    throw notSentError(
+      'config_error',
+      `The canister asks ${amount} and no maxAmount was given — refused before approving; nothing was paid. Pass options.maxAmount (a bigint, in atomic units): the most this call may pay.`,
+    );
+  }
+  // A demand for nothing would still cost the approve and transfer fees, each time it is made.
+  if (amount <= 0n) {
+    throw notSentError(
+      'no_match',
+      `The canister asks for a payment of ${amount} — refused before approving; nothing was paid.`,
+    );
+  }
+  if (amount > maxAmount) {
     throw notSentError(
       'no_match',
       `The canister asks ${amount}, above maxAmount ${maxAmount} — refused before approving; nothing was paid.`,
     );
   }
+}
+
+/**
+ * Automatic payment approves on the ICP ledger, so on an EVM network it would leave an approval
+ * standing beside a payment the canister refuses (it carries no authorization).
+ */
+function requireIcpNetwork(network: string): void {
+  if (network.startsWith('eip155:')) {
+    throw notSentError(
+      'config_error',
+      `Automatic payment is ICP only, but the network is ${network} — refused before approving; nothing was paid. Set config.network to an ICP network, or attach an EVM PaymentSignature yourself.`,
+    );
+  }
+}
+
+/** The most chunks fetchContent reads for one delivery: a count over it is refused before any call. */
+const MAX_CONTENT_CHUNKS = 10_000n;
+
+/** fetchContent's default `maxBytes`. */
+const DEFAULT_MAX_CONTENT_BYTES = 100 * 1024 * 1024;
+
+function tooLarge(maxBytes: number): Error {
+  return new Error(`Content is larger than maxBytes (${maxBytes})`);
+}
+
+function concatBytes(chunks: Uint8Array[], totalLength: number): Uint8Array {
+  const result = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return result;
+}
+
+/** Read a response body, stopping (and cancelling it) once it is over `maxBytes`. */
+async function readCapped(response: Response, maxBytes: number): Promise<Uint8Array> {
+  if (!response.body) {
+    // An empty body, or a fetch that has no streams (React Native): only whole reads work there.
+    const whole = new Uint8Array(await response.arrayBuffer());
+    if (whole.length > maxBytes) throw tooLarge(maxBytes);
+    return whole;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalLength = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    totalLength += value.length;
+    if (totalLength > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge(maxBytes);
+    }
+    chunks.push(value);
+  }
+  return concatBytes(chunks, totalLength);
 }
 
 /**
@@ -197,9 +257,10 @@ export class Ic402Client {
    * Flow: call method → if #paymentRequired → icrc2_approve → create sig → retry
    *
    * `options.maxAmount` (2.22.0): the most this call may pay (atomic units; the ledger fee is
-   * approved on top). A #paymentRequired above it is refused before anything is approved. After
-   * paying, an `error` answer throws an Ic402Error (fundsMoved when the canister says the payment
-   * moved) and a fresh `paymentRequired` throws instead of being returned.
+   * approved on top). A #paymentRequired above it, or without it, is refused before anything is
+   * approved; a call that asks for no payment does not need it. After paying, an `error` answer
+   * throws an Ic402Error (fundsMoved when the canister says the payment moved) and a fresh
+   * `paymentRequired` throws instead of being returned.
    */
   async call(
     method: string,
@@ -233,6 +294,7 @@ export class Ic402Client {
           `Malformed paymentRequired response: ${safeStringify(requirementRaw)}`,
         );
       }
+      requireIcpNetwork(this.config.network);
       checkCeiling(requirement.amount, options?.maxAmount);
 
       if (!this.config.ledger || !this.config.ledgerActorFactory) {
@@ -311,9 +373,12 @@ export class Ic402Client {
    *
    * Flow: requestSession → calculate deposit → icrc2_approve → openSession → SessionHandle
    *
-   * `maxDeposit` is the ceiling: the deposit approved and pulled is min(suggestedDeposit,
-   * maxDeposit), whatever this call's own requestSession() answers. A caller that confirmed an
-   * amount elsewhere passes it as maxDeposit.
+   * `maxDeposit`, from this call or from config.sessions, is the ceiling: the deposit approved and
+   * pulled is min(suggestedDeposit, maxDeposit), whatever this call's own requestSession() answers.
+   * Without one it refuses before approving or opening anything. A caller that confirmed an amount
+   * elsewhere passes it as maxDeposit.
+   *
+   * An EVM session needs an `eip155:` network (evmNetwork, or config.network) and `authorization`.
    */
   async openSession(
     sessionConfig: Partial<SessionPreferences> | undefined,
@@ -326,6 +391,15 @@ export class Ic402Client {
     if (!signer) throw new Error('openSession requires a VoucherSigner (the session key)');
     const cid = canisterId ?? this.config.canisterId;
     const config = sessionConfig;
+    const network = config?.evmNetwork ?? this.config.network;
+    // The canister picks the rail by the network alone, so nothing else may decide it here.
+    const isEvm = network.startsWith('eip155:');
+    if (!isEvm && (config?.authorization || config?.evmTxHash)) {
+      throw notSentError(
+        'config_error',
+        `authorization and evmTxHash are for an EVM session, but the network is ${network}: the canister would ignore them and pull an ICP deposit — refused before approving or opening; nothing was paid. Pass evmNetwork ("eip155:<chainId>").`,
+      );
+    }
     const actor = this.config.actorFactory(cid);
     // 2.17.0: session calls go out AS the session key when the signer supplies a factory (the
     // canister then skips the signature check); open/close stay on the payer's actor.
@@ -342,15 +416,26 @@ export class Ic402Client {
       };
     }
 
-    const maxDeposit =
-      config?.maxDeposit ?? this.config.sessions?.maxDeposit ?? intent.suggestedDeposit;
+    // suggestedDeposit is the canister's number, so it is never the ceiling.
+    const maxDeposit = config?.maxDeposit ?? this.config.sessions?.maxDeposit;
+    if (typeof maxDeposit !== 'bigint') {
+      throw notSentError(
+        'config_error',
+        `The canister suggests a deposit of ${intent.suggestedDeposit} and no maxDeposit was given — refused before approving or opening; nothing was paid. Set maxDeposit (a bigint, in atomic units) in this call or in config.sessions: the most this session may deposit.`,
+      );
+    }
+    // The signed value, not maxDeposit, is what the canister can take.
+    if (config?.authorization && BigInt(config.authorization.value) > maxDeposit) {
+      throw notSentError(
+        'no_match',
+        `The authorization is for ${config.authorization.value}, above maxDeposit ${maxDeposit} — refused before opening; nothing was sent to the canister.`,
+      );
+    }
     const autoClose = config?.autoClose ?? this.config.sessions?.autoClose ?? true;
     const idleTimeout = config?.idleTimeout ?? this.config.sessions?.idleTimeout;
 
-    const isEvm = !!config?.evmTxHash;
-    const network = config?.evmNetwork ?? this.config.network;
-
-    // ICRC-2 approve deposit amount (ICP sessions only)
+    // ICRC-2 approve deposit amount (ICP sessions only: beside an EVM deposit it would stand as a
+    // second one)
     if (!isEvm && this.config.autoPayment && this.config.ledger && this.config.ledgerActorFactory) {
       const ledgerActor = this.config.ledgerActorFactory(this.config.ledger);
       // Approve what the canister pulls, min(suggestedDeposit, maxDeposit) (Sessions.openSession),
@@ -384,7 +469,7 @@ export class Ic402Client {
 
     // Construct a payment signature.
     // publicKey: Ed25519 public key for voucher verification (both ICP and EVM).
-    // signature: empty for ICP, EVM tx hash bytes for EVM.
+    // signature: the EVM tx hash bytes when given, else empty.
     // sender: empty for ICP (filled by identity), payer's EVM address for EVM.
     const pubKey = new Uint8Array(await signer.getPublicKey());
 
@@ -392,8 +477,8 @@ export class Ic402Client {
     const sig = {
       scheme: 'exact',
       network,
-      signature: isEvm
-        ? Array.from(new TextEncoder().encode(config!.evmTxHash!))
+      signature: config?.evmTxHash
+        ? Array.from(new TextEncoder().encode(config.evmTxHash))
         : new Uint8Array(0),
       publicKey: [pubKey],
       asset: [], // sessions key the token off the session intent, not this field
@@ -540,6 +625,11 @@ export class Ic402Client {
   /**
    * Fetch content from a ContentDelivery response.
    * Handles all delivery methods: inline, httpUrl, canisterQuery, assetCanister.
+   *
+   * The canister writes the delivery, so it picks the URL, the query method and the chunk count.
+   * Redirects, query methods outside `chunkMethods`, more than 10,000 chunks and content over
+   * `maxBytes` are refused. The host in an httpUrl is checked only by your `validateUrl`: without
+   * one, any http(s) address your machine can reach is fetched.
    */
   async fetchContent(
     delivery: ContentDelivery,
@@ -547,9 +637,28 @@ export class Ic402Client {
       canisterId?: string;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       actorFactory?: (canisterId: string) => any;
+      /** Called with the URL of an httpUrl or assetCanister delivery before it is fetched; throw to
+       *  refuse it (a private or loopback host, for example). */
+      validateUrl?: (url: string) => void | Promise<void>;
+      /** Query methods a canisterQuery delivery may name. Default: ['getChunk']. */
+      chunkMethods?: string[];
+      /** The most content bytes to read. Default: 100 MiB. */
+      maxBytes?: number;
     },
   ): Promise<Uint8Array> {
     const method = delivery.delivery;
+    const maxBytes = options?.maxBytes ?? DEFAULT_MAX_CONTENT_BYTES;
+
+    const fetchUrl = async (url: string, label: string): Promise<Uint8Array> => {
+      await options?.validateUrl?.(url);
+      // A redirect would lead past validateUrl. ('opaqueredirect' is what browsers answer.)
+      const response = await fetch(url, { redirect: 'manual' });
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        throw new Error(`Refusing to follow a redirect from ${url}`);
+      }
+      if (!response.ok) throw new Error(`${label} ${response.status}: ${response.statusText}`);
+      return readCapped(response, maxBytes);
+    };
 
     if ('inline' in method) {
       return method.inline;
@@ -561,9 +670,7 @@ export class Ic402Client {
       if (!/^https?:\/\//i.test(httpUrl)) {
         throw new Error(`Invalid httpUrl: must use http(s) scheme`);
       }
-      const response = await fetch(httpUrl);
-      if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-      return new Uint8Array(await response.arrayBuffer());
+      return fetchUrl(httpUrl, 'HTTP');
     }
 
     if ('assetCanister' in method) {
@@ -576,11 +683,7 @@ export class Ic402Client {
       if (typeof path !== 'string' || !path.startsWith('/') || path.includes('..')) {
         throw new Error(`Invalid asset path: must start with / and not contain ..`);
       }
-      const url = `https://${cidStr}.icp0.io${path}`;
-      const response = await fetch(url);
-      if (!response.ok)
-        throw new Error(`Asset canister ${response.status}: ${response.statusText}`);
-      return new Uint8Array(await response.arrayBuffer());
+      return fetchUrl(`https://${cidStr}.icp0.io${path}`, 'Asset canister');
     }
 
     if ('canisterQuery' in method) {
@@ -589,8 +692,18 @@ export class Ic402Client {
       if (!cid || !options?.actorFactory) {
         throw new Error('canisterId and actorFactory required for canisterQuery delivery');
       }
+      const allowed = options.chunkMethods ?? ['getChunk'];
+      if (!allowed.includes(queryMethod)) {
+        throw new Error(
+          `Refusing to call "${queryMethod}" for content chunks: allowed methods are ${allowed.join(', ')} (chunkMethods)`,
+        );
+      }
+      if (chunkCount > MAX_CONTENT_CHUNKS) {
+        throw new Error(`chunkCount ${chunkCount} exceeds the limit of ${MAX_CONTENT_CHUNKS}`);
+      }
       const actor = options.actorFactory(cid);
       const chunks: Uint8Array[] = [];
+      let totalLength = 0;
       for (let i = 0n; i < chunkCount; i++) {
         const raw = await actor[queryMethod](delivery.grant, Number(i));
         // H6: getChunk is declared `opt blob`, so agent-js decodes it as [] (None) |
@@ -601,16 +714,12 @@ export class Ic402Client {
         if (some === undefined || some === null) {
           throw new Error(`Content chunk ${i} unavailable (grant expired or index out of range)`);
         }
-        chunks.push(toBytes(some));
+        const chunk = toBytes(some);
+        totalLength += chunk.length;
+        if (totalLength > maxBytes) throw tooLarge(maxBytes);
+        chunks.push(chunk);
       }
-      const totalLength = chunks.reduce((acc, c) => acc + c.length, 0);
-      const result = new Uint8Array(totalLength);
-      let offset = 0;
-      for (const chunk of chunks) {
-        result.set(chunk, offset);
-        offset += chunk.length;
-      }
-      return result;
+      return concatBytes(chunks, totalLength);
     }
 
     throw new Error('Unknown delivery method');
@@ -621,17 +730,21 @@ export class Ic402Client {
   /**
    * Fetch from an x402-gated URL. The full flow:
    * 1. Client probes the URL → gets 402 with payment requirements
-   * 2. Client calls canister signX402Payment → gets signed EIP-3009 header
-   * 3. Client retries the URL with the signed X-Payment header
+   * 2. Client checks them against `maxAmount`, `asset` and `payTo`
+   * 3. Client calls canister signX402Payment → gets signed EIP-3009 header
+   * 4. Client retries the URL with the signed X-Payment header
+   *
+   * The server writes the requirements, so a 402 is refused, with nothing signed, unless the caller
+   * gave `maxAmount`. It pays only in the chain's USDC unless `asset` names another token.
    *
    * @param url - The x402-gated URL to fetch
-   * @param actorFactory - Factory to create canister actor
+   * @param options - Fetch init, the chain to pay on, and what it may pay (X402PaymentLimits)
    */
   async fetchX402(
     url: string,
-    options?: { init?: RequestInit; chainId?: number },
+    options?: { init?: RequestInit; chainId?: number } & X402PaymentLimits,
   ): Promise<FetchX402Result> {
-    const { init, chainId } = options ?? {};
+    const { init, chainId, ...limits } = options ?? {};
     const cid = chainId ?? this.tryExtractChainId();
     if (!cid) {
       return {
@@ -644,82 +757,29 @@ export class Ic402Client {
     }
     const actor = this.config.actorFactory(this.config.canisterId);
 
-    // 1. Probe
-    const probeResult = await probeX402Url(url, cid, init);
-    if (probeResult.status === 'free') return probeResult;
-    if (probeResult.status === 'error') return probeResult;
-    const { paymentOption } = probeResult;
-
-    // 2. Sign via canister
-    let signed: SignedAuthorization;
-    try {
-      // Extract chain ID from payment option's network (e.g., "eip155:8453" → 8453)
-      const optionChainId = parseInt(paymentOption.network.replace('eip155:', ''), 10) || cid;
-      const result = await actor.signX402Payment(
-        optionChainId,
-        paymentOption.asset,
-        paymentOption.recipient,
-        paymentOption.amount,
-        paymentOption.tokenName,
-        paymentOption.tokenVersion,
-      );
-      if ('err' in result) {
-        return { status: 'error', error: new Ic402Error('sign_failed', result.err) };
-      }
-      signed = result.ok;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      return { status: 'error', error: new Ic402Error('sign_failed', msg, e) };
-    }
-
-    // 3. Retry with payment header.
-    // H-10: echo the ic402 server nonce so the canister can lock the bound amount (else the
-    // EVM-over-HTTP settlement returns #expired). M15: ALSO echo the advertised requirement
-    // VERBATIM as `accepted` (so a strict facilitator's accepted-vs-advertised check passes —
-    // the canister reconstructs `accepted` from only six params, so maxTimeoutSeconds/extra
-    // differ from the advertised entry). Neither is part of the EIP-712-signed authorization,
-    // so rewriting post-signing is safe. Mirrors evm.ts fetchX402.
-    let headerToSend = signed.header;
-    if (paymentOption.rawRequirement || paymentOption.ic402Nonce) {
-      try {
-        const obj = JSON.parse(atob(signed.header));
-        if (paymentOption.rawRequirement) obj.accepted = JSON.parse(paymentOption.rawRequirement);
-        if (paymentOption.ic402Nonce) obj.ic402Nonce = paymentOption.ic402Nonce;
-        headerToSend = btoa(JSON.stringify(obj));
-      } catch {
-        headerToSend = signed.header;
-      }
-    }
-    let response: Response;
-    try {
-      const headers = new Headers(init?.headers);
-      headers.set('X-Payment', headerToSend);
-      headers.set('Payment-Signature', headerToSend);
-      response = await fetch(url, { ...init, headers });
-    } catch (e) {
-      // 2.22.0: the payment header may have reached the server: possibly paid, not retryable.
-      return { status: 'error', error: paidRequestError(e) };
-    }
-
-    let body: string;
-    try {
-      body = await response.text();
-    } catch (e) {
-      return { status: 'error', error: paidRequestError(e) };
-    }
-    if (response.ok)
-      return { status: 'ok', code: response.status, body, paidAmount: signed.paidAmount };
-    if (response.status === 402) return { status: 'error', error: settlementError402(body) };
-    // 2.22.0: any other status after paying gives no verdict on the payment: possibly paid.
-    return {
-      status: 'error',
-      error: new Ic402Error(
-        'http_error',
-        `HTTP ${response.status}: ${body.slice(0, 200)}`,
-        undefined,
-        true,
-      ),
-    };
+    return fetchX402Url(
+      url,
+      cid,
+      async (recipient, amount, tokenName, tokenVersion, asset) => {
+        try {
+          const result = await actor.signX402Payment(
+            cid,
+            asset,
+            recipient,
+            amount,
+            tokenName,
+            tokenVersion,
+          );
+          if ('err' in result) throw new Ic402Error('sign_failed', result.err);
+          return result.ok;
+        } catch (e) {
+          if (e instanceof Ic402Error) throw e;
+          throw new Ic402Error('sign_failed', e instanceof Error ? e.message : String(e), e);
+        }
+      },
+      init,
+      limits,
+    );
   }
 
   /**
@@ -857,8 +917,8 @@ export class Ic402Client {
    * amount approved and sent (the ledger fee is approved on top).
    *
    * `options.maxAmount` (2.22.0): the most this request may pay (atomic units, excluding the
-   * ledger fee). A #paymentRequired above it is refused before anything is approved. Pass 0n to
-   * submit only if the service is free.
+   * ledger fee). A #paymentRequired above it, or without it, is refused before anything is
+   * approved; a free service does not need it. Pass 0n to submit only if the service is free.
    */
   async submitServiceRequest(
     serviceId: string,
@@ -887,6 +947,7 @@ export class Ic402Client {
         );
       }
       const amount = req0.amount;
+      requireIcpNetwork(this.config.network);
       checkCeiling(amount, options?.maxAmount);
 
       // Approve exactly amount + fee (ICRC-2 transfer_from deducts the fee from the allowance)

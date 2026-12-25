@@ -111,3 +111,48 @@ describe('2.27.0: setSignatureCheckRate wiring', () => {
     );
   });
 });
+
+/**
+ * The example's HTTP handlers and diagnostics, which only a replica can run. What an oversized
+ * request and a stranger's call get back is in test/integration.test.ts; the order of the checks
+ * shows only in what a refusal costs, so it is checked here.
+ */
+describe('the example refuses before it does work', () => {
+  const main = readFileSync(new URL('../example/main.mo', import.meta.url), 'utf8');
+  // A public function's text, up to the next one, without comments.
+  const body = (name: string) => {
+    const from = main.search(new RegExp(`\\n  public [^\\n]*\\bfunc ${name}\\(`));
+    expect(from, name).toBeGreaterThan(-1);
+    const to = main.indexOf('\n  public ', from + 1);
+    return main.slice(from, to === -1 ? undefined : to).replace(/\/\/.*/g, '');
+  };
+
+  it('both HTTP methods refuse an oversized request before they read it', () => {
+    for (const name of ['http_request', 'http_request_update']) {
+      expect(body(name)).toMatch(
+        /^[^{]*\{\s*switch \(Http\.oversizedRequest\(request, MAX_HTTP_BODY_BYTES\)\) \{ case \(\?refusal\) \{ return refusal \}/,
+      );
+    }
+  });
+
+  it('the cycle floor comes before the payment header is parsed', () => {
+    const b = body('http_request_update');
+    const floor = b.indexOf('if (gate.cyclesBelowFloor()) { return');
+    const parse = b.search(/Http\.parse\w*PaymentHeader\(/);
+    expect(floor).toBeGreaterThan(-1);
+    expect(parse).toBeGreaterThan(floor);
+  });
+
+  it('the keccak256 and Ed25519 diagnostics check the caller before they compute', () => {
+    for (const [name, work] of [
+      ['keccak256', 'EvmAddress.keccak256('],
+      ['ed25519Verify', 'Ed25519.verify('],
+      ['ed25519VerifyCost', 'Ed25519.verify('],
+    ]) {
+      const b = body(name);
+      const gate = b.indexOf('requireController(msg.caller);');
+      expect(gate, name).toBeGreaterThan(-1);
+      expect(b.indexOf(work), name).toBeGreaterThan(gate);
+    }
+  });
+});

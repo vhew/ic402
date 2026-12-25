@@ -296,15 +296,16 @@ persistent actor KnowledgeBase {
 
   transient let Http = Ic402.HttpHandler;
 
+  // The largest request body taken over HTTP (a job's parameters, on /service/<id>).
+  transient let MAX_HTTP_BODY_BYTES : Nat = 262_144; // 256 KiB
+
   public query func http_request(request : Ic402.HttpRequest) : async Ic402.HttpResponse {
+    // Too large to be real: refused here, before it costs an update call.
+    switch (Http.oversizedRequest(request, MAX_HTTP_BODY_BYTES)) { case (?refusal) { return refusal }; case (null) {} };
     let path = Http.getPath(request.url);
 
     // CORS preflight for the v2 custom `PAYMENT-SIGNATURE` request header.
     if (request.method == "OPTIONS") { return Http.httpOptions() };
-
-    // Facilitator POST endpoints run in the update context (verify reads chain config; settle
-    // broadcasts), so upgrade the query to an update call.
-    if (path == "/verify" or path == "/settle") { return Http.httpUpgrade() };
 
     // Free: canister info
     if (path == "/" or path == "") {
@@ -361,12 +362,6 @@ persistent actor KnowledgeBase {
       };
     };
 
-    // x402 facilitator: advertise the (x402Version, scheme, network) kinds this canister can
-    // settle, plus its on-chain signer address. ic402 self-hosts the facilitator role.
-    if (path == "/supported") {
-      return Http.http200Json(gate.supportedJson());
-    };
-
     // x402 discovery (Bazaar): list the paid resources with their v2 accepts[] (non-minting —
     // describeForHttp advertises price/asset without burning a server nonce; clients hit the
     // resource for a live challenge).
@@ -421,8 +416,7 @@ persistent actor KnowledgeBase {
   func retrySamePayment(reason : Text) : Bool { Text.contains(reason, #text "retry this same payment") };
 
   // Map a settle PaymentResult to a v2 SettlementResponse JSON, mapping ic402's result variants
-  // to the x402 v2 error-reason vocabulary. Used by the facilitator /settle endpoint and by HTTP
-  // resource settlement failures.
+  // to the x402 v2 error-reason vocabulary. Used by HTTP resource settlement failures.
   func settleResultJson(result : Ic402.PaymentResult, network : Text, payer : Text, amount : Nat) : Text {
     switch (result) {
       case (#ok(receipt)) { Http.settlementResponseJson(true, receipt.txHash, receipt.network, receipt.sender, receipt.amount, null) };
@@ -433,14 +427,16 @@ persistent actor KnowledgeBase {
       case (#tokenNotAccepted(_)) { Http.settlementResponseJson(false, null, network, payer, amount, ?"unsupported_scheme") };
       // 2.23.1: a refusal that sent nothing and invites the same payment again (its text says
       // "retry this same payment": busy, could not check with the chain, too many checks at once)
-      // gets its own reason, so a client retries the payment instead of treating it as failed.
-      // @ic402/client maps it to a transient error.
+      // gets its own reason, so a client that can send the same payment again knows it may.
+      // @ic402/client cannot, and does not take the server's word for it: not retryable there.
       case (#policyDenied(r)) { Http.settlementResponseJson(false, null, network, payer, amount, ?(if (retrySamePayment(r)) "settlement_retry" else "unexpected_settle_error")) };
       case (#settlementFailed(r)) { Http.settlementResponseJson(false, null, network, payer, amount, ?(if (retrySamePayment(r)) "settlement_retry" else "invalid_transaction_state")) };
       // 2.20.0: the outcome is unknown (an EVM broadcast not yet confirmed, or an ICP ledger call
       // rejected after it may have run). A distinct reason so a client does not pay again:
       // @ic402/client and the MCP server map it to an error with fundsMoved = true.
-      case (#settlementPending(_)) { Http.settlementResponseJson(false, null, network, payer, amount, ?"settlement_pending") };
+      // 2.31.0: with a tx, the payment had already settled there and got its receipt then. Same
+      // reason, so a client that knows only this one still does not pay again.
+      case (#settlementPending(r)) { Http.settlementResponseJson(false, Ic402.EvmSender.alreadySettledTx(r), network, payer, amount, ?"settlement_pending") };
       // settlementFailed (on-chain revert / RPC) and any other variant.
       case (_) { Http.settlementResponseJson(false, null, network, payer, amount, ?"invalid_transaction_state") };
     };
@@ -468,40 +464,16 @@ persistent actor KnowledgeBase {
   // msg.caller is anonymous). settle refuses ICP payments unless setIcpOverHttp is on (it is off
   // here): with it on, an ICP payment is authenticated only by the payer's allowance, which anyone
   // naming the payer could spend. EVM payments are payer-signed. Candid endpoints use settleFrom.
+  //
+  // This canister serves no facilitator API (/verify, /settle, /supported): on a public route the
+  // caller names the price, so anyone could have it sign, send and pay the gas for a payment of one
+  // unit. The library functions are there for a canister that authenticates its resource servers
+  // (see HttpHandler.parseFacilitatorRequest).
   public shared func http_request_update(request : Ic402.HttpRequest) : async Ic402.HttpResponse {
+    // Again here: anyone can call this method directly, past http_request.
+    switch (Http.oversizedRequest(request, MAX_HTTP_BODY_BYTES)) { case (?refusal) { return refusal }; case (null) {} };
     let path = Http.getPath(request.url);
     if (request.method == "OPTIONS") { return Http.httpOptions() };
-
-    // x402 v2 facilitator endpoints (POST { paymentPayload, paymentRequirements }).
-    // /verify validates the exact/EVM authorization off-chain; /settle broadcasts on-chain.
-    if (path == "/verify" or path == "/settle") {
-      // SEC-1/SEC-0: keep the low-cycles floor here (these unauthenticated update endpoints must
-      // refuse work when the canister is low on cycles), but the per-request RATE limit lives
-      // INSIDE verifyPayment/settle (admitRate, right before the signature check), so we do NOT
-      // charge the global token bucket twice. A throttle surfaces in the verify/settle result.
-      if (gate.cyclesBelowFloor()) {
-        return Http.httpError(503, "Facilitator temporarily unavailable (canister low on cycles)");
-      };
-      let body = switch (Text.decodeUtf8(request.body)) {
-        case (?t) { t };
-        case (null) { return Http.httpError(400, "Invalid request body") };
-      };
-      let parsed = switch (Http.parseFacilitatorRequest(body)) {
-        case (?p) { p };
-        case (null) { return Http.httpError(400, "Invalid facilitator request (need paymentPayload + paymentRequirements)") };
-      };
-      if (path == "/verify") {
-        let v = gate.verifyPayment(parsed.sig, parsed.amount, parsed.payTo, parsed.asset);
-        return Http.http200Json(Http.verifyResponseJson(v.isValid, v.invalidReason, v.payer));
-      } else {
-        // /settle sends on chain, so an EVM payment needs the EVM floor (/verify does not).
-        if (paymentBelowFloor(parsed.sig.network, #settle)) {
-          return Http.httpError(503, "Facilitator temporarily unavailable (canister low on cycles)");
-        };
-        let result = await gate.settle(parsed.sig, ?parsed.amount);
-        return Http.http200Json(settleResultJson(result, parsed.sig.network, parsed.sig.sender, parsed.amount));
-      };
-    };
 
     // x402 v2 ResourceInfo.url — absolute URL built from the Host header (ICP request.url is path-only).
     let resourceUrl = Http.buildResourceUrl(request.headers, request.url);
@@ -550,6 +522,10 @@ persistent actor KnowledgeBase {
         };
       };
     };
+    // 2.26.0: the cycle floor before any payment is checked, on every paid route, so a flood of
+    // payments cannot run the canister down toward freezing. The base floor comes first because
+    // parsing the header is itself work anyone can ask for, before any rate limit.
+    if (gate.cyclesBelowFloor()) { return Http.httpError(503, LOW_CYCLES) };
     let sig = switch (Http.parseX402PaymentHeader(paymentHeader)) {
       case (?s) { s };
       case (null) {
@@ -559,9 +535,7 @@ persistent actor KnowledgeBase {
         };
       };
     };
-    // 2.26.0: the cycle floor before any payment is checked, on every paid route (it was only on
-    // /verify and /settle), so a flood of payments cannot run the canister down toward freezing.
-    // Every paid route below goes on to settle, so an EVM payment is held to the EVM floor here.
+    // Every paid route below goes on to settle, so an EVM payment is held to the EVM floor too.
     if (paymentBelowFloor(sig.network, #settle)) { return Http.httpError(503, LOW_CYCLES) };
 
     // Settle payment and serve content
@@ -826,6 +800,11 @@ persistent actor KnowledgeBase {
     #error : Text;
   } {
     let amount = 5_000;  // $0.005 USDC
+    // The purchase is delivered with a grant bound to the caller's principal. Anyone can call as the
+    // anonymous principal, so a grant to it is a bearer token: refuse before quoting or settling.
+    if (Principal.isAnonymous(msg.caller)) {
+      return #error("Content is sold with a grant bound to your principal, and anyone can call as the anonymous one. Call with an identity of your own (a key pair is enough). Nothing was charged.");
+    };
     // I7: an upload still in progress cannot be delivered (this would settle, then answer "Read
     // failed" or grant chunks that are not there), so refuse it before quoting or settling.
     // An unknown id (null) falls through to the M14 check below, as before.
@@ -1102,7 +1081,8 @@ persistent actor KnowledgeBase {
   };
 
   // 1a: operators register their EVM payout address so EVM-paid jobs they fulfil are settled
-  // on-chain to it (rather than from the ICP pool — audit C3).
+  // on-chain to it (rather than from the ICP pool — audit C3). The library refuses a caller that
+  // operates no registered service.
   public shared(msg) func setEvmPayout(address : Text) : async { #ok; #err : Text } {
     registry.setOperatorEvmPayout(msg.caller, address);
   };
@@ -1126,8 +1106,8 @@ persistent actor KnowledgeBase {
   // The buyer signs keccak256(buyerActionMessage(action, jobId)) as a RAW 32-byte digest (no
   // EIP-191 "\x19Ethereum Signed Message" prefix) with the key of its 0x address; `signature` is
   // r ‖ s ‖ v (65 bytes). The message binds the action, the job and this canister. Anyone may
-  // relay the signature. Recovering the signer is costly, so these share the facilitator's global
-  // admission gate (the settle path's rate limit and cycle floor). 2.26.0: taken only after the
+  // relay the signature. Recovering the signer is costly, so these share the global admission gate
+  // (the settle path's rate limit and cycle floor). 2.26.0: taken only after the
   // cheap checks (a 65-byte signature, a #Submitted job), so a malformed request spends no token.
   public query func buyerActionMessage(action : Text, jobId : Text) : async Text {
     registry.buyerActionMessage(action, jobId);
@@ -1441,6 +1421,14 @@ persistent actor KnowledgeBase {
     await gate.settleToSplit(sig, expectedAmount, { finder; finderShareBps });
   };
 
+  /// The cheap checks settle makes on an EVM payment before its signature (see
+  /// Gateway.precheckEvmPayment). A real integrator calls it from its `system func inspect`.
+  /// Controller-only; the replica suite uses it.
+  public shared query (msg) func precheckEvmPayment(sig : Ic402.PaymentSignature, expectedAmount : Nat) : async { #ok; #err : Text } {
+    requireController(msg.caller);
+    gate.precheckEvmPayment(sig, expectedAmount, null);
+  };
+
   /// The address the gateway's OWN outbound sender signs from — the one that must equal the
   /// published recipient. Derived here through the same path the gateway holds.
   public shared (msg) func gatewaySenderAddress() : async { #ok : Text; #err : Text } {
@@ -1472,7 +1460,10 @@ persistent actor KnowledgeBase {
   public query func gatewayRecipient() : async ?Text { gate.getEvmRecipient() };
 
   /// Helper: compute keccak256 hash of a byte array. Useful for building type hashes.
-  public query func keccak256(data : [Nat8]) : async [Nat8] {
+  /// Controller-only, as the diagnostics below: a query can also be called as an update, which this
+  /// canister pays for.
+  public shared query (msg) func keccak256(data : [Nat8]) : async [Nat8] {
+    requireController(msg.caller);
     Ic402.EvmAddress.keccak256(data);
   };
 
@@ -1486,24 +1477,29 @@ persistent actor KnowledgeBase {
   // Policy: canonical S (< L), canonical A and R, cofactorless [S]B = R + [k]A, small-order
   // public keys refused, and false — never a trap — for any malformed input.
   //
-  // Queries: verification is pure and costs no state. Remove this section if unwanted.
+  // Queries, controller-only: verification costs no state, but anyone (another canister included)
+  // can call a query as an update, and each check would then cost this canister about 200M
+  // instructions, outside every rate limit. Remove this section if unwanted.
   // ═══════════════════════════════════════════════════════════════════════
 
   /// True iff `signature` (64 bytes, R ‖ S) is a valid Ed25519 signature of `message` under the
   /// raw 32-byte `publicKey`. False for anything malformed.
-  public query func ed25519Verify(signature : Blob, message : Blob, publicKey : Blob) : async Bool {
+  /// Controller-only.
+  public shared query (msg) func ed25519Verify(signature : Blob, message : Blob, publicKey : Blob) : async Bool {
+    requireController(msg.caller);
     Ed25519.verify(signature, message, publicKey);
   };
 
   /// The same check, plus what it cost: instructions, and bytes allocated during the call.
   /// Before 2.16.1 one verification allocated ~245 MB and burned ~4.96 billion instructions. On
   /// an update path (a voucher, a caller check) wasm memory never shrinks, so that peak stayed
-  /// as canister memory; a query's growth is discarded.
-  public query func ed25519VerifyCost(signature : Blob, message : Blob, publicKey : Blob) : async {
+  /// as canister memory; a query's growth is discarded. Controller-only.
+  public shared query (msg) func ed25519VerifyCost(signature : Blob, message : Blob, publicKey : Blob) : async {
     valid : Bool;
     instructions : Nat64;
     allocatedBytes : Nat;
   } {
+    requireController(msg.caller);
     var valid = false;
     let before = Prim.rts_total_allocation();
     let instructions = IC.countInstructions(func() { valid := Ed25519.verify(signature, message, publicKey) });

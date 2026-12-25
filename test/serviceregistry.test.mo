@@ -4,6 +4,7 @@ import Types "../src/ic402/Types";
 import Principal "mo:base/Principal";
 import Text "mo:base/Text";
 import Blob "mo:base/Blob";
+import Nat "mo:base/Nat";
 import Nat8 "mo:base/Nat8";
 import Array "mo:base/Array";
 import EvmAddress "../src/ic402/EvmAddress";
@@ -1078,6 +1079,7 @@ suite("ServiceRegistry", func() {
 
     test("operator EVM payout: set, validate, get, and persist across upgrade", func() {
       let reg = makeRegistry();
+      ignore registerAndEnable(reg, operatorPrincipal);
       // Reject a malformed address.
       switch (reg.setOperatorEvmPayout(operatorPrincipal, "not-an-address")) {
         case (#err(_)) {}; case (#ok) { assert false };
@@ -1095,6 +1097,63 @@ suite("ServiceRegistry", func() {
       assert reg2.getOperatorEvmPayout(operatorPrincipal) == ?addr;
     });
 
+    // Red if setOperatorEvmPayout stops checking that the caller operates a service: any principal
+    // could then fill the map, and new operators could never register an address.
+    test("operator EVM payout: only the operator of a registered service can set one", func() {
+      let reg = makeRegistry();
+      let addr = "0x1111111111111111111111111111111111111111";
+      switch (reg.setOperatorEvmPayout(operatorPrincipal, addr)) { case (#err(_)) {}; case (#ok) { assert false } };
+      assert reg.getOperatorEvmPayout(operatorPrincipal) == null;
+      // Registering is enough; the service need not be enabled.
+      switch (reg.registerService(operatorPrincipal, baseDef(operatorPrincipal))) { case (#ok(_)) {}; case (#err(_)) { assert false } };
+      switch (reg.setOperatorEvmPayout(operatorPrincipal, addr)) { case (#ok) {}; case (#err(_)) { assert false } };
+      switch (reg.setOperatorEvmPayout(buyerPrincipal, addr)) { case (#err(_)) {}; case (#ok) { assert false } };
+      assert reg.getOperatorEvmPayout(buyerPrincipal) == null;
+    });
+
+    // Red if a full map is not cleared of entries whose principal operates no service (the operator
+    // is then refused as "full"), or if clearing it drops an operator's own address.
+    test("operator EVM payout: a map already filled by strangers lets an operator in, and keeps the operators it has", func() {
+      let addr = "0x1111111111111111111111111111111111111111";
+      let first = makeRegistry();
+      ignore registerAndEnable(first, operatorPrincipal);
+      ignore registerAndEnable(first, buyerPrincipal); // a second operator, with no address yet
+      let strangers = Array.tabulate<(Principal, Text)>(9_999, func(i) {
+        (Principal.fromBlob(Blob.fromArray([1, Nat8.fromNat(i / 256), Nat8.fromNat(i % 256)])), "0x2222222222222222222222222222222222222222");
+      });
+      let reg = makeRegistry();
+      reg.loadStable({ first.toStable() with operatorPayouts = ?Array.append(strangers, [(operatorPrincipal, addr)]) });
+      assert reg.getOperatorEvmPayout(strangers[0].0) != null;
+      switch (reg.setOperatorEvmPayout(buyerPrincipal, addr)) { case (#ok) {}; case (#err(_)) { assert false } };
+      assert reg.getOperatorEvmPayout(buyerPrincipal) == ?addr;
+      assert reg.getOperatorEvmPayout(operatorPrincipal) == ?addr;
+      assert reg.getOperatorEvmPayout(strangers[0].0) == null;
+      let ?kept = reg.toStable().operatorPayouts else { assert false; return };
+      assert kept.size() == 2;
+    });
+
+    test("operator EVM payout: a map full of real operators refuses a new one, and still updates the ones it has", func() {
+      // Red if the cap is not checked again after the clean-up (the stored map then has no limit),
+      // or if the full-map path is applied to an operator already in the map.
+      let addr = "0x1111111111111111111111111111111111111111";
+      func op(i : Nat) : Principal { Principal.fromBlob(Blob.fromArray([1, Nat8.fromNat(i / 256), Nat8.fromNat(i % 256)])) };
+      let reg = makeRegistry();
+      reg.loadStable({
+        reg.toStable() with
+        services = Array.tabulate<(Text, Types.ServiceDefinition)>(10_001, func(i) = ("svc-" # Nat.toText(i), baseDef(op(i))));
+        operatorPayouts = ?Array.tabulate<(Principal, Text)>(10_000, func(i) = (op(i), addr));
+      });
+      switch (reg.setOperatorEvmPayout(op(10_000), addr)) {
+        case (#err(e)) { assert Text.contains(e, #text "full") };
+        case (#ok) { assert false };
+      };
+      let changed = "0x3333333333333333333333333333333333333333";
+      switch (reg.setOperatorEvmPayout(op(0), changed)) { case (#ok) {}; case (#err(_)) { assert false } };
+      assert reg.getOperatorEvmPayout(op(0)) == ?changed;
+      let ?all = reg.toStable().operatorPayouts else { assert false; return };
+      assert all.size() == 10_000;
+    });
+
     test("parseChainId parses CAIP-2 eip155 networks, rejects others", func() {
       let reg = makeRegistry();
       assert reg.parseChainId("eip155:8453") == ?8453;
@@ -1103,6 +1162,7 @@ suite("ServiceRegistry", func() {
       assert reg.parseChainId("icp:1") == null; // not eip155
       assert reg.parseChainId("eip155:") == null; // no digits
       assert reg.parseChainId("eip155:0x10") == null; // non-decimal
+      assert reg.parseChainId("eip155:999999999999999999999") == null; // 21 digits: not read
     });
 
     test("submitRequest records the EVM rail for a 0x buyer", func() {

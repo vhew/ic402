@@ -155,13 +155,16 @@ export function isToolAllowed(
 }
 
 /**
- * 2.22.0 (I8, owner decision D3): where the server connects and as whom. Fixed by the OPERATOR at
- * startup (env / config file); `configure` may change them only under allowSecurityChanges.
+ * 2.22.0 (I8, owner decision D3): where the server connects, as whom, and which ledger its ICP
+ * payments spend from. Fixed by the OPERATOR at startup (env / config file); `configure` may change
+ * them only under allowSecurityChanges.
  */
 export interface ConnectionConfig {
   host: string;
   canisterId?: string;
   identityPem?: string;
+  /** The ICRC-2 ledger. The spend caps are bare numbers, so the ledger decides what they are worth. */
+  ledger?: string;
 }
 
 /** The replica host used when the operator sets none (a local replica, as before 2.22.0). */
@@ -177,9 +180,10 @@ export interface OperatorConfig {
 
 /**
  * 2.22.0 (I8/D3): resolve the connection from a `configure` request. Like the security knobs
- * (resolveSecurityConfig), a requested host / canisterId / identityPem that differs from the
- * operator's value is IGNORED (and reported) unless the operator set allowSecurityChanges — a
- * prompt-injected model cannot point the server at another replica, canister or key file.
+ * (resolveSecurityConfig), a requested host / canisterId / identityPem / ledger that differs from
+ * the operator's value is IGNORED (and reported) unless the operator set allowSecurityChanges — a
+ * prompt-injected model cannot point the server at another replica, canister or key file, or have
+ * its caps counted in a dearer token.
  */
 export function resolveConnection(
   base: ConnectionConfig,
@@ -188,7 +192,7 @@ export function resolveConnection(
 ): { config: ConnectionConfig; ignored: string[] } {
   const config: ConnectionConfig = { ...base };
   const ignored: string[] = [];
-  for (const key of ['host', 'canisterId', 'identityPem'] as const) {
+  for (const key of ['host', 'canisterId', 'identityPem', 'ledger'] as const) {
     const v = req[key];
     if (v === undefined || v === '' || v === base[key]) continue;
     if (allowSecurityChanges) config[key] = v;
@@ -261,6 +265,7 @@ export function resolveOperatorConfig(
       host: pickText('host', 'IC402_MCP_HOST') ?? DEFAULT_HOST,
       canisterId: pickText('canisterId', 'IC402_MCP_CANISTER_ID'),
       identityPem: pickText('identityPem', 'ICP_IDENTITY_PEM'),
+      ledger: pickText('ledger', 'IC402_MCP_LEDGER'),
     },
     security: {
       localDev: pickBool('localDev', 'IC402_MCP_LOCAL_DEV'),
@@ -305,7 +310,6 @@ export const READONLY_CALL_ALLOWLIST = new Set<string>([
   'getJobStatus',
   'getJob',
   'getJobResult',
-  'keccak256',
   'getPolicyConfig',
 ]);
 
@@ -366,29 +370,6 @@ export function isCallMethodAllowed(method: string): { ok: boolean; reason?: str
 // fetch_x402 payment terms (I3)
 // ---------------------------------------------------------------------------
 
-/**
- * 2.22.0 (I3): the only asset fetch_x402 pays in, per chain — USDC on the five supported chains
- * (mainnet values from example/main.mo, testnet values from scripts/patch-local.sh). The spend caps
- * count 6-decimal USDC units; a 402 naming any other token on a chain is refused.
- */
-export const X402_USDC_BY_CHAIN: Readonly<Record<number, string>> = {
-  8453: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', // Base
-  1: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', // Ethereum
-  43114: '0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E', // Avalanche C-Chain
-  10: '0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85', // Optimism
-  42161: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', // Arbitrum One
-  84532: '0x036CbD53842c5426634e7929541eC2318f3dCF7e', // Base Sepolia
-  11155111: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238', // Ethereum Sepolia
-  43113: '0x5425890298aed601595a70AB815c96711a31Bc65', // Avalanche Fuji
-  11155420: '0x5fd84259d66Cd46123540766Be93DFE6D43130D7', // Optimism Sepolia
-  421614: '0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d', // Arbitrum Sepolia
-};
-
-export function isAllowedX402Asset(chainId: number, asset: string): boolean {
-  const usdc = X402_USDC_BY_CHAIN[chainId];
-  return usdc !== undefined && usdc.toLowerCase() === asset.toLowerCase();
-}
-
 /** The payment terms of an x402 proposal (what the human confirms). */
 export interface X402Terms {
   amount: bigint;
@@ -443,12 +424,6 @@ export function x402TermsMismatch(
 // ---------------------------------------------------------------------------
 
 /**
- * The ledger fee @ic402/client uses when the ledger actor has no icrc1_fee (Ic402Client.approvalFor);
- * the MCP's fallback when no ledger is configured.
- */
-export const LEGACY_LEDGER_FEE = 100_000n;
-
-/**
  * 2.22.0: what an ICRC-2 auto-payment of `amount` takes from the payer's account — the amount, the
  * transfer fee icrc2_transfer_from charges on top (the SDK approves amount + fee), and, when the
  * payment includes an icrc2_approve call, that call's own fee. The spend caps and the human
@@ -495,7 +470,7 @@ export function confirmedAmountMismatch(
 /**
  * 2.22.0 (I5): a confirm-time spend reservation is released ONLY when the error proves the paying
  * call was never sent — @ic402/client sets Ic402Error.paymentNotSent for a refusal before it (price
- * above maxAmount, approve #Err, missing config, the canister refusing the unpaid request). Any other
+ * above the ceiling, approve #Err, missing config, the canister refusing the unpaid request). Any other
  * error — a transport timeout or reject after the paying call went out, a post-payment error, a
  * funds-moved error — keeps the reservation: the payment may have moved
  * (docs/decisions/settled-then-job-failed.md, Option C). Duck-typed so this module stays free of the

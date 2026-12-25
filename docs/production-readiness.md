@@ -140,6 +140,8 @@ line-by-line state.
   AND the EVM session-open path now run the global token bucket (`admitRate`) before the ecrecover —
   the gate moved INSIDE `settle`/`verifyPayment`/`openEvmSession`, so it no longer depends on the
   consumer. (`canister_inspect_message` to bound ingress remains an optional future nicety.)
+  **Since then** the example has dropped `/verify`, `/settle` and `/supported`: the caller of a
+  public facilitator route names the price. The library functions stay, for a trusted caller.
   **2.26.0:** the token was taken before any check, so malformed payments, free to send, emptied
   the bucket and refused every honest EVM payer while they lasted. It is now taken right before the
   signature check (~180M instructions, measured; ~83M since 2.28.0, ~14M since 2.29.0), after every
@@ -205,7 +207,7 @@ a `#pending`/`#reverted`/RPC-`#err` outbound leg now parks the job in `#Settling
   tolerates one provider failing. No consensus relaxation (receipts still need 2 to AGREE); mainnet
   Base/ETH/OP/Arb already use resilient managed 2-of-3 sets. An operator-configurable RPC override
   is a possible future nicety but no longer needed for resilience.
-- [x] **Avalanche mainnet's third provider had stopped resolving — FIXED (unreleased, 2026-12).**
+- [x] **Avalanche mainnet's third provider had stopped resolving — FIXED (v2.31.0).**
   `avax.meowrpc.com` no longer resolves (probed 2026-12-24; DefiLlama/chainlist#3249 reported it in
   2026-10), which left chain 43114 on two providers that both had to answer and agree, the state
   the entry above removed from the testnets. Replaced with

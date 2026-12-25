@@ -21,7 +21,7 @@ import Time "mo:base/Time";
 import { test; suite } "mo:test/async";
 
 let canisterP = Principal.fromText("aaaaa-aa");
-let payerP = Principal.fromText("2vxsx-fae");
+let payerP = Principal.fromText("rrkah-fqaaa-aaaaa-aaaaq-cai");
 let ledgerP = Principal.fromText("ryjl3-tyaaa-aaaaa-aaaba-cai"); // configured, never called here
 
 func mk(policy : Policy.Engine, sender : ?EvmSender.EvmSender) : Sessions.Sessions {

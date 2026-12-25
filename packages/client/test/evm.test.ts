@@ -1,4 +1,8 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { keccak256 } from 'viem';
+import { Ic402Client } from '../src/client.js';
 import {
   findPaymentOption,
   applyVerbatimAccepted,
@@ -9,6 +13,9 @@ import {
   settlementError402,
   fetchX402,
   createEvmClient,
+  broadcastTransaction,
+  X402_USDC_BY_CHAIN,
+  type X402PaymentLimits,
 } from '../src/evm.js';
 
 // The default RPC per chain is a third-party endpoint compiled into the published client, and no
@@ -562,7 +569,8 @@ describe('settlement_pending 402 (2.20.0)', () => {
     expect(settlementError402(failed).fundsMoved).toBe(false);
   });
 
-  it('2.23.1: a settlement_retry 402 is transient and not funds-moved', () => {
+  // Fails on: settlementError402 mapping errorReason settlement_retry to a transient error.
+  it('a settlement_retry 402 is not retryable, and says how long the signed payment stands', () => {
     const retry = JSON.stringify({
       success: false,
       errorReason: 'settlement_retry',
@@ -572,10 +580,23 @@ describe('settlement_pending 402 (2.20.0)', () => {
     expect(isSettlementRetryBody(failed)).toBe(false);
     expect(isSettlementRetryBody(pending)).toBe(false);
     const e = settlementError402(retry);
-    expect(e.kind).toBe('transient');
-    expect(e.retryable).toBe(true);
+    expect(e.kind).toBe('settlement_failed');
+    expect(e.retryable).toBe(false);
     expect(e.fundsMoved).toBe(false);
+    expect(e.message).toContain('settlement_retry');
+    expect(e.message).toContain('until it expires');
+    expect(settlementError402(retry, 1_766_000_000n).message).toContain(
+      'until unix time 1766000000',
+    );
     expect(settlementError402(failed).retryable).toBe(false);
+  });
+
+  // Fails on: the server's answer or the deadline left only in the prose of the message.
+  it('carries the whole body and the deadline in detail', () => {
+    const long = JSON.stringify({ note: 'x'.repeat(300), errorReason: 'settlement_pending' });
+    const e = settlementError402(long, 1_766_000_000n);
+    expect(e.detail).toEqual({ body: long, validBefore: 1_766_000_000n });
+    expect(isSettlementPendingBody((e.detail as { body: string }).body)).toBe(true);
   });
 });
 
@@ -591,7 +612,14 @@ describe('fetchX402 (function form): failures after the paid request is sent', (
     globalThis.fetch = originalFetch;
   });
   const challenge = JSON.stringify({
-    accepts: [{ network: 'eip155:84532', payTo: '0xRecipient', amount: '100', asset: '0xUSDC' }],
+    accepts: [
+      {
+        network: 'eip155:84532',
+        payTo: '0xRecipient',
+        amount: '100',
+        asset: X402_USDC_BY_CHAIN[84532],
+      },
+    ],
   });
   const sign = async () => ({
     header: 'signed-header',
@@ -613,7 +641,7 @@ describe('fetchX402 (function form): failures after the paid request is sent', (
       .mockImplementation(async () =>
         ++n === 1 ? new Response(challenge, { status: 402 }) : answer(),
       );
-    return fetchX402('https://example.com/paid', 84532, sign);
+    return fetchX402('https://example.com/paid', 84532, sign, undefined, { maxAmount: 100n });
   };
 
   // Fails on: the paid-request catch classifying the error as a (retryable) network error, the
@@ -637,6 +665,312 @@ describe('fetchX402 (function form): failures after the paid request is sent', (
         expect(r.error.fundsMoved).toBe(true);
         expect(r.error.retryable).toBe(false);
       }
+    }
+  });
+});
+
+// The 402 is written by the server: its amount, token and recipient are signed only within what the
+// caller allowed, and the check runs on the option the signer is handed.
+describe('fetchX402 signs only within the caller limits', () => {
+  const USDC = X402_USDC_BY_CHAIN[8453]!;
+  const OTHER_TOKEN = '0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42';
+  const PAYEE = '0x1111111111111111111111111111111111111111';
+  const offer = (over: Record<string, unknown> = {}) => ({
+    scheme: 'exact',
+    network: 'eip155:8453',
+    amount: '10000',
+    payTo: PAYEE,
+    asset: USDC,
+    extra: { name: 'USD Coin', version: '2' },
+    ...over,
+  });
+  const answer402 = (...accepts: unknown[]) =>
+    new Response(JSON.stringify({ x402Version: 2, accepts }), { status: 402 });
+
+  /** Serve `probe` to the first request and `paid` to later ones; report what was signed and sent. */
+  const pay = async (
+    probe: () => Response,
+    limits?: X402PaymentLimits,
+    { chainId = 8453, paid = () => new Response('content', { status: 200 }) } = {},
+  ) => {
+    let requests = 0;
+    vi.stubGlobal('fetch', async () => (++requests === 1 ? probe() : paid()));
+    const sign = vi.fn(async (_to: string, amount: bigint, ..._rest: string[]) => ({
+      header: btoa('{}'),
+      paidAmount: amount,
+      authorization: {
+        from: '0xa',
+        to: '0xb',
+        value: amount,
+        validAfter: 0n,
+        validBefore: 1_766_000_000n,
+        nonce: '0x',
+        signature: '0x',
+      },
+    }));
+    const result = await fetchX402('https://api.example/x', chainId, sign, undefined, limits);
+    return { result, sign, requests: () => requests };
+  };
+  const expectRefused = ({ result, sign, requests }: Awaited<ReturnType<typeof pay>>) => {
+    expect(sign).not.toHaveBeenCalled();
+    expect(requests()).toBe(1); // the probe only
+    if (result.status !== 'error') throw new Error(`expected a refusal, got ${result.status}`);
+    expect(result.error.paymentNotSent).toBe(true);
+    expect(result.error.fundsMoved).toBe(false);
+    expect(result.error.retryable).toBe(false);
+    return result.error;
+  };
+  afterEach(() => vi.unstubAllGlobals());
+
+  // Fails on: the maxAmount check dropped, or a missing ceiling treated as "no limit".
+  it('refuses a 402 when no maxAmount was given, naming the price and the option', async () => {
+    const e = expectRefused(await pay(() => answer402(offer())));
+    expect(e.kind).toBe('config_error');
+    expect(e.message).toContain('10000');
+    expect(e.message).toContain('maxAmount');
+    expect(e.message).toContain('Nothing was signed or paid');
+  });
+
+  // Fails on: a ceiling checked with `=== undefined` only (10000n > NaN is false, so it would pay).
+  it('refuses a ceiling that is not a bigint', async () => {
+    const limits = { maxAmount: Number('not a number') } as unknown as X402PaymentLimits;
+    expectRefused(await pay(() => answer402(offer()), limits));
+  });
+
+  // Fails on: the amount check dropped, or compared with >=.
+  it('refuses an amount above maxAmount and pays one equal to it', async () => {
+    const e = expectRefused(await pay(() => answer402(offer()), { maxAmount: 9_999n }));
+    expect(e.message).toContain('above maxAmount 9999');
+    const { result, sign } = await pay(() => answer402(offer()), { maxAmount: 10_000n });
+    expect(result.status).toBe('ok');
+    expect(sign.mock.calls[0]).toEqual([PAYEE, 10_000n, 'USD Coin', '2', USDC, 'eip155:8453']);
+  });
+
+  // Fails on: the limits checked against an earlier probe instead of the option being signed.
+  it('holds the terms it signs to the ceiling, not the ones an earlier probe saw', async () => {
+    vi.stubGlobal('fetch', async () => answer402(offer()));
+    const seen = await probeX402('https://api.example/x', 8453);
+    expect(seen.status === 'payment_required' && seen.paymentOption.amount).toBe(10_000n);
+    expectRefused(
+      await pay(() => answer402(offer({ amount: '5000000000', payTo: '0x' + 'aa'.repeat(20) })), {
+        maxAmount: 10_000n,
+      }),
+    );
+  });
+
+  // Fails on: the asset default dropped (any token the server names would be signed).
+  it('refuses any token but the USDC of the chain, unless the caller names it', async () => {
+    const other = () => answer402(offer({ asset: OTHER_TOKEN }));
+    expectRefused(await pay(other, { maxAmount: 10_000n }));
+    expectRefused(await pay(() => answer402(offer({ asset: undefined })), { maxAmount: 10_000n }));
+    const named = await pay(other, { maxAmount: 10_000n, asset: OTHER_TOKEN.toLowerCase() });
+    expect(named.result.status).toBe('ok');
+    expect(named.sign.mock.calls[0]![4]).toBe(OTHER_TOKEN);
+    // Naming a token replaces the default: USDC is then refused too.
+    expectRefused(await pay(() => answer402(offer()), { maxAmount: 10_000n, asset: OTHER_TOKEN }));
+  });
+
+  // Fails on: the probe picking the cheapest option in any token (an honest server that also takes
+  // a cheaper one would be refused).
+  it('picks the USDC option when the server also takes another token', async () => {
+    const both = () => answer402(offer({ asset: OTHER_TOKEN, amount: '9000' }), offer());
+    const { result, sign } = await pay(both, { maxAmount: 10_000n });
+    expect(result.status).toBe('ok');
+    expect(sign.mock.calls[0]!.slice(1, 5)).toEqual([10_000n, 'USD Coin', '2', USDC]);
+    // The same from a 402 that is not valid JSON, which the text parser reads.
+    const body = `x402: ${await both().text()}`;
+    const parsed = await pay(() => new Response(body, { status: 402 }), { maxAmount: 10_000n });
+    expect(parsed.result.status).toBe('ok');
+    expect(parsed.sign.mock.calls[0]![4]).toBe(USDC);
+  });
+
+  // Fails on: the signer's own Ic402Error wrapped in a new one, which loses its kind and flags.
+  it('returns an Ic402Error from the signer as it is', async () => {
+    vi.stubGlobal('fetch', async () => answer402(offer()));
+    const refusal = new Ic402Error('config_error', 'no key', undefined, false, true);
+    const sign = async () => {
+      throw refusal;
+    };
+    const url = 'https://api.example/x';
+    const r = await fetchX402(url, 8453, sign, undefined, { maxAmount: 10_000n });
+    expect(r.status === 'error' && r.error).toBe(refusal);
+  });
+
+  // Fails on: a chain missing from the table accepting whatever token the server names.
+  it('needs the token named on a chain with no known USDC', async () => {
+    const polygon = () => answer402(offer({ network: 'eip155:137', asset: OTHER_TOKEN }));
+    const e = expectRefused(await pay(polygon, { maxAmount: 10_000n }, { chainId: 137 }));
+    expect(e.kind).toBe('config_error');
+    expect(e.message).toContain('asset');
+    const named = { maxAmount: 10_000n, asset: OTHER_TOKEN };
+    expect((await pay(polygon, named, { chainId: 137 })).result.status).toBe('ok');
+  });
+
+  // Fails on: the payTo check dropped, or compared case-sensitively.
+  it('pays only the expected payTo when one is given', async () => {
+    const limits = { maxAmount: 10_000n, payTo: '0x' + 'AB'.repeat(20) };
+    expectRefused(await pay(() => answer402(offer()), limits));
+    const same = await pay(() => answer402(offer({ payTo: '0x' + 'ab'.repeat(20) })), limits);
+    expect(same.result.status).toBe('ok');
+  });
+
+  it('fetches a free URL with no limits', async () => {
+    const { result, sign } = await pay(() => new Response('free', { status: 200 }));
+    expect(result.status).toBe('free');
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  // Fails on: settlementError402 mapping settlement_retry to a retryable error (this loop then
+  // signs one authorization per round, each redeemable on its own).
+  it('a caller that retries while retryable signs once, whatever the server answers', async () => {
+    const rounds = 5;
+    for (const reason of ['settlement_retry', 'settlement_pending', 'timeout, rate limit']) {
+      let signed = 0;
+      for (let i = 0; i < rounds; i++) {
+        const { result, sign } = await pay(
+          () => answer402(offer()),
+          { maxAmount: 10_000n },
+          { paid: () => new Response(JSON.stringify({ errorReason: reason }), { status: 402 }) },
+        );
+        signed += sign.mock.calls.length;
+        if (result.status !== 'error') throw new Error('expected an error');
+        expect(result.error.paymentNotSent).toBe(false);
+        expect(result.error.message).toContain('until unix time 1766000000');
+        if (!result.error.retryable) break;
+      }
+      expect(signed).toBe(1);
+    }
+  });
+});
+
+// A stub RPC node on loopback. `send` answers eth_sendRawTransaction: an error message, 'ok', 'other'
+// (the hash of some other transaction) or
+// 'lost' (the node takes the transaction and the connection drops before the reply).
+describe('broadcastTransaction: a lost or refused broadcast is possibly sent', () => {
+  const RAW = '0x02f86b8221058001';
+  const HASH = keccak256(RAW);
+  let server: Server | undefined;
+  let methods: string[] = [];
+  const sends = () => methods.filter((m) => m === 'eth_sendRawTransaction').length;
+
+  const node = async (send: string, knowsTx: boolean): Promise<string> => {
+    methods = [];
+    server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        const { id, method, params } = JSON.parse(body);
+        methods.push(method);
+        const reply = (r: unknown) => {
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ jsonrpc: '2.0', id, ...(r as object) }));
+        };
+        if (method === 'eth_sendRawTransaction') {
+          if (send === 'lost') return void req.socket.destroy();
+          if (send === 'ok') return reply({ result: HASH });
+          if (send === 'other') return reply({ result: '0x' + '00'.repeat(32) });
+          return reply({ error: { code: -32000, message: send } });
+        }
+        if (method === 'eth_getTransactionByHash') {
+          return reply({ result: knowsTx ? { hash: params[0], nonce: '0x1' } : null });
+        }
+        if (method === 'eth_getTransactionCount') return reply({ result: '0x1' });
+        return reply({ result: { number: '0x1', baseFeePerGas: '0x3b9aca00', transactions: [] } });
+      });
+    });
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  };
+  afterEach(async () => {
+    server?.closeAllConnections();
+    await new Promise((r) => (server ? server.close(r) : r(undefined)));
+    server = undefined;
+  });
+
+  it('returns the hash of the bytes it sent', async () => {
+    const client = createEvmClient(8453, await node('ok', false));
+    expect(await broadcastTransaction(client, RAW)).toBe(HASH);
+    expect(methods).toEqual(['eth_sendRawTransaction']);
+  });
+
+  // Fails on: the hash look-up dropped (the send is then reported as unknown, or as refused).
+  it('a transaction the RPC knows is returned as sent, whatever the send answered', async () => {
+    for (const send of ['lost', 'already known', 'nonce too low']) {
+      const client = createEvmClient(8453, await node(send, true));
+      expect(await broadcastTransaction(client, RAW)).toBe(HASH);
+      expect(sends()).toBe(1);
+      server!.closeAllConnections();
+      server!.close();
+    }
+  });
+
+  // Fails on: viem's transport retry left on (4 posts for a lost reply); "nonce too low" mapped to
+  // the retryable nonce_error; any of these reported with fundsMoved false. "insufficient funds" is
+  // no exception: the RPC keeps a signed transaction it can deliver after a top-up.
+  it('otherwise it is possibly sent: posted once, fundsMoved, never retryable', async () => {
+    for (const [send, kind] of [
+      ['lost', 'not_confirmed'],
+      ['nonce too low', 'not_confirmed'],
+      ['request timeout', 'not_confirmed'],
+      ['429 too many requests', 'not_confirmed'],
+      ['insufficient funds for gas * price + value', 'insufficient_funds'],
+    ] as const) {
+      const client = createEvmClient(8453, await node(send, false));
+      const e = await broadcastTransaction(client, RAW).catch((x) => x);
+      expect(e).toBeInstanceOf(Ic402Error);
+      expect(e.kind).toBe(kind);
+      expect(e.fundsMoved).toBe(true);
+      expect(e.retryable).toBe(false);
+      expect(e.paymentNotSent).toBe(false);
+      expect(e.detail.txHash).toBe(HASH);
+      expect(e.message).toContain(HASH);
+      if (send !== 'lost') expect(e.message).toContain(`(${send})`);
+      expect(sends()).toBe(1);
+      server!.closeAllConnections();
+      server!.close();
+    }
+  });
+
+  // Fails on: any answer taken as a yes.
+  it("an answer that is not the transaction's own hash is not a yes", async () => {
+    const known = createEvmClient(8453, await node('other', true));
+    expect(await broadcastTransaction(known, RAW)).toBe(HASH);
+    server!.closeAllConnections();
+    server!.close();
+    const unknown = createEvmClient(8453, await node('other', false));
+    const e = await broadcastTransaction(unknown, RAW).catch((x) => x);
+    expect([e.kind, e.fundsMoved, e.retryable]).toEqual(['not_confirmed', true, false]);
+  });
+
+  // Fails on: a high-level send that broadcasts any other way than through broadcastTransaction.
+  it('sendErc20Transfer, sendEthTransfer and registerAgent all go through it', async () => {
+    const sign = vi.fn(async () => ({ ok: { rawTx: RAW, txHash: '0x' } }));
+    const rpc = await node('lost', false);
+    const client = new Ic402Client({
+      canisterId: 'aaaaa-aa',
+      actorFactory: () => ({
+        getEvmAddress: async () => '0x' + '22'.repeat(20),
+        signErc20Transfer: sign,
+        signEthTransfer: sign,
+        signAgentRegistration: sign,
+      }),
+      identity: null,
+      network: 'eip155:8453',
+      evmRpcUrl: rpc,
+    });
+    const to = '0x' + '33'.repeat(20);
+    for (const send of [
+      () => client.sendErc20Transfer(X402_USDC_BY_CHAIN[8453]!, to, 1n),
+      () => client.sendEthTransfer(to, 1n),
+      () => client.registerAgent(),
+    ]) {
+      methods = [];
+      sign.mockClear();
+      const e = await send().catch((x) => x);
+      expect(e.fundsMoved).toBe(true);
+      expect(e.retryable).toBe(false);
+      expect(sign).toHaveBeenCalledOnce();
+      expect(sends()).toBe(1);
     }
   });
 });

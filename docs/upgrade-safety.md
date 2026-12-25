@@ -114,6 +114,24 @@ Adding this variable to an existing persistent actor is upgrade-compatible (chec
 `Ic402.RefundOwed` record's shape is part of the stable contract from 2.18.0 on (the stable-compat
 gate covers it). Not retroactive: a refund that failed before the canister ran 2.18.0 is not tracked.
 
+## Never bring back old state once anything was paid out
+
+A gateway's state says which sessions were closed, which refunds and payouts went out and which nonces
+are used up. Ledger and chain transfers do not roll back with it. If older state comes back, the
+canister pays again what it already paid.
+
+Once a canister has paid anything out, do not:
+
+- **load a canister snapshot** taken before that payout;
+- **reinstall** it and load an old copy of the state, or upgrade it with `skip_pre_upgrade`, which skips
+  the code that saves the state: the canister then starts from what it saved last time.
+
+A plain reinstall pays nothing twice, but it forgets every open session, deposit and owed refund. If you
+have no other way, stop the canister first, list from the ledger and the chain every transfer it made
+since the state you are bringing back, and settle or remove those records before you start it again.
+Going back to an earlier release by a normal upgrade keeps the current state, but the earlier code does
+not know what a later one stored for it to act on: drain first, as below.
+
 ## Transient in-flight state — drain before upgrading
 
 Not all ic402 state is in the four stable snapshots. Some short-lived, in-flight recovery state is

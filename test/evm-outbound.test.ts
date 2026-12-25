@@ -114,6 +114,12 @@ const exampleIdl = () =>
       [PaymentResultIdl],
       [],
     ),
+    // 2.31.0: the inspect filter (controller-only).
+    precheckEvmPayment: IDL.Func(
+      [PaymentSignatureIdl, IDL.Nat],
+      [IDL.Variant({ ok: IDL.Null, err: IDL.Text })],
+      ['query'],
+    ),
     // 2.22.0: controller-only recovery endpoints, also absent from the public client IDL.
     reconcileSession: IDL.Func([IDL.Text], [IDL.Variant({ ok: IDL.Text, err: IDL.Text })], []),
     setGatewayDerivationPath: IDL.Func(
@@ -522,42 +528,39 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     await expect(stranger.liftEvmGasStop(CHAIN_ID)).rejects.toThrow();
   });
 
-  // ── Inbound EIP-3009 through the facilitator /settle route (2.22.0) ──
+  // ── Inbound EIP-3009 through a paid HTTP route, GET /search (2.22.0) ──
   //
   // The canister signs the authorization itself (signX402Payment, as test/integration.test.ts
   // does): its EvmSigner and the gateway recipient share key and path, so from == to == the
   // canister's address — the mock never moves funds, so that is fine. Base mainnet USDC with the
   // default domain ("USD Coin" / "2"), the chain config the fixture runs on.
   const raw = () => `http://${exampleId}.raw.localhost:4944`;
+  // The PAYMENT-SIGNATURE header a stock x402 client sends: no server nonce. /search costs 1000.
   async function settleBody(amount: bigint): Promise<string> {
     const payTo = (await full.gatewayRecipient())[0] as string;
     const signed = await full.signX402Payment(CHAIN_ID, USDC, payTo, amount, 'USD Coin', '2');
-    const header = signed.ok.header as string;
-    const paymentPayload = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
-    return JSON.stringify({
-      x402Version: 2,
-      paymentPayload,
-      paymentRequirements: {
-        scheme: 'exact',
-        network: 'eip155:8453',
-        amount: amount.toString(),
-        asset: USDC,
-        payTo,
-        extra: { name: 'USD Coin', version: '2' },
-      },
-    });
+    return signed.ok.header as string;
   }
-  async function postSettle(body: string): Promise<{ success: boolean; errorReason?: string }> {
-    const res = await fetch(`${raw()}/settle`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body,
-    });
-    expect(res.status).toBe(200);
-    return res.json();
+  type SettleResult = { success: boolean; errorReason?: string; transaction?: string };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function editHeader(header: string, edit: (payment: any) => void): string {
+    const payment = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
+    edit(payment);
+    return Buffer.from(JSON.stringify(payment)).toString('base64');
+  }
+  // Pays for one /search and returns the settlement the canister reports, paid (200) or not (402).
+  async function postSettle(header: string): Promise<SettleResult> {
+    const res = await fetch(`${raw()}/search?q=x`, { headers: { 'PAYMENT-SIGNATURE': header } });
+    const settlement = JSON.parse(
+      Buffer.from(res.headers.get('payment-response') ?? '', 'base64').toString('utf8') || 'null',
+    );
+    expect(settlement, `HTTP ${res.status} without a settlement`).not.toBeNull();
+    expect(res.status).toBe(settlement.success ? 200 : 402);
+    return settlement;
   }
 
-  it('2.22.0 (E5): the same authorization is broadcast once — a replay is refused as pending', async () => {
+  // 2.31.0: the replay of a payment that settled says so (it read settlement_pending before).
+  it('2.22.0 (E5): the same authorization is broadcast once — a replay of a settled one is refused, naming its tx', async () => {
     if (skip) return;
     await mock.reset();
     const body = await settleBody(1000n);
@@ -565,7 +568,8 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     expect(first.success).toBe(true);
     const replay = await postSettle(body);
     expect(replay.success).toBe(false);
-    expect(replay.errorReason).toBe('settlement_pending');
+    expect(replay.errorReason).toBe('settlement_pending'); // what every client reads as "do not pay again"
+    expect(replay.transaction).toBe(first.transaction);
     expect(await mock.sentTxCount()).toBe(1n); // not broadcast again
   });
 
@@ -909,25 +913,10 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
       1001n,
     );
     expect(over.policyDenied).toContain('ceiling of 1000');
-    // settle's own recipient check is unchanged: a split is not this canister (the HTTP /settle
-    // route, which calls settle).
+    // settle's own recipient check is unchanged: a split is not this canister (the paid HTTP
+    // routes call settle).
     const signed = await full.signX402Payment(CHAIN_ID, USDC, split, 1000n, 'USD Coin', '2');
-    const plain = await postSettle(
-      JSON.stringify({
-        x402Version: 2,
-        paymentPayload: JSON.parse(
-          Buffer.from(signed.ok.header as string, 'base64').toString('utf8'),
-        ),
-        paymentRequirements: {
-          scheme: 'exact',
-          network: 'eip155:8453',
-          amount: '1000',
-          asset: USDC,
-          payTo: split,
-          extra: { name: 'USD Coin', version: '2' },
-        },
-      }),
-    );
+    const plain = await postSettle(signed.ok.header as string);
     expect(plain.success).toBe(false);
     expect(await mock.getSimulations()).toBe(0n);
     expect(await mock.sentTxCount()).toBe(0n);
@@ -1067,9 +1056,7 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
   // ── 2.26.0: a server nonce's lock belongs to one payment ──
 
   // The settlement result a paid route returns (its 402 body).
-  async function paidRouteResult(
-    res: Response,
-  ): Promise<{ success: boolean; errorReason?: string }> {
+  async function paidRouteResult(res: Response): Promise<SettleResult> {
     expect(res.status).toBe(402);
     return res.json();
   }
@@ -1109,6 +1096,150 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     expect(done.status).toBe(200);
     expect(await mock.getSimulations()).toBe(1n); // none of the others reached a simulation
     expect(await mock.sentTxCount()).toBe(1n);
+  });
+
+  // ── 2.31.0: a replay of a settled payment, and who may pay ──
+
+  // `header` under the challenge `req` and with other authorization fields, not signed again.
+  function altered(header: string, req: unknown, fields: Record<string, string> = {}): string {
+    const p = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
+    p.accepted = req;
+    Object.assign(p.payload.authorization, fields);
+    return Buffer.from(JSON.stringify(p)).toString('base64');
+  }
+  const soon = () => ({ validBefore: String(Math.floor(Date.now() / 1000) + 30) });
+  // The first paid answer's tx: the mock's first send since its reset.
+  const firstTx = '0x' + '1'.padStart(64, '0');
+
+  it('2.31.0: a replay of a settled payment is final and names its tx: with its used nonce, with a fresh one, after its window', async () => {
+    // Mutations (Gateway.settleCore): drop noteSettled on #confirmed (no tx named); drop the
+    // lookup, or move it below the server nonce (the first replay reads expired: "request a new
+    // 402") or below the validity window (the last one reads expired).
+    if (skip) return;
+    await mock.reset();
+    const h = await searchPayment();
+    expect((await paySearch(h)).status).toBe(200);
+    const fresh = await searchChallenge();
+    const replays = [
+      h, // its own server nonce, used up
+      altered(h, fresh), // a fresh server nonce
+      altered(h, fresh, soon()), // less than MIN_VALIDITY_SECONDS left
+      forged(h), // no signature is needed: the settled tx is public
+    ];
+    for (const replay of replays) {
+      const r = await paidRouteResult(await paySearch(replay)); // a 402: no second result
+      expect(r.success).toBe(false);
+      expect(r.errorReason).toBe('settlement_pending');
+      expect(r.transaction).toBe(firstTx);
+    }
+    expect(await mock.getSimulations()).toBe(1n);
+    expect(await mock.sentTxCount()).toBe(1n);
+    // The replays left the fresh server nonce alone: a real payment uses it.
+    expect((await paySearch(await searchPaymentFor(fresh))).status).toBe(200);
+    // The same authorization nonce from another payer is another authorization.
+    const other = altered(h, await searchChallenge(), {
+      from: '0x2222222222222222222222222222222222222222',
+    });
+    expect((await paidRouteResult(await paySearch(other))).errorReason).toBe(
+      'invalid_exact_evm_payload_authorization_signature',
+    );
+  });
+
+  it('2.31.0: a replay of a payment still pending is not told "nothing was sent" when its window closes', async () => {
+    // Mutation (Gateway.settleCore): apply the validity window to a remembered authorization (the
+    // altered replay reads ..._valid_before, whose text asks for a new authorization).
+    if (skip) return;
+    await mock.reset();
+    await mock.setReceiptMode({ pendingThenConfirmed: 999n }); // never mined
+    const h = await searchPayment();
+    expect((await paidRouteResult(await paySearch(h))).errorReason).toBe('settlement_pending');
+    const fresh = await searchChallenge();
+    const replay = await paidRouteResult(await paySearch(altered(h, fresh)));
+    expect(replay.errorReason).toBe('settlement_pending'); // as before
+    expect(replay.transaction).toBe(''); // a tx here would say that it settled
+    // Mutation: a refusal by the payer's policy for a remembered authorization ("..._error").
+    const policy = await full.getPolicyConfig();
+    await full.setPolicy({ ...policy, maxPerTransaction: [1n] });
+    try {
+      const limited = await paidRouteResult(await paySearch(altered(h, await searchChallenge())));
+      expect(limited.errorReason).toBe('settlement_pending');
+    } finally {
+      await full.setPolicy(policy);
+    }
+    // Past the window check, the altered field fails the signature.
+    const late = await paidRouteResult(await paySearch(altered(h, fresh, soon())));
+    expect(late.errorReason).toBe('invalid_exact_evm_payload_authorization_signature');
+    expect(await mock.sentTxCount()).toBe(1n);
+  });
+
+  it('2.31.0: a replay of a session deposit names its tx, while the session is open and after it closed', async () => {
+    // Mutations (Sessions): drop noteSettled where the session is stored ("already broadcast");
+    // drop the lookup in openSession ("Max concurrent sessions" while the session is open).
+    if (skip) return;
+    await mock.reset();
+    const sig = await evmSessionSig(50_000n);
+    const opened = await full.openSession(sessionCfg, sig);
+    expect(opened).toHaveProperty('ok');
+    let replay;
+    try {
+      replay = await full.openSession(sessionCfg, sig);
+    } finally {
+      expect(await full.endSession(opened.ok.id)).toHaveProperty('ok');
+    }
+    expect(replay.err).toContain(
+      `already broadcast by this canister in tx ${firstTx} and settled there`,
+    );
+    expect(replay.err).toContain('do NOT retry payment');
+    const sent = await mock.sentTxCount();
+    expect((await full.openSession(sessionCfg, sig)).err).toBe(replay.err);
+    expect(await mock.sentTxCount()).toBe(sent);
+  });
+
+  it('2.31.0: precheckEvmPayment passes a late replay of a settled payment, so settle can answer it', async () => {
+    // Mutation (Gateway.precheckEvmPayment): ignore the remembered authorization. An integrator's
+    // inspect then drops the replay, and the payer never hears "already settled".
+    if (skip) return;
+    await mock.reset();
+    const sig = await evmSessionSig(50_000n);
+    const validBefore = BigInt(soon().validBefore); // less than MIN_VALIDITY_SECONDS left
+    const late = { ...sig, authorization: [{ ...sig.authorization[0], validBefore }] };
+    expect(await example.precheckEvmPayment(late, 50_000n)).toEqual({
+      err: 'invalid_exact_evm_payload_authorization_valid_before',
+    });
+    const opened = await full.openSession(sessionCfg, sig);
+    expect(opened).toHaveProperty('ok');
+    expect(await full.endSession(opened.ok.id)).toHaveProperty('ok');
+    expect(await example.precheckEvmPayment(late, 50_000n)).toEqual({ ok: null });
+  });
+
+  it('2.31.0: the anonymous principal cannot open a session on either rail or buy content; nothing is checked or sent', async () => {
+    // Mutations: drop the isAnonymous check in Sessions.openSession (both opens go on), or the one in
+    // the example's getContent (it quotes, then answers "Not found" for this id; for a real one it
+    // sells a grant anybody can use).
+    if (skip) return;
+    await mock.reset();
+    const noIdentity = await HttpAgent.create({
+      host: 'http://localhost:4944',
+      shouldFetchRootKey: true,
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const anonymous: any = createExampleActor(noIdentity, exampleId);
+    const evm = await evmSessionSig(50_000n);
+    const icp = { ...evm, network: 'icp:1', sender: '2vxsx-fae', authorization: [] };
+    for (const sig of [evm, icp]) {
+      const res = await anonymous.openSession(sessionCfg, sig);
+      expect(res.err).toContain('The anonymous principal cannot open a paid session');
+    }
+    const self = (await full.gatewayRecipient())[0] as string;
+    expect((await anonymous.getContent('any', [])).error).toContain('Nothing was charged');
+    const bought = await anonymous.getContent('any', [await sigTo(self, 5_000n)]);
+    expect(bought.error).toContain('anyone can call as the anonymous one');
+    expect(await mock.getSimulations()).toBe(0n);
+    expect(await mock.sentTxCount()).toBe(0n);
+    // The refused deposit authorization is still good for a caller with an identity.
+    const opened = await full.openSession(sessionCfg, evm);
+    expect(opened).toHaveProperty('ok');
+    expect(await full.endSession(opened.ok.id)).toHaveProperty('ok');
   });
 
   // ── A parked tx that can never land (2.22.0, F1) ──
@@ -1710,19 +1841,19 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
 
   async function otherPayerSettleBody(path: Uint8Array[] = OTHER_PATH): Promise<string> {
     const a = await otherPayerAuthorization(path, 1000n);
-    const body = JSON.parse(await settleBody(1000n));
-    body.paymentPayload.payload = {
-      signature: a.signature,
-      authorization: {
-        from: a.from,
-        to: a.payTo,
-        value: '1000',
-        validAfter: '0',
-        validBefore: a.validBefore.toString(),
-        nonce: '0x' + a.nonce.toString('hex'),
-      },
-    };
-    return JSON.stringify(body);
+    return editHeader(await settleBody(1000n), (payment) => {
+      payment.payload = {
+        signature: a.signature,
+        authorization: {
+          from: a.from,
+          to: a.payTo,
+          value: '1000',
+          validAfter: '0',
+          validBefore: a.validBefore.toString(),
+          nonce: '0x' + a.nonce.toString('hex'),
+        },
+      };
+    });
   }
 
   // An EVM session-open signature from another payer (see evmSessionSig).
@@ -1776,11 +1907,10 @@ describe('ic402 EVM outbound (hermetic, mock EVM-RPC)', () => {
     if (skip) return;
     await mock.reset();
     await mock.setReceiptMode({ reverted: null });
-    const body = JSON.parse(await settleBody(1000n));
-    const bare = USDC.replace(/^0x/, '');
-    body.paymentRequirements.asset = bare;
-    body.paymentPayload.accepted.asset = bare;
-    const res = await postSettle(JSON.stringify(body));
+    const header = editHeader(await settleBody(1000n), (payment) => {
+      payment.accepted.asset = USDC.replace(/^0x/, '');
+    });
+    const res = await postSettle(header);
     expect(res.errorReason).toBe('invalid_transaction_state'); // the token was read: authorization unused
     expect(await mock.getEthCalls()).toBe(1n);
     expect(await example.clearEvmPayerCooldowns()).toBe(1n);
