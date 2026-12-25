@@ -352,6 +352,9 @@ Practical notes, all code-derived:
   (`example/main.mo`) exposes it as `recoverEscrow(sessionId, amount)`, for the payer: it passes
   `msg.caller` as `caller` and its one ICP ledger, and the library enforces payer-only and the
   session's own ledger from there. Before 2.22.0 it did not; a consumer adds it the same way.
+- **From a client:** `SessionHandle.recoverEscrow(amount?)` or `Ic402Client.recoverEscrow(sessionId,
+  amount?)` in `@ic402/client`, and the MCP tool `recover_escrow`, call the method the example
+  exposes. Without an amount they ask for all that is owed, which the library caps.
 - **Amount vs. ledger fee:** the refund is an `icrc1_transfer` with `fee = null` (`Escrow.refund`),
   so the
   ledger deducts its fee **on top of** `amount` from the subaccount. The subaccount holds

@@ -30,6 +30,7 @@ import {
   safeFetch,
   assertResolvedHostIsPublic,
   probeChallenge,
+  paidRequestTimeoutMs,
   sendPaidRequest,
   readTextCapped,
   readChunksCapped,
@@ -54,6 +55,7 @@ import {
   type ConnectionConfig,
   type OperatorConfig,
 } from './guards.js';
+import { reviveArgs, serialize } from './wire.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -283,7 +285,24 @@ const icrc2LedgerIdl = () => {
           expires_at: IDL.Opt(IDL.Nat64),
         }),
       ],
-      [IDL.Variant({ Ok: IDL.Nat, Err: IDL.Text })],
+      // The ICRC-2 ApproveError. Declared as text, a refusal failed to decode, and the SDK could not
+      // report that nothing was paid (paymentNotSent), so its spend reservation was never released.
+      [
+        IDL.Variant({
+          Ok: IDL.Nat,
+          Err: IDL.Variant({
+            GenericError: IDL.Record({ message: IDL.Text, error_code: IDL.Nat }),
+            TemporarilyUnavailable: IDL.Null,
+            Duplicate: IDL.Record({ duplicate_of: IDL.Nat }),
+            BadFee: IDL.Record({ expected_fee: IDL.Nat }),
+            AllowanceChanged: IDL.Record({ current_allowance: IDL.Nat }),
+            CreatedInFuture: IDL.Record({ ledger_time: IDL.Nat64 }),
+            TooOld: IDL.Null,
+            Expired: IDL.Record({ ledger_time: IDL.Nat64 }),
+            InsufficientFunds: IDL.Record({ balance: IDL.Nat }),
+          }),
+        }),
+      ],
       [],
     ),
   });
@@ -302,27 +321,6 @@ function ledgerActorFactory(ledgerCanisterId: string) {
  */
 async function ledgerFeeAtomic(ledger: string): Promise<bigint> {
   return BigInt(String(await ledgerActorFactory(ledger).icrc1_fee()));
-}
-
-/** Serialize a value for JSON, handling bigint, Uint8Array, and Error instances. */
-function serialize(value: unknown): unknown {
-  if (typeof value === 'bigint') return value.toString();
-  if (value instanceof Uint8Array) return Buffer.from(value).toString('hex');
-  if (value instanceof Ic402Error) {
-    return { kind: value.kind, message: value.message, retryable: value.retryable };
-  }
-  if (value instanceof Error) {
-    return { message: value.message };
-  }
-  if (Array.isArray(value)) return value.map(serialize);
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = serialize(v);
-    }
-    return out;
-  }
-  return value;
 }
 
 // ---------------------------------------------------------------------------
@@ -344,10 +342,10 @@ const server = new McpServer(
       '1. Call "configure" first — every other tool fails until it succeeds.\n' +
       '2. Read-only tools (never move funds): search, request_session, get_session, ' +
       'list_sessions, list_services, get_job_result, fetch_content. call is read-only EXCEPT ' +
-      'getContent/getAssetContent/getExternalContent with a PaymentSignature, which settle a ' +
+      'getContent with a PaymentSignature, which settles a ' +
       'payment from an existing ICRC-2 allowance (no spend cap, no confirmation).\n' +
       '3. Value-moving tools (escrow, sign, pay, settle, or spend gas): open_session, ' +
-      'close_session, fetch_x402, submit_request, register_agent. session_query spends from a ' +
+      'close_session, recover_escrow, fetch_x402, submit_request, register_agent. session_query spends from a ' +
       'deposit already escrowed and confirmed at open_session. dispute_job mutates job state on ' +
       'the canister but signs no transfer.\n' +
       '4. Two-phase confirmation: value-moving tools default to confirm:false and return ' +
@@ -361,7 +359,7 @@ const server = new McpServer(
       'sessionMaxAtomic. Caps, autoPayment, localDev, and the host, canister, identity and ledger ' +
       'are operator-set at startup; "configure" (and a per-call canisterId) cannot change them ' +
       'unless the operator enabled security changes out-of-band.\n' +
-      '7. Admin tools (upload_content, register_service, enable_service, claim_job, ' +
+      '7. Admin tools (upload_content, register_service, enable_service, set_evm_payout, claim_job, ' +
       'submit_job_result, register_agent) and dangerous primitives (sign_typed_data, ' +
       'delete_content) are DISABLED by default and fail unless the operator enabled them at ' +
       'startup. If one reports disabled, tell the human — do not retry.',
@@ -925,7 +923,8 @@ server.tool(
   'session_query',
   'Send a query through an already-open session. Auto-signs a micropayment voucher; each call ' +
     'consumes costPerCall from the deposit that was escrowed (and human-confirmed) at ' +
-    'open_session, so no new confirmation is requested here. Returns {answer, consumed, ' +
+    'open_session, so no new confirmation is requested here. A call that fails without an answer ' +
+    '(a timeout) may have been paid; asking again pays again. Returns {answer, consumed, ' +
     'remaining}. Fails if the sessionId is not active in this server process.',
   {
     sessionId: z
@@ -991,16 +990,16 @@ server.tool(
 
 server.tool(
   'close_session',
-  'Close an active session — SETTLES VALUE on-chain: the consumed amount is paid out and the ' +
+  'Close a session — SETTLES VALUE on-chain: the consumed amount is paid out and the ' +
     'unused remainder is refunded to the payer. Two-phase: with confirm:false (default) it ' +
     'returns the consumed/refund amounts for review without acting; re-invoke with confirm:true ' +
-    'after the human approves. Returns a payment receipt and removes the session from the ' +
-    'active list. (The consumed amount was already counted against the spend caps at deposit ' +
+    'after the human approves. Also closes a session this server process did not open (one opened ' +
+    'before a restart), as long as the server still acts as the identity that opened it; its amounts ' +
+    'are then unknown until the receipt. Returns a payment receipt and removes the session from the ' +
+    'active list. If the error says that the refund failed, use recover_escrow. (The consumed amount was already counted against the spend caps at deposit ' +
     'time, so it is not re-charged here.)',
   {
-    sessionId: z
-      .string()
-      .describe('Session ID returned by open_session (must be active in this server process).'),
+    sessionId: z.string().describe('Session ID returned by open_session.'),
     confirm: z
       .boolean()
       .default(false)
@@ -1009,8 +1008,8 @@ server.tool(
       ),
   },
   async ({ sessionId, confirm }) => {
+    const c = requireClient();
     const session = activeSessions.get(sessionId);
-    if (!session) throw new Error(`No active session: ${sessionId}`);
 
     // H13: settling/broadcasting moves value — confirm the consumed amount.
     // The consumed amount was already counted against the cumulative cap at
@@ -1019,20 +1018,86 @@ server.tool(
       return textResult({
         status: 'confirmation_required',
         action: 'close_session',
-        proposal: {
-          sessionId: session.id,
-          consumed: session.consumed.toString(),
-          remainingToRefund: session.remaining.toString(),
-          note: 'Closing settles the consumed amount on-chain and refunds the remainder.',
-        },
+        proposal: session
+          ? {
+              sessionId: session.id,
+              consumed: session.consumed.toString(),
+              remainingToRefund: session.remaining.toString(),
+              note: 'Closing settles the consumed amount on-chain and refunds the remainder.',
+            }
+          : {
+              sessionId,
+              note:
+                'This server process did not open the session, so it does not know the amounts. ' +
+                'Closing settles what the canister counted as consumed and refunds the remainder to ' +
+                'the identity that opened the session; the canister refuses any other identity.',
+            },
         instruction: 'Re-invoke "close_session" with confirm:true to settle.',
       });
     }
 
-    const receipt: PaymentReceipt = await session.close();
-    activeSessions.delete(sessionId);
+    try {
+      const receipt: PaymentReceipt = await (session ? session.close() : c.closeSession(sessionId));
+      activeSessions.delete(sessionId);
+      return textResult(serialize(receipt));
+    } catch (e) {
+      return errorResult(e);
+    }
+  },
+);
 
-    return textResult(serialize(receipt));
+// ---------------------------------------------------------------------------
+// Tool: recover_escrow
+// ---------------------------------------------------------------------------
+
+server.tool(
+  'recover_escrow',
+  'Take back the unused deposit of an ICP session whose close failed at the refund: use it when ' +
+    'close_session answers that the remainder is "recoverable by the payer via recoverEscrow". MOVES ' +
+    "FUNDS, only from that session's escrow to the identity this server acts as, which must be the " +
+    'one that opened the session. The canister pays at most what it recorded as owed, less the ledger ' +
+    'fee, so nothing is counted against the spend caps. Two-phase: confirm:false (default) returns a ' +
+    'proposal and does nothing; re-invoke with confirm:true after the human approves. Returns ' +
+    '{status, sessionId, blockIndex}.',
+  {
+    sessionId: z.string().describe('ID of the closed session.'),
+    amount: z
+      .string()
+      .optional()
+      .describe(
+        'The most to recover, in ATOMIC token units as a decimal integer string. Omit it to recover all that is owed. If the ledger then answers InsufficientFunds, pass the balance it names less one ledger fee.',
+      ),
+    confirm: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Two-phase gate: false (default) returns a proposal without acting; true recovers the escrow. Only pass true after the human approves.',
+      ),
+  },
+  async ({ sessionId, amount, confirm }) => {
+    const c = requireClient();
+    try {
+      const atomic = amount === undefined ? undefined : parseAtomicAmount(amount, 'amount');
+      const gate = requireConfirmation({
+        action: 'recover_escrow',
+        confirm,
+        recipient: (await requireAgent().getPrincipal()).toText(),
+        note:
+          `Returns ${atomic === undefined ? 'all that is owed' : `at most ${atomic}`} from the ` +
+          `escrow of session ${sessionId} to the identity this server acts as.`,
+        confirmWith: { sessionId, ...(amount === undefined ? {} : { amount }) },
+      });
+      if (gate) return gate;
+      // By its handle when there is one: the session may be on another canister than the configured.
+      const session = activeSessions.get(sessionId);
+      const blockIndex = await (session
+        ? session.recoverEscrow(atomic)
+        : c.recoverEscrow(sessionId, atomic));
+      if (atomic === undefined) activeSessions.delete(sessionId);
+      return textResult({ status: 'ok', sessionId, blockIndex: blockIndex.toString() });
+    } catch (e) {
+      return errorResult(e);
+    }
   },
 );
 
@@ -1140,7 +1205,9 @@ server.tool(
       if (count > MAX_FETCH_CHUNKS) {
         throw new Error(`chunkCount ${count} exceeds the ${MAX_FETCH_CHUNKS}-chunk fetch limit.`);
       }
-      resultText = await readChunksCapped((i) => actor[method as string](grant, i), count);
+      // The grant is what an earlier tool returned: as text, it does not encode.
+      const [accessGrant] = reviveArgs(method, [grant]);
+      resultText = await readChunksCapped((i) => actor[method as string](accessGrant, i), count);
     } else {
       throw new Error('Unknown delivery method in ContentDelivery');
     }
@@ -1164,8 +1231,14 @@ server.tool(
   },
 );
 
-/** Serialize an Ic402Error (or any error) into a structured result the demo can render. */
-function errorResult(e: unknown): { content: [{ type: 'text'; text: string }] } {
+/**
+ * Serialize an Ic402Error (or any error) into a structured result the demo can render. `more` is
+ * added beside the error.
+ */
+function errorResult(
+  e: unknown,
+  more: Record<string, unknown> = {},
+): { content: [{ type: 'text'; text: string }] } {
   if (e instanceof Ic402Error) {
     return {
       content: [
@@ -1181,6 +1254,7 @@ function errorResult(e: unknown): { content: [{ type: 'text'; text: string }] } 
                 retryable: e.retryable,
                 ...(e.fundsMoved ? { fundsMoved: true } : {}),
               },
+              ...more,
             },
             null,
             2,
@@ -1198,6 +1272,7 @@ function errorResult(e: unknown): { content: [{ type: 'text'; text: string }] } 
           {
             status: 'error',
             error: { kind: 'unknown', message: msg, retryable: false },
+            ...more,
           },
           null,
           2,
@@ -1221,8 +1296,10 @@ server.tool(
     'MOVES FUNDS, is checked against the spend caps, and must only be used after the human ' +
     'approves the exact amount/recipient/asset/chain. The confirm:true call must repeat that ' +
     'amount, recipient, asset and chain; it is refused if the server now asks anything else. ' +
-    'Only USDC on the supported chains is paid. The URL and every redirect hop are ' +
-    'SSRF-validated.',
+    'Only USDC on the supported chains is paid. A seller may settle on chain before it answers, so a ' +
+    'paid call can take up to 5 minutes; if it fails after the payment was sent, the result carries ' +
+    'the signed authorization and how to check whether it was used: never pay again before that. ' +
+    'The URL and every redirect hop are SSRF-validated.',
   {
     url: z
       .string()
@@ -1379,14 +1456,33 @@ server.tool(
       // is kept now that signing succeeded — a later retry failure does not un-count the payment,
       // matching the prior commit-after-sign semantics).
 
-      // 3. Retry with payment header (client-side HTTP, 15s timeout, capped body). 2.22.0: a failure
+      // 3. Retry with payment header (client-side HTTP, time limit, capped body). 2.22.0: a failure
       // from here on is possibly paid (fundsMoved, not retryable) — a retry signs a second payment.
       const paid = await sendPaidRequest(
         safeUrl,
         { 'X-Payment': headerToSend, 'Payment-Signature': headerToSend },
         ssrfOpts(),
+        paidRequestTimeoutMs(opt.rawRequirement),
       );
-      if (paid.kind === 'possiblyPaid') return errorResult(paidRequestError(paid.error));
+      // What was signed, so that whoever gets the error can find out whether it was used.
+      const { from, to, value, nonce, validBefore } = signed.authorization ?? {};
+      const sent = {
+        authorization: serialize({
+          chain: optionChainId,
+          asset: opt.asset,
+          from,
+          to,
+          value,
+          nonce,
+          validBefore,
+        }),
+        check:
+          `Do not pay again before this is settled one way or the other. On chain ${optionChainId}, ` +
+          `authorizationState(${from}, ${nonce}) of the token contract ${opt.asset} answers true once ` +
+          `the payment was used, and a block explorer shows it as a token transfer from ${from} to ` +
+          `${to}. While it answers false, the payment can still go through until unix time ${validBefore}.`,
+      };
+      if (paid.kind === 'possiblyPaid') return errorResult(paidRequestError(paid.error), sent);
       const body = paid.body;
 
       if (paid.ok) {
@@ -1411,11 +1507,12 @@ server.tool(
       if (paid.status === 402) {
         // 2.20.0: a `settlement_pending` 402 (outcome unknown) becomes an error with
         // fundsMoved = true, which errorResult shows the agent: do not pay again.
-        return errorResult(settlementError402(body, signed.authorization?.validBefore));
+        return errorResult(settlementError402(body, validBefore), sent);
       }
       // 2.22.0: any other status after paying gives no verdict on the payment: possibly paid.
       return errorResult(
         new Ic402Error('http_error', `HTTP ${paid.status}: ${body.slice(0, 200)}`, undefined, true),
+        sent,
       );
     } catch (e) {
       return errorResult(e);
@@ -1779,9 +1876,10 @@ server.tool(
     'getJobStatus, getJob, getJobResult, getPolicyConfig), plus other methods named ' +
     'get*/list*/fetch*/is* whose names contain no state-changing keywords. Signing, admin, and ' +
     'other state-changing methods are rejected — use the dedicated tool instead. CAN MOVE FUNDS: ' +
-    'getContent / getAssetContent / getExternalContent called WITH a PaymentSignature settle a ' +
+    'getContent called WITH a PaymentSignature settles a ' +
     'payment from an ICRC-2 allowance the payer already granted — no spend cap and no ' +
-    'confirmation apply. Without a signature they only return the 402 challenge.',
+    'confirmation apply. Without a signature it only returns the 402 challenge. A value an earlier ' +
+    'tool returned (a content grant for getChunk or verifyGrant) can be passed on as it is.',
   {
     method: z
       .string()
@@ -1820,7 +1918,8 @@ server.tool(
     if (typeof actor[method] !== 'function') {
       throw new Error(`Unknown method "${method}" on canister ${cid}.`);
     }
-    const result = await actor[method](...(Array.isArray(parsedArgs) ? parsedArgs : [parsedArgs]));
+    const callArgs = reviveArgs(method, Array.isArray(parsedArgs) ? parsedArgs : [parsedArgs]);
+    const result = await actor[method](...callArgs);
 
     return textResult(serialize(result));
   },
@@ -1943,9 +2042,58 @@ adminTool(
   'claimJob',
   'Claim a pending marketplace job for the operator so its result can be worked and submitted. ' +
     'State-changing. DISABLED by default — fails unless the operator started the server with ' +
-    'IC402_MCP_ALLOW_ADMIN_TOOLS=1. Requires confirm:true. Follow with submit_job_result.',
+    'IC402_MCP_ALLOW_ADMIN_TOOLS=1. Requires confirm:true. Follow with submit_job_result. A job the ' +
+    'buyer paid on an EVM chain pays out only to an address registered with set_evm_payout.',
   'JSON array [jobId]: the job ID string to claim.',
-  'Claims a marketplace job for the operator.',
+  'Claims a marketplace job for the operator. If the buyer paid on an EVM chain, the operator is paid ' +
+    'only once set_evm_payout has registered an address.',
+);
+server.tool(
+  'set_evm_payout',
+  'Register the EVM address where the operator (the identity this server acts as) is paid for jobs ' +
+    'that buyers paid on an EVM chain. Without one those payouts are held. It REDIRECTS ' +
+    'EARNINGS: it replaces the address registered before, for every later payout on every chain. The ' +
+    'identity must already operate a registered service. DISABLED by default — fails unless the ' +
+    'operator started the server with IC402_MCP_ALLOW_ADMIN_TOOLS=1. Two-phase: confirm:false ' +
+    '(default) returns the address for review; re-invoke with confirm:true after the human approves ' +
+    'that address. Returns {status, address}.',
+  {
+    address: z
+      .string()
+      .regex(/^0x[0-9a-fA-F]{40}$/, 'Must be a 0x-prefixed 20-byte EVM address')
+      .describe(
+        'The payout address (0x + 40 hex chars), able to receive USDC on every chain sold on.',
+      ),
+    confirm: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Two-phase gate: false (default) returns the address without acting; true registers it. Only pass true after the human approves.',
+      ),
+  },
+  async ({ address, confirm }) => {
+    if (!isToolAllowed('set_evm_payout', allowDangerousTools, allowAdminTools)) {
+      return errorResult(new Error(toolDisabledText('set_evm_payout')));
+    }
+    const cid = targetCanister(undefined);
+    requireAgent();
+    const gate = requireConfirmation({
+      action: 'set_evm_payout',
+      confirm,
+      recipient: address,
+      note: 'Every later payout to this operator for a job paid on an EVM chain goes to the recipient address, instead of one registered before.',
+      confirmWith: { address },
+    });
+    if (gate) return gate;
+    try {
+      const result = (await actorFactory(cid).setEvmPayout(address)) as
+        { ok: null } | { err: string };
+      if ('err' in result) return errorResult(new Error(result.err));
+      return textResult({ status: 'ok', address });
+    } catch (e) {
+      return errorResult(e);
+    }
+  },
 );
 adminTool(
   'submit_job_result',
@@ -2003,7 +2151,7 @@ function printSecurityBanner(cfg: OperatorConfig, source: string | null): void {
   );
   L(`   allowDangerousTools    : ${cfg.allowDangerousTools}  (sign_typed_data / delete_content)`);
   L(
-    `   allowAdminTools        : ${cfg.allowAdminTools}  (register/enable service, claim/submit job, upload_content)`,
+    `   allowAdminTools        : ${cfg.allowAdminTools}  (register/enable service, set_evm_payout, claim/submit job, upload_content)`,
   );
   if (cfg.allowSecurityChanges || cfg.allowDangerousTools || cfg.allowAdminTools) {
     L(

@@ -195,7 +195,7 @@ citation set for every partial.
 | ICRC2_APPROVAL_BOUNDED_AND_SCOPED | ICP | Allowance = amount + buffer, spender = target canister | `client.ts:165-175,247-262,757-769` | enforced |
 | VERBATIM_ACCEPTED_CANNOT_ALTER_SIGNED_AUTH | EVM | Only unsigned `accepted` field rewritten post-sign | `evm.ts:133-149` | enforced |
 | REGISTER_AGENT_OPT_IN_CONFIRM_AND_FEE_CEILING | EVM | Gas-only tx, so the spend caps do not apply: off unless the operator enables admin tools, confirm-gated, and never offers more than 500 gwei per gas (2.33.0) | `guards.ts` ADMIN_TOOLS, `packages/client/src/evm.ts` registerAgent | enforced |
-| CONSERVATIVE_DEFAULT_CAPS | both | Defaults 1.00 / 5.00 USDC; unparseable ⇒ defaults | `index.ts:59-84`, `guards.ts:184-192` | enforced |
+| CONSERVATIVE_DEFAULT_CAPS | both | Defaults 1.00 / 5.00 USDC; a cap that is set but unparseable ⇒ the server does not start | `index.ts` `main`, `guards.ts` `resolveOperatorConfig` | enforced |
 | SPENT_COUNTER_SINGLE_WRITER_MONOTONE | both | sessionSpentAtomic written only by spendGuard/refundSpend | `index.ts:83-103` | enforced |
 | SESSION_SPEND_CAPPED_BY_CONFIRMED_DEPOSIT | both | Session ≤ confirmed deposit; remaining ≥0 | `Sessions.mo:704-705` | enforced |
 | SESSION_SPEND_COUNTED_EXACTLY_ONCE | both | Counted once at deposit; close doesn't re-charge | `index.ts:846-848` | enforced |

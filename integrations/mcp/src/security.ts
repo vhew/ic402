@@ -348,14 +348,39 @@ export type PaidRequestOutcome =
   | { kind: 'response'; status: number; ok: boolean; body: string }
   | { kind: 'possiblyPaid'; error: unknown };
 
-/** Send the paid request through safeFetch (15 s timeout, capped body); never throws. */
+const MIN_PAID_TIMEOUT_S = 120;
+const MAX_PAID_TIMEOUT_S = 300;
+
+/**
+ * How long to wait for the answer to a paid request: the `maxTimeoutSeconds` of the requirement that
+ * was paid, between 2 and 5 minutes. A seller settles on chain before it answers, which takes an
+ * ic402 canister at least six cross-subnet calls in a row, so the 15 s that suit a probe ended before
+ * a normal settle did: the payment moved and the answer was lost. After 5 minutes the signed payment
+ * has expired.
+ */
+export function paidRequestTimeoutMs(rawRequirement: string | undefined): number {
+  let asked: unknown;
+  try {
+    asked = JSON.parse(rawRequirement ?? '').maxTimeoutSeconds;
+  } catch {
+    asked = undefined;
+  }
+  const seconds = typeof asked === 'number' ? asked : MIN_PAID_TIMEOUT_S;
+  return Math.min(Math.max(seconds, MIN_PAID_TIMEOUT_S), MAX_PAID_TIMEOUT_S) * 1000;
+}
+
+/** Send the paid request through safeFetch (time limit, capped body); never throws. */
 export async function sendPaidRequest(
   raw: string,
   headers: Record<string, string>,
   opts: SafeFetchOptions,
+  timeoutMs: number,
 ): Promise<PaidRequestOutcome> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15_000);
+  const timeout = setTimeout(
+    () => controller.abort(new Error(`no answer within ${timeoutMs / 1000} s`)),
+    timeoutMs,
+  );
   try {
     const resp = await safeFetch(raw, { headers, signal: controller.signal }, opts);
     const body = await readTextCapped(resp);

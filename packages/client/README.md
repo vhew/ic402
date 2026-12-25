@@ -140,7 +140,7 @@ Returned by `openSession`:
 | `call(method, args)` | Invokes `actor[method](voucher, ...args)` — the signed voucher is prepended as the **first** argument. If the call throws (a lost answer), the canister may have counted its voucher or not; the session stays usable, and the next call finds out which. The call that threw may have been paid: repeating it pays again if so. |
 | `callForContent(method, args)` | Same, expecting a `ContentDelivery` result |
 | `close()` | Calls the canister's `endSession(id)`; returns the settlement `PaymentReceipt` (with `refunded`). A refusal is an `Ic402Error` of kind `settlement_failed` with the canister's answer in `detail`, and `fundsMoved` when the consumed part may have been paid already |
-| `recoverEscrow(amount?)` | After a `close()` whose refund failed ("recoverable by the payer via recoverEscrow"): moves the remainder from the session's escrow back to the payer and returns the ledger block index. The canister pays at most what it recorded as owed, less the ledger fee; `amount` asks for less. ICP sessions only |
+| `recoverEscrow(amount?)` | After a `close()` whose refund failed ("recoverable by the payer via recoverEscrow"): moves the remainder from the session's escrow back to the payer and returns the ledger block index. The canister pays at most what it recorded as owed, less the ledger fee; `amount` asks for less. If the ledger answers `InsufficientFunds` (possible for a session its controller resolved by force), pass the balance it names less one ledger fee. ICP sessions only |
 
 ### Fetching content
 

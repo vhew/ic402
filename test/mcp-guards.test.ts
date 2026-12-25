@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { HttpAgent } from '@icp-sdk/core/agent';
+import { IDL } from '@icp-sdk/core/candid';
+import { Principal } from '@icp-sdk/core/principal';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { Client } from '../integrations/mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { InMemoryTransport } from '../integrations/mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js';
@@ -46,11 +48,12 @@ vi.mock(
 vi.mock('@icp-sdk/core/agent', async (original) => ({
   ...(await original<typeof import('@icp-sdk/core/agent')>()),
   Actor: {
-    createActor: (_idl: unknown, opts: { canisterId: string; agent: unknown }) => {
+    createActor: (idl: unknown, opts: { canisterId: string; agent: unknown }) => {
       server.created.push(opts);
       const actor = server.actors[opts.canisterId];
       if (!actor) throw new Error(`no fake for canister ${opts.canisterId}`);
-      return actor;
+      // A function is given the interface the server declares: see `overCandid`.
+      return typeof actor === 'function' ? actor(idl) : actor;
     },
   },
 }));
@@ -175,9 +178,16 @@ describe('resolveOperatorConfig (operator config file + env; env wins; LLM canno
     expect(c.allowDangerousTools).toBe(false); // env '0' overrides file true
   });
 
-  it('falls back rather than throwing on an unparseable amount', () => {
-    const c = resolveOperatorConfig({ perCallMaxAtomic: 'not-a-number' }, {}, defaults);
-    expect(c.security.perCallMaxAtomic).toBe(1_000_000n);
+  // Fails on: a cap the operator set but mistyped replaced by the default, which may be looser.
+  it('throws on a cap it cannot read, naming where it was set', () => {
+    for (const bad of ['1,000', '0.5', '-1', '1e6', 'none', '', ' ']) {
+      expect(() => resolveOperatorConfig(null, { IC402_MCP_PER_CALL_MAX_ATOMIC: bad }, defaults))
+        // The value is quoted, so that an empty one shows.
+        .toThrow(`IC402_MCP_PER_CALL_MAX_ATOMIC is ${JSON.stringify(bad)}`);
+      expect(() => resolveOperatorConfig({ sessionMaxAtomic: bad }, {}, defaults)).toThrow(
+        `"sessionMaxAtomic" in the config file is ${JSON.stringify(bad)}`,
+      );
+    }
   });
 });
 
@@ -196,6 +206,8 @@ describe('isToolAllowed (S1/S9 + SEC-3: dangerous + admin tools default-denied)'
       'enable_service',
       'claim_job',
       'submit_job_result',
+      // Redirects what the operator earns.
+      'set_evm_payout',
       'upload_content',
       // The canister signs a transaction and pays its gas; no spend cap counts that.
       'register_agent',
@@ -251,6 +263,8 @@ describe('isCallMethodAllowed (C3: generic call is read-only)', () => {
     blocked('uploadContent'); // upload
     blocked('deleteContent'); // delete
     blocked('confirmJob'); // confirm
+    blocked('recoverEscrow');
+    blocked('setEvmPayout');
     blocked('sweepEvm'); // no block-substring? -> falls to prefix (not get/list/fetch/is) -> blocked
   });
 
@@ -482,6 +496,29 @@ describe('MCP server (index.ts over an in-memory transport)', () => {
       return answer;
     });
 
+  /**
+   * A fake reached as a real canister is: arguments and results pass through the Candid types the
+   * server declares, and `canister` answers in its own (`wire`) where the two may differ.
+   */
+  const overCandid =
+    (methods: Record<string, (...args: never[]) => unknown>, wire: Record<string, IDL.Type> = {}) =>
+    (idl: IDL.InterfaceFactory) => {
+      const declared = new Map(idl({ IDL })._fields as Array<[string, IDL.FuncClass]>);
+      return Object.fromEntries(
+        Object.entries(methods).map(([name, answer]) => {
+          const { argTypes, retTypes } = declared.get(name)!;
+          const send = async (...args: unknown[]) => {
+            const got = IDL.decode(argTypes, IDL.encode(argTypes, args));
+            const reply = IDL.encode(wire[name] ? [wire[name]] : retTypes, [
+              await answer(...(got as never[])),
+            ]);
+            return IDL.decode(retTypes, reply)[0];
+          };
+          return [name, send];
+        }),
+      );
+    };
+
   /** Start a fresh server with this operator environment; returns a caller that parses JSON results. */
   async function start(env: Record<string, string>, actors: Record<string, unknown>) {
     for (const k of Object.keys(process.env)) {
@@ -499,7 +536,8 @@ describe('MCP server (index.ts over an in-memory transport)', () => {
     await mcp.connect(mine);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const call = async (name: string, args: Record<string, unknown> = {}): Promise<any> => {
-      const res = await mcp.callTool({ name, arguments: args });
+      // Longer than the SDK's 60 s, as a client that calls fetch_x402 should be set.
+      const res = await mcp.callTool({ name, arguments: args }, undefined, { timeout: 600_000 });
       const text = (res.content as Array<{ text: string }>)[0].text;
       try {
         return JSON.parse(text);
@@ -519,6 +557,7 @@ describe('MCP server (index.ts over an in-memory transport)', () => {
     (await call('submit_request', { serviceId: 'svc' })).caps.sessionSpentAtomic;
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -800,6 +839,254 @@ describe('MCP server (index.ts over an in-memory transport)', () => {
     ]);
     expect(res.error.retryable).toBe(false);
     expect(res.error.message).toContain('until unix time 1893456000');
+    expect(res.check).toContain('Do not pay again'); // and what was signed, as after a timeout
+    expect(res.authorization).toMatchObject({ validBefore: '1893456000' });
     expect(await reserved(call)).toBe('10000');
+  });
+
+  // The ledger's own ApproveError on the wire. Fails on: the server's IDL declaring Err as anything
+  // else (the refusal then does not decode, and its reservation is kept for good).
+  it('reads a refused approve and releases its reservation', async () => {
+    const approveResult = IDL.Variant({
+      Ok: IDL.Nat,
+      Err: IDL.Variant({
+        GenericError: IDL.Record({ message: IDL.Text, error_code: IDL.Nat }),
+        TemporarilyUnavailable: IDL.Null,
+        Duplicate: IDL.Record({ duplicate_of: IDL.Nat }),
+        BadFee: IDL.Record({ expected_fee: IDL.Nat }),
+        AllowanceChanged: IDL.Record({ current_allowance: IDL.Nat }),
+        CreatedInFuture: IDL.Record({ ledger_time: IDL.Nat64 }),
+        TooOld: IDL.Null,
+        Expired: IDL.Record({ ledger_time: IDL.Nat64 }),
+        InsufficientFunds: IDL.Record({ balance: IDL.Nat }),
+      }),
+    });
+    for (const Err of [
+      { InsufficientFunds: { balance: 5n } },
+      { AllowanceChanged: { current_allowance: 5n } },
+      { GenericError: { message: 'm', error_code: 5n } },
+      { TooOld: null },
+    ]) {
+      const refusing = overCandid(
+        { icrc1_fee: () => 10_000n, icrc2_approve: () => ({ Err }) },
+        { icrc2_approve: approveResult },
+      );
+      const { call } = await start(OPERATOR, { [CANISTER]: canister(), [CKUSDC]: refusing });
+      await call('configure');
+      const res = await pay(call, 'submit_request', { serviceId: 'svc' });
+      expect(res.error.message).toContain(Object.keys(Err)[0]);
+      expect(await reserved(call)).toBe('0');
+    }
+  });
+
+  // A grant as `call` shows it, handed on. Fails on: a principal written as an object, or the grant
+  // passed to the canister as text (the principal, the times and the hmac then do not encode).
+  it('passes a content grant from one tool to the next', async () => {
+    const grant = {
+      grantId: 'g1',
+      contentRef: {
+        id: 'doc',
+        mimeType: ['text/plain'],
+        sizeBytes: [5n],
+        metadata: [[['k', '7']]],
+      },
+      grantee: Principal.fromText(CKBTC),
+      receiptId: '12',
+      issuedAt: 1n,
+      expiresAt: -2n,
+      hmac: new Uint8Array(32).fill(0x12), // in hex it looks like a number
+    };
+    const seen: unknown[] = [];
+    const chunks = [new TextEncoder().encode('hel'), new TextEncoder().encode('lo')];
+    const seller = overCandid({
+      getContent: () => ({
+        ok: {
+          grant,
+          delivery: { canisterQuery: { method: 'getChunk', chunkCount: 2n } },
+          settlementTxHash: [],
+        },
+      }),
+      getChunk: (got: unknown, i: bigint) => {
+        seen.push(got);
+        return [chunks[Number(i)]];
+      },
+      verifyGrant: (got: unknown) => {
+        seen.push(got);
+        return { ok: null };
+      },
+    });
+    const { call } = await start(OPERATOR, { [CANISTER]: seller });
+    await call('configure');
+    const bought = await call('call', { method: 'getContent', args: '["doc", []]' });
+    expect(bought.ok.grant.grantee).toBe(CKBTC);
+    const got = await call('fetch_content', { delivery: JSON.stringify(bought.ok) });
+    expect(got.content).toBe('hello');
+
+    const args = JSON.stringify([bought.ok.grant]);
+    expect(await call('call', { method: 'verifyGrant', args })).toEqual({ ok: null });
+    const [first] = JSON.parse(args);
+    await call('call', { method: 'getChunk', args: JSON.stringify([first, 1]) });
+    expect(seen).toHaveLength(4);
+    for (const g of seen) expect(g).toEqual(grant);
+  });
+
+  // After a restart no session is in memory, but its deposit is still in escrow. Fails on:
+  // close_session refusing an unknown id, or closing it without the human's confirmation.
+  it('closes a session it did not open, by its id', async () => {
+    const endSession = vi.fn(async (): Promise<unknown> => ({ ok: { id: 'r1', refunded: [7n] } }));
+    const { call } = await start(OPERATOR, { [CANISTER]: canister({ endSession }) });
+    await call('configure');
+    const proposed = await call('close_session', { sessionId: 'old' });
+    expect(proposed).toMatchObject({
+      status: 'confirmation_required',
+      proposal: { sessionId: 'old' },
+    });
+    expect(proposed.proposal.note).toContain('does not know the amounts');
+    expect(endSession).not.toHaveBeenCalled();
+    expect(await call('close_session', { sessionId: 'old', confirm: true })).toEqual({
+      id: 'r1',
+      refunded: ['7'],
+    });
+    expect(endSession).toHaveBeenCalledWith('old');
+
+    endSession.mockResolvedValue({ settlementPending: 'sent' });
+    expect((await call('close_session', { sessionId: 'old', confirm: true })).error).toMatchObject({
+      kind: 'settlement_failed',
+      retryable: false,
+      fundsMoved: true,
+    });
+  });
+
+  // Fails on: recover_escrow acting without a confirm, or counting what comes back as spent.
+  it('recovers a closed session after confirmation, to its own identity', async () => {
+    const recoverEscrow = vi.fn(async (): Promise<unknown> => ({ ok: 88n }));
+    const { call } = await start(OPERATOR, {
+      [CANISTER]: canister({ recoverEscrow }),
+      [CKUSDC]: ledger(),
+    });
+    const me = /identity: ([a-z0-9-]+)/.exec(await call('configure'))![1];
+    expect(await call('recover_escrow', { sessionId: 'old' })).toMatchObject({
+      status: 'confirmation_required',
+      proposal: { recipient: me },
+      confirmWith: { sessionId: 'old' },
+    });
+    expect(recoverEscrow).not.toHaveBeenCalled();
+    const recover = (args: Record<string, unknown>) =>
+      pay(call, 'recover_escrow', { sessionId: 'old', ...args });
+    expect(await recover({})).toEqual({ status: 'ok', sessionId: 'old', blockIndex: '88' });
+    await recover({ amount: '9' });
+    expect(recoverEscrow.mock.calls).toEqual([
+      ['old', 2n ** 64n - 1n],
+      ['old', 9n],
+    ]);
+    recoverEscrow.mockResolvedValue({ err: 'Nothing is owed on this session' });
+    const refused = await recover({});
+    expect(refused.error).toMatchObject({ kind: 'settlement_failed', retryable: false });
+    expect(refused.error.message).toContain('Nothing is owed');
+    expect(await reserved(call)).toBe('0');
+  });
+
+  // Fails on: the operator's earnings redirected without the opt-in or without a confirm.
+  it('set_evm_payout needs the operator opt-in, an address and a confirmation', async () => {
+    const setEvmPayout = vi.fn(async (): Promise<unknown> => ({ ok: null }));
+    const actors = { [CANISTER]: canister({ setEvmPayout }) };
+    const address = '0x' + 'Ab'.repeat(20);
+    const off = await start(OPERATOR, actors);
+    await off.call('configure');
+    const denied = await off.call('set_evm_payout', { address, confirm: true });
+    expect(denied.error.message).toContain('IC402_MCP_ALLOW_ADMIN_TOOLS');
+
+    const { call } = await start({ ...OPERATOR, IC402_MCP_ALLOW_ADMIN_TOOLS: '1' }, actors);
+    await call('configure');
+    expect(await call('set_evm_payout', { address: 'vitalik.eth', confirm: true })).toContain(
+      '20-byte EVM address',
+    );
+    expect(await call('set_evm_payout', { address })).toMatchObject({
+      status: 'confirmation_required',
+      proposal: { recipient: address },
+    });
+    expect(setEvmPayout).not.toHaveBeenCalled();
+    expect(await pay(call, 'set_evm_payout', { address })).toEqual({ status: 'ok', address });
+    expect(setEvmPayout.mock.calls).toEqual([[address]]);
+    setEvmPayout.mockResolvedValue({ err: 'not an operator' });
+    expect((await pay(call, 'set_evm_payout', { address })).error.message).toBe('not an operator');
+  });
+
+  // The seller settles on chain before it answers. Fails on: a time limit shorter than that (the
+  // payment moves and its answer is lost), one the challenge does not set, or a failure that does not
+  // say which authorization is out.
+  it('fetch_x402 waits for a settle, and reports the authorization when no answer comes', async () => {
+    const usdc = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
+    const authorization = {
+      from: '0x' + '11'.repeat(20),
+      to: '0x' + '22'.repeat(20),
+      value: 10_000n,
+      validAfter: 0n,
+      validBefore: 1893456000n,
+      nonce: '0x' + '44'.repeat(32),
+      signature: '0x' + '55'.repeat(65),
+    };
+    const paidAfter = async (seconds: number, maxTimeoutSeconds: number | undefined) => {
+      const accepts = [
+        {
+          network: 'eip155:84532',
+          payTo: authorization.to,
+          asset: usdc,
+          amount: '10000',
+          maxTimeoutSeconds,
+        },
+      ];
+      vi.stubGlobal('fetch', (_url: string, init?: RequestInit) => {
+        if (!new Headers(init?.headers).has('X-Payment')) {
+          return Promise.resolve(new Response(JSON.stringify({ accepts }), { status: 402 }));
+        }
+        return new Promise<Response>((answer, fail) => {
+          setTimeout(() => answer(new Response('the goods')), seconds * 1000);
+          init!.signal!.addEventListener('abort', () => fail(init!.signal!.reason));
+        });
+      });
+      const signX402Payment = async () => ({
+        ok: { header: btoa('{}'), paidAmount: 10_000n, authorization },
+      });
+      const { call } = await start(OPERATOR, { [CANISTER]: canister({ signX402Payment }) });
+      await call('configure');
+      const url = 'https://8.8.8.8/paid';
+      const { confirmWith } = await call('fetch_x402', { url });
+      vi.useFakeTimers();
+      const paid = call('fetch_x402', { url, ...confirmWith, confirm: true });
+      await vi.advanceTimersByTimeAsync(400_000);
+      const res = await paid;
+      vi.useRealTimers();
+      return JSON.stringify(res);
+    };
+    for (const [seconds, asked] of [
+      [30, undefined], // as an ic402 canister settles
+      [110, 60],
+      [250, 280],
+    ] as Array<[number, number | undefined]>) {
+      expect(await paidAfter(seconds, asked), `${seconds} s, asked ${asked}`).toContain(
+        'the goods',
+      );
+    }
+    for (const [seconds, asked, limit] of [
+      [130, 60, 120],
+      [310, 86_400, 300],
+    ]) {
+      const res = JSON.parse(await paidAfter(seconds, asked));
+      expect(res.error).toMatchObject({ retryable: false, fundsMoved: true });
+      expect(res.error.message).toContain(`no answer within ${limit} s`);
+      const { signature: _s, validAfter: _v, ...told } = authorization;
+      expect(res.authorization).toEqual({
+        ...told,
+        chain: 84532,
+        asset: usdc,
+        value: '10000',
+        validBefore: '1893456000',
+      });
+      expect(res.check).toContain(
+        `authorizationState(${authorization.from}, ${authorization.nonce})`,
+      );
+      expect(res.check).toContain('Do not pay again');
+    }
   });
 });

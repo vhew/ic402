@@ -100,7 +100,7 @@ With no PEM the server makes a fresh key at startup and acts as that **ephemeral
 never acts as the anonymous principal, which everyone without an identity shares. The key exists
 only in the server process: it is not written to disk or logged (only its principal is), and it is
 gone when the server stops. **After a restart the server cannot use or close the sessions it opened,
-nor move tokens the old principal holds.** Close sessions before stopping the server, and send that
+nor move tokens the old principal holds** (with a PEM it can still close them by id). Close sessions before stopping the server, and send that
 principal no tokens. `configure` and the startup banner say when the identity is ephemeral. Set
 `ICP_IDENTITY_PEM` for anything that must outlive the process, for ICP payments (they need a funded
 account), and for controller-gated tools.
@@ -130,9 +130,10 @@ environment variables — both inputs the LLM cannot influence**. Precedence is:
 
 > built-in defaults  <  config file  <  env vars  (env wins)
 
-A config file is loaded from `--config <path>` or `IC402_MCP_CONFIG`. Unparseable amount values
-fall back to the lower-precedence source rather than crashing the server (`resolveOperatorConfig`
-in `guards.ts`).
+A config file is loaded from `--config <path>` or `IC402_MCP_CONFIG`. A spend cap that is set but
+cannot be read (`1,000`, `0.5`, an empty string) stops the server at startup with an error naming the
+setting; a fallback could be looser than the limit you meant (`resolveOperatorConfig` in
+`guards.ts`).
 
 #### Environment flags
 
@@ -149,7 +150,7 @@ in `guards.ts`).
 | `IC402_MCP_AUTO_PAYMENT` | `autoPayment` | Allow paid endpoints to auto-approve/pay. Default `false`. |
 | `IC402_MCP_ALLOW_SECURITY_CHANGES` | `allowSecurityChanges` | If set, the LLM may retune caps / `localDev` / `autoPayment` and change the canister / host / identity / ledger via the `configure` tool (and a per-call `canisterId`). Default `false`. |
 | `IC402_MCP_ALLOW_DANGEROUS_TOOLS` | `allowDangerousTools` | If set, enables the default-denied dangerous tools `sign_typed_data` and `delete_content`. Default `false`. |
-| `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | If set, enables the default-denied state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `upload_content`, `register_agent`). Default `false` (SEC-3). |
+| `IC402_MCP_ALLOW_ADMIN_TOOLS` | `allowAdminTools` | If set, enables the default-denied state-changing admin tools (`register_service`, `enable_service`, `claim_job`, `submit_job_result`, `set_evm_payout`, `upload_content`, `register_agent`). Default `false` (SEC-3). |
 
 Booleans are true when the value is exactly `"1"` or `"true"`. Amounts are parsed as
 non-negative integer **strings** (a JS number that has already lost precision is rejected — see
@@ -165,8 +166,10 @@ controller-gated set).
 
 - **`call`** — a generic escape hatch for **allowlisted** read methods on the canister. Signing
   and admin methods are blocked here; use the dedicated tool instead. **Exception:**
-  `getContent` / `getAssetContent` / `getExternalContent` called *with* a PaymentSignature settle
+  `getContent` called *with* a PaymentSignature settles
   a payment from an ICRC-2 allowance the payer already granted — no spend cap, no confirmation.
+  Arguments follow the method's Candid types: a value a tool returned (a principal as text, an
+  amount as a decimal string, bytes as hex) can be passed on as it is, a content grant for example.
   The allowlist and blocklist are detailed under
   [The `call` allowlist & blocklist](#the-call-allowlist--blocklist).
 - **`list_services`** — list available paid services from the canister.
@@ -193,10 +196,15 @@ amount / recipient / asset / chain; for an ICP payment `asset` is the ledger it 
   `confirmWith`) — the re-probe is refused if the server's terms changed. Pays only USDC on the
   supported chains (`X402_USDC_BY_CHAIN` in `@ic402/client`): the cheapest USDC option on the
   requested chain, whatever else the server offers there. SSRF-guarded on the URL and every
-  redirect hop (literal host + DNS), with a capped body read. A failure after the paid request
-  is sent (network error, the 15 s timeout, an oversized body, a non-402 status) is reported
-  with `fundsMoved`: the payment may have settled, so do not pay again. A 402 answer to the paid
-  request is never retryable, and the error says until when the signed payment can still settle.
+  redirect hop (literal host + DNS), with a capped body read. The paid request waits as long as the
+  requirement's `maxTimeoutSeconds` says, between 2 and 5 minutes, because a seller may settle on
+  chain before it answers. **Set your MCP client's own tool timeout above 5 minutes** (many default
+  to 60 s): a client that gives up first loses the answer to a payment that was made. A failure
+  after the paid request is sent (network error, the time limit, an oversized body, a non-402
+  status) is reported with `fundsMoved`: the payment may have settled, so do not pay again. A 402
+  answer to the paid request is never retryable, and the error says until when the signed payment
+  can still settle. Each of these failures also carries `authorization` (chain, asset, from, to,
+  value, nonce, validBefore) and `check`, which says how to find out on chain whether it was used.
 - **`fetch_content`** — fetch content from a `ContentDelivery` response. Supports `inline`,
   `httpUrl` (SSRF-guarded `safeFetch`), `assetCanister` (validated canister id + URL-API origin),
   and `canisterQuery` (restricted to the `getChunk` / `getContent` query methods).
@@ -213,7 +221,13 @@ amount / recipient / asset / chain; for an ICP payment `asset` is the ledger it 
   including `maxDeposit`, so it never pays a fresh `suggestedDeposit` the human did not see.
 - **`close_session`** — settle the consumed amount on-chain and refund the remainder; returns a
   payment receipt. Requires `confirm:true` (the consumed amount was already counted at deposit
-  time, so it is not re-charged against the cap).
+  time, so it is not re-charged against the cap). It also takes the id of a session this process did
+  not open, such as one opened before a restart, while the server acts as the identity that opened
+  it; the proposal then cannot show the amounts.
+- **`recover_escrow`** — after a `close_session` whose refund failed ("recoverable by the payer via
+  recoverEscrow"): return the remainder from the session's escrow to the identity the server acts as.
+  Requires `confirm:true`. Nothing is counted against the caps: the canister pays the payer only, and
+  at most what it recorded as owed. ICP sessions only.
 - **`submit_request`** — submit a paid service request. If the service demands payment, the
   operator must have opted into `autoPayment` and set `IC402_MCP_LEDGER` (otherwise the result is
   `payment_required`, naming what is missing) *and* the caller must pass `confirm:true` after
@@ -233,9 +247,9 @@ amount / recipient / asset / chain; for an ICP payment `asset` is the ledger it 
   counts, so it is off unless the operator sets `IC402_MCP_ALLOW_ADMIN_TOOLS=1`, and confirm-gated.
   A custom `rpcUrl` is SSRF-validated, and a registration never offers more than 500 gwei per gas.
 
-### State-changing / signing tools (the 7 operator tools)
+### State-changing / signing tools (the 8 operator tools)
 
-Registered via `adminTool(...)`, each binds a **fixed** controller-gated canister method (the LLM
+Registered via `adminTool(...)` (`set_evm_payout` on its own), each binds a **fixed** controller-gated canister method (the LLM
 cannot choose the method) and requires `confirm:true`:
 
 | Tool | Canister method | Notes |
@@ -246,6 +260,7 @@ cannot choose the method) and requires `confirm:true`:
 | `enable_service` | `enableService` | Enable a registered service so it can accept paid requests. |
 | `claim_job` | `claimJob` | Operator claims a pending marketplace job. |
 | `submit_job_result` | `submitJobResult` | Operator submits a job result (+ optional proof) for verification + settlement. |
+| `set_evm_payout` | `setEvmPayout` | Operator registers the address its EVM-paid jobs pay out to. Without one those payouts are held. Takes `address` instead of `args`, and shows it for confirmation. |
 | `sign_typed_data` | `signTypedData` | Sign arbitrary EIP-712 typed data with the canister tECDSA key. **DEFAULT-DENIED** — generic signing primitive. |
 
 **Default-denied tools (operator opt-in required).** Two categories throw unless the operator
@@ -256,6 +271,7 @@ enables them at startup — a prompt-injected LLM must not reach them via an in-
   Enable with `IC402_MCP_ALLOW_DANGEROUS_TOOLS=1`.
 - **State-changing admin tools (SEC-3)** — `register_service`, `enable_service`, `claim_job`,
   `submit_job_result`, `upload_content` mutate the canister and drive the value-moving job lifecycle;
+  `set_evm_payout` redirects what the operator earns;
   `register_agent` has the canister sign a transaction and pay its gas.
   Enable with `IC402_MCP_ALLOW_ADMIN_TOOLS=1`.
 
@@ -334,9 +350,8 @@ redirect-safe `safeFetch` (both in `security.ts`):
 ### The `call` allowlist & blocklist
 
 The generic `call` tool is restricted to read methods by `isCallMethodAllowed` in `guards.ts`
-(the get-prefix fallback admits the dual-mode `getContent` / `getAssetContent` /
-`getExternalContent`, which settle a payment when passed a PaymentSignature — see the tool
-description):
+(the get-prefix fallback admits the dual-mode `getContent`, which settles a payment when passed a
+PaymentSignature — see the tool description):
 
 1. **Curated read-only allowlist (authoritative):** `listContent`, `getChunk`, `getAgentCard`,
    `getAgentId`, `verifyGrant`, `listServices`, `getJobStatus`, `getJob`, `getJobResult`,
