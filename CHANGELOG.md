@@ -1,5 +1,107 @@
 # Changelog
 
+## v2.34.0 — 2026-12-25
+
+**For everyone who upgrades a canister that moves money, and for clients that pay over HTTP.** It finishes
+the work left over from our audit of 2.30.0. There is no known loss and no advisory in it.
+
+- **Pause before an upgrade.** One switch stops new money from moving on both rails, and the canister
+  tells you when nothing is moving any more.
+- **A lost answer no longer loses the purchase.** When the HTTP gateway gives up before a payment
+  settles, the client sends the same payment again and gets what it bought, charged once.
+- **EVM buyers can confirm, dispute and read a job with their wallet.**
+- **Stored files up to the largest chunk can be read.** Before, a buyer could pay for a chunk of 1.5 MB
+  that no query could decrypt.
+
+In the library: no stored-state change (`STABLE_SCHEMA_VERSION` stays 1), and no public function lost or
+changed a parameter. It upgrades in place from 2.33.1, 2.32.0 and earlier. The upgrade *to* 2.34.0 cannot
+use the new pause, because the version you leave does not have it: use the old procedure once
+(`docs/recovery-runbook.md` §5).
+
+**These changes are the most likely to be noticed:**
+
+| Who | What now happens | What to do |
+|---|---|---|
+| Anyone who builds a canister with `wasm-opt -O` | The IC can refuse the module as "too complex" when all start-up code ends up in one function. Our example did at 245 kB | Add `--one-caller-inline-max-function-size=2000`, and install the built module on a local replica first (`docs/production-readiness.md`) |
+| Payers who open an ICP session | A deposit of one ledger fee or less is refused with `#depositBelowMinimum`: it could never leave the escrow again | Deposit more than one fee |
+| Marketplaces (`ServiceRegistry`) | Job payouts on ICP send the `ledgerFee` you configured instead of letting the ledger choose. If yours is not the ledger's fee, the ledger refuses them and nothing moves | Check that `ledgerFee` is the ledger's `icrc1_fee` |
+| Canisters with `ecdsaKeyName` | EVM payment options are left out of a 402 until the canister's EVM address is known, seconds after a first install | Nothing |
+| Operators who upgrade | `Gateway.pauseMoney`, then wait for `moneyMovesInFlight` to be 0 | `docs/upgrade-safety.md`, "Before every upgrade" |
+| Callers of `fetchX402` and `fetch_x402` | A payment without an answer is sent again after 5, 15 and 30 seconds, so an error can take about 50 seconds longer | `resendAfterMs: []` sends once (SDK) |
+
+A canister that uses only ICP sessions and `settle` makes no new call to another canister, except that
+the read of its random seed is now tried again until it works.
+
+### Library: before an upgrade, and after something went wrong
+
+- **`pauseMoney(on)` and `moneyMovesInFlight()`** on `Gateway` and `ServiceRegistry`. While paused, new
+  charges, session opens, closes, recoveries and job payouts are refused before anything is sent, and the
+  sweeps skip their work. What already runs finishes. The operator's own calls (`reconcileSession`,
+  `reconcileEvmDeposit`, `sweepIcp`) still work. An upgrade ends the pause.
+- **`unfinishedSessions()` and `unconfirmedCharges()`** list what an operator has to look at: sessions that
+  have not ended or still owe their payer, and EVM payments that were sent but got no receipt.
+- **`sweepIcp`** moves ICP-ledger funds by hand, from the canister's account or from the escrow of an ended
+  session that owes its payer nothing. There was no way to do this before; EVM had `sweepEvm`.
+- **An authorization the token reports as used is never answered "failed, pay again".** After an upgrade
+  the canister does not remember a payment that had settled, and a payer who believed that answer paid
+  twice. It is now `#settlementPending`.
+- **Setup is tried again until it works.** One failed call at the first start left a canister without its
+  random seed, its EVM address or its content key until the next upgrade.
+- **An ICP deposit refused for the limit on concurrent sessions, whose refund then failed,** was stuck in an
+  escrow that no record named. It now leaves a closed session, and the payer calls `recoverEscrow`.
+
+### Library: payments over HTTP
+
+- **`Gateway.settledReceipt(sig)`** gives the receipt when a payment that settled arrives again, for an
+  hour. Use it in your paid routes, as the example does; it binds what it hands over to the URL.
+- **The answer to a payment that is still pending names its transaction** (`Gateway.paymentTx`), so that
+  the payer can look it up.
+- `HttpHandler.httpErrorWithSettlement` sends an error with the settlement header, for a payment that
+  went through when the content is gone.
+
+### Library: jobs bought from an EVM address
+
+- **Buyers sign EIP-712 typed data to confirm, to dispute and to read the result**
+  (`buyerActionDigest`, `getJobResultEvm`), which wallets can do. The raw signature of 2.22.0 still works.
+  With `ServiceRegistry.setEvmBuyerConfirm(true)`, `#BuyerConfirm` services accept EVM buyers again.
+- **`Gateway.admitSignatureCheck()`** limits disputes separately from payments and without the cycle floor,
+  so that a flood of payments cannot stop a buyer from disputing in time.
+
+### Library: other changes
+
+- **The content cipher is our own code** (`ChunkCipher.mo`), about 35 times cheaper than
+  `mo:chacha`: 0.72B instructions to decrypt a chunk of 1.5 MB (a query may use 5B). It reads and writes the same bytes, so stored content needs no conversion. The
+  `chacha` package is no longer a dependency.
+- **USDC on OP Sepolia and Ethereum Sepolia is signed under the name its contract has**, "USDC".
+  Payments there failed on chain with the name "USD Coin".
+
+### `@ic402/client` and `@ic402/mcp`
+
+- **The same payment is sent again after a lost answer**, never a new one. `fetchX402` returns the signed
+  payment with its error and `resendX402` goes on with it. The next `fetch_x402` call for a URL sends the
+  payment that is still open, without a new signature or confirmation.
+- **The right requirement is paid**: the one on the configured network and in the configured ledger's
+  token, not the first one listed. Without one, the call is refused before any approval.
+- **A session survives a lost answer.** The next call sends the same voucher again.
+- **`recoverEscrow`, and closing a session by its id after a restart**, in both packages.
+- **`buyerActionTypedData`, `confirmJobEvm`, `disputeJobEvm`, `getJobResultEvm`** for EVM buyers.
+- `usdcDomain` takes the token name and version the seller advertises. `createEvmClient` refuses redirects.
+- MCP: every failure after signing says how to check on chain whether the payment was used;
+  `fetch_x402` waits 2 to 5 minutes; principals are shown as text and read back; `set_evm_payout` (admin);
+  the server does not start with a spend cap it cannot read.
+- The IDL no longer declares two methods that no canister has, and has the ones that were missing. CI
+  compares it with the example.
+
+### Example
+
+- `pauseMoney`, `moneyInFlight`, `listUnfinishedSessions`, `listUnconfirmedCharges`, `sweepIcp` and
+  `getJobResultEvm`. The paid routes hand over again what a payment bought.
+
+### Releases
+
+- The release workflow keeps each publishing credential in its own job, pins what it runs, and refuses a
+  tag that is not the tested tip of `master` with matching versions and a section in this file.
+
 ## v2.33.1 — 2026-12-25
 
 The v2.33.0 tag was never published: its release job stopped before the first upload. v2.33.1 is the same

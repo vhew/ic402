@@ -5,7 +5,10 @@ chains via tECDSA) on behalf of canisters and AI agents. Security is the product
 file states the current remediation posture, what is and is not yet production-ready, the
 threat models we design against, and how to report a vulnerability.
 
-> **Current release: v2.33.1, a security release.** Upgrade the canister library and the MCP server. It
+> **Current release: v2.34.0.** A pause before upgrades, tools for an operator to see and finish what
+> was interrupted, and delivery of a purchase whose answer was lost. No advisory.
+>
+> **v2.33.1** was a security release. Upgrade the canister library and the MCP server. It
 > limits how often EVM sessions are opened (one could be opened and closed for free at the canister's
 > cost), refuses an EVM payment for a job whose buyer could not dispute it, and holds payouts after a
 > snapshot of the canister was loaded, which paid people twice. Two advisories (library
@@ -101,7 +104,8 @@ threat models we design against, and how to report a vulnerability.
 
 | Version | Supported | Notes |
 |---|:--:|---|
-| 2.33.x | ✅ | Current. |
+| 2.34.x | ✅ | Current. |
+| 2.33.x | ✅ | Superseded by 2.34.0. No advisory. |
 | 2.32.x | ⚠️ | Superseded; upgrade to 2.33.1. EVM sessions can be opened and closed for free at the canister's cost, and a canister restored from a snapshot pays again what it has paid (high, GHSA-vjw5-5m6f-6r28). |
 | 2.31.x | ⚠️ | Superseded; upgrade to 2.33.1. As 2.32.x. |
 | 2.30.x | ⚠️ | Superseded; upgrade to 2.33.1. As 2.32.x. Affected by both 2.31.0 advisories: the npm packages pay without a limit from the caller (critical, GHSA-jg78-96p3-72cw), and in the library a payer can name the price on a facilitator route and paid responses can be cached for others (high, GHSA-w2fg-m9xr-625r). |
