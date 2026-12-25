@@ -109,7 +109,7 @@ await suite("MoneyOps", func() : async () {
 await suite("Gateway.pauseMoney", func() : async () {
 
   await test("a charge is refused before anything is sent, and the same payment settles after the pause", func() : async () {
-    // Mutations: drop the check in settle; or take the nonce before it.
+    // Mutations: drop the check in settle, settleFrom or settleToSplit; or take the nonce before it.
     await ledger.script(0, 10, false, false);
     let g = gateway();
     let sig = payment(g);
@@ -117,6 +117,8 @@ await suite("Gateway.pauseMoney", func() : async () {
     assert g.moneyPaused();
     assert (await g.settle(sig, ?5_000)) == #settlementFailed(MoneyOps.PAUSED_PAYMENT);
     assert (await g.settleFrom(payerP, sig, ?5_000)) == #settlementFailed(MoneyOps.PAUSED_PAYMENT);
+    let evm = { sig with network = "eip155:8453" };
+    assert (await g.settleToSplit(evm, ?5_000, { finder = "0x2222222222222222222222222222222222222222"; finderShareBps = 100 })) == #settlementFailed(MoneyOps.PAUSED_PAYMENT);
     assert (await ledger.pulls()) == 0;
     // The text is what tells a client it may send this payment again (example: settlement_retry).
     assert Text.contains(MoneyOps.PAUSED_PAYMENT, #text "retry this same payment");
@@ -144,7 +146,7 @@ await suite("Gateway.pauseMoney", func() : async () {
 
   await test("an open, a close, the sweep and a recovery move nothing and change nothing; a reconcile still works", func() : async () {
     // Mutations: drop the check in openSession, closeSessionInternal, sweepExpiredSessions or
-    // recoverEscrow; leave a session the sweep had marked #expired; or refuse the reconcile.
+    // recoverEscrow(Receipt); leave a session the sweep had marked #expired; or refuse the reconcile.
     await ledger.script(0, 10, false, false);
     let g = gateway();
     load(g, [session("live", #open, 1_000, null), session("idle", #open, 0, ?1), session("parked", #closing, 1_000, null)]);
@@ -158,6 +160,7 @@ await suite("Gateway.pauseMoney", func() : async () {
     assert (await g.forceCloseSession("live")) == #settlementFailed(MoneyOps.PAUSED_PAYOUT);
     assert (await g.closeExpiredSessions()).size() == 0;
     assert refusedWith(await g.recoverEscrow(payerP, ledger, "live", 1), MoneyOps.PAUSED_PAYOUT);
+    switch (await g.recoverEscrowReceipt(payerP, ledger, "live", 1)) { case (#err(e)) { assert e == MoneyOps.PAUSED_PAYOUT }; case (#ok(_)) { assert false } };
     assert status(g, "live") == #open;
     assert status(g, "idle") == #open;
     // The escrow is empty, so the settle of the parked session had landed.
@@ -169,6 +172,8 @@ await suite("Gateway.pauseMoney", func() : async () {
     g.pauseMoney(false);
     assert (await g.closeExpiredSessions()).size() == 1;
     assert status(g, "idle") == #closed;
+    switch (await g.closeSession(payerP, "live")) { case (#ok(_)) {}; case (_) { assert false } };
+    assert g.moneyMovesInFlight() == 0; // Mutation: a close that is never counted down
   });
 
   await test("a pause that begins during the sweep leaves the sessions it had not reached open", func() : async () {

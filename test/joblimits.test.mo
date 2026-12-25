@@ -97,6 +97,9 @@ await suite("a buyer paying from an EVM address", func() : async () {
     let reg = mk(delivered, rails);
     assert reg.disputeJobEvm("job-1", EvmUtils.hexToBytes(DISPUTE), "") == #ok;
     assert reg.getJobStatus("job-1") == ?#Disputed;
+    let onTestnet = mk(delivered, ?[("job-1", { network = "eip155:84532"; token = "0xaa" })]);
+    assert refusedWith(onTestnet.disputeJobEvm("job-1", EvmUtils.hexToBytes(DISPUTE), ""), "does not authorize");
+    assert onTestnet.disputeJobEvm("job-1", EvmUtils.hexToBytes(DISPUTE_ON_84532), "") == #ok;
     // Not a job paid on an EVM chain: there is nothing to sign.
     assert mk(delivered, null).buyerActionDigest("dispute", "job-1") == null;
   });
