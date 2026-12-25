@@ -56,7 +56,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22 # floating, as in ci.yml (was 22.12.0, two years of patches behind)
+          node-version: 26 # floating, as in ci.yml
       - uses: caffeinelabs/setup-mops@v1 # moved from ZenVoich/setup-mops (same commit)
         with:
           mops-version: 3.9.0 # PINNED — see the note on ci.yml's first setup-mops step
