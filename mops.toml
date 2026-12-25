@@ -36,4 +36,7 @@ sha3 = "0.1.1"
 # been upgraded with a build from moc 2.2.1 or later, upgrading it to a build from moc 2.2.0 or
 # earlier is refused (CHANGELOG, "moc 2.3.1").
 moc = "2.3.1"
-wasmtime = "50.0.0"
+# Runs the eight tests marked `// @testmode wasi`. mops fails a test on any byte wasmtime writes to
+# stderr, so a release that deprecates one of the flags mops passes turns every wasi test red:
+# run `mops test` on the new version before moving this pin.
+wasmtime = "52.0.1"
