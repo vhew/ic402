@@ -99,6 +99,14 @@ suite("Gateway.runMaintenance", func() {
     assert not r.more;
   });
 
+  // A host calls it inside another message when it is low on cycles (2.34.1).
+  test("stopTimers with nothing armed, and twice, does nothing", func() {
+    let gate = Gateway.Gateway(config, owner);
+    gate.stopTimers();
+    gate.stopTimers();
+    assert not gate.maintenanceTimerArmed() and not gate.sessionExpiryTimerArmed();
+  });
+
   // One map over the cap at a time, so `more` is pinned to each map's own result.
   test("daily spend: stops at the cap (10,000 per call) and says more; the next call finishes", func() {
     assert Gateway.maintenanceCapPerMap == 10_000;

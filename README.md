@@ -237,6 +237,7 @@ The replica-backed suites return early (green) when their fixture isn't reachabl
 | `issueGrant(...)` / `verifyGrant(caller, grant)` | HMAC access grants (non-transferable — `caller` must equal `grant.grantee`). No grant verifies until `initHmacSeed` has run, and `issueGrant` traps until then or for a content id with a `|` in it: check `grantsReady()` and the id **before** you settle, or the payer is charged and gets a trap |
 | `startTimers<system>()` | Start background timers (session expiry is **self-arming**: it runs only while a session is not yet `#closed` and disarms itself, so an idle canister burns no per-tick cycles — see [costs §5](docs/costs-and-rails.md#5-fixed-idle-cost-recurring-timers)) |
 | `startTimersWith<system>({ hourlyGc })` | 2.19.0: `startTimers` with the hourly policy/grant clean-up optional. With `hourlyGc = false` the host **must** call `runMaintenance()` at least daily |
+| `stopTimers()` | 2.34.1: cancel every timer of the gateway and arm none until the next `startTimers` or `startTimersWith`, whatever finishes meanwhile. For a host that stops its timers when it is low on cycles; open sessions do not expire until the next start. A start replaces the timers of an earlier one, so call it once after a stop, not at every wake. `ContentStore` has its own. [More](docs/costs-and-rails.md#5-fixed-idle-cost-recurring-timers). Restrict to controllers |
 | `runMaintenance()` | 2.19.0: the hourly clean-up, run by the host — synchronous, at most 10,000 removals per map per call, `more = true` to call again |
 | `setEvmSessionLimits({ reopenDelaySeconds; maxPerHour })` / `evmSessionLimits()` | 2.33.0: how long an address waits after closing an EVM session before it can open another (default 600 seconds, up to a day; 0 for no wait), and how many EVM sessions the canister opens in any hour (default `?30`; `null` for no limit, `?0` for no EVM sessions). A refused open charges nothing. Transient: set it at init. Restrict to controllers |
 | `setFreezingReserve(cycles)` | 2.33.0: cycles the freezing threshold keeps the canister from spending, added to every cycle floor ([costs §2](docs/costs-and-rails.md)). Transient: set it at init. Restrict to controllers |
@@ -337,6 +338,7 @@ switch (await gate.settleFrom(msg.caller, sig, ?charge)) {
 | Method | Description |
 |--------|-------------|
 | `startTimers<system>()` | Seed the encryption key from canister randomness (call once after deploy) |
+| `stopTimers()` | 2.34.1: cancel the seeding until the next `startTimers` |
 | `initExternalSeed(seed)` | Manually seed the key (alternative to `startTimers`) |
 | `put(id, mimeType, data)` | Encrypt + store |
 | `get(id)` | Decrypt + retrieve |

@@ -344,6 +344,8 @@ jobs:
         run: bash scripts/setup-ledger-faults.sh
       - name: Ledger-faults suite (fixture-enforced)
         run: IC402_REQUIRE_LEDGER_FAULTS=1 pnpm exec vitest run test/ledger-faults.test.ts
+      - name: The host can stop the library's timers
+        run: bash scripts/test-timers.sh
 
   # Keep example/example.did in sync with example/main.mo — a drifted .did ships a stale Candid
   # interface (and the @ic402/client + MCP IDL are mirrored from it). Regenerate and fail on a diff.

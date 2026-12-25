@@ -1584,6 +1584,8 @@ module {
     // entry point is synchronous and therefore cannot arm a timer — see its own note.
     var expiryIdlePollSeconds : Nat = 0;
     var expiryFastMode : Bool = false;
+    // 2.34.1: set by stopExpiryTimer. armExpiryAt, the only place that arms, does nothing meanwhile.
+    var expiryStopped : Bool = false;
 
     /// Whether the expiry sweep is currently armed. Read it to confirm an idle canister really
     /// has stopped ticking (and, on a busy one, that expiry is actually scheduled).
@@ -1612,10 +1614,12 @@ module {
     // can tell "idle poll that just found work" from "already sweeping".
     func armExpiryAt<system>(seconds : Nat, fast : Bool) {
       cancelExpiryTimer();
+      if (expiryStopped) return;
       expiryFastMode := fast;
       expiryTimer := ?Timer.recurringTimer<system>(
         #seconds seconds,
         func() : async () {
+          if (expiryStopped) return; // stopped after this tick was sent, before it ran
           // `await*`, not `await closeExpiredSessions()`: a call to a local `async` function is a
           // message the canister sends itself, and every message pays the base fee (2.17.5).
           let _results = await* sweepExpiredSessions();
@@ -1647,6 +1651,20 @@ module {
     public func armExpiryTimer<system>() {
       if (expiryTimer != null and expiryFastMode) return;
       armExpiryAt<system>(expiryIntervalSeconds, true);
+    };
+
+    /// Arm the sweep anew, also after stopExpiryTimer, and when the host cancelled its timer by id (it
+    /// then still counts as armed here, and armExpiryTimer would leave it dead). Gateway.startTimers.
+    public func startExpiryTimer<system>() {
+      expiryStopped := false;
+      armExpiryAt<system>(expiryIntervalSeconds, true);
+    };
+
+    /// Cancel the sweep, and arm none before startExpiryTimer, whatever creates a session meanwhile.
+    /// Gateway.stopTimers.
+    public func stopExpiryTimer() {
+      expiryStopped := true;
+      cancelExpiryTimer();
     };
 
     /// Set the sweep cadence in seconds (default 60), applied immediately if armed. Expiry

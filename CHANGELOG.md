@@ -1,5 +1,22 @@
 # Changelog
 
+## v2.34.1 — 2026-12-25
+
+**For hosts that stop their timers when the canister is low on cycles.** Others can take it at any time.
+No stored-state change (`STABLE_SCHEMA_VERSION` stays 1), and no public function lost or changed a
+parameter. `@ic402/client` and `@ic402/mcp` are the same as in 2.34.0 but for the version.
+
+- **A host can stop the library's timers.** `Gateway.stopTimers()` cancels the session sweep, the hourly
+  clean-up and the two install steps (the random seed and the EVM address), and the gateway arms none
+  until the next `startTimers` or `startTimersWith`. `ContentStore.stopTimers()` does the same for its
+  seed. 2.34.0 tries the install steps until they work, and a host that cancels its timers when it is low
+  on cycles could not end that: a read that was out at that moment set the next timer when it failed.
+- **A start replaces the timers of an earlier start.** Before, a second start added a second chain of
+  tries and a second hourly clean-up. And after a host had cancelled the timers by their ids, a start did
+  not arm the session sweep again, so that open sessions did not expire until the next upgrade (or call
+  of `setSessionExpiryIntervalSeconds`). Start once at init and once after a stop, not at every wake:
+  each start begins the intervals anew.
+
 ## v2.34.0 — 2026-12-25
 
 **For everyone who upgrades a canister that moves money, and for clients that pay over HTTP.** It finishes
