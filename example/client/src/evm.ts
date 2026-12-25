@@ -47,6 +47,10 @@ export interface Eip712Domain {
   verifyingContract: string;
 }
 
+/** The EIP-712 name of a chain's USDC: "USDC" on Base, OP and Ethereum Sepolia, else "USD Coin". */
+export const usdcName = (chainId: number): string =>
+  [84532, 11155420, 11155111].includes(chainId) ? 'USDC' : 'USD Coin';
+
 /** The six fields of an EIP-3009 TransferWithAuthorization. */
 export interface TransferAuthorization {
   from: string;

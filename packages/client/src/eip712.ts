@@ -4,11 +4,20 @@
 /// for EIP-3009 USDC transfers. Works with any EIP-712 signer
 /// (viem, ethers, MetaMask, etc.).
 
-/** EIP-712 domain for USDC contracts (Circle FiatTokenV2). */
-export function usdcDomain(chainId: number, tokenAddress: string) {
+/**
+ * EIP-712 domain for USDC contracts (Circle FiatTokenV2). Pass the `tokenName` and `tokenVersion` the
+ * payment requirement advertises (over HTTP: `extra.name`, `extra.version`): USDC signs as "USDC" on
+ * Base Sepolia, OP Sepolia and Ethereum Sepolia, and a signature under another name is refused.
+ */
+export function usdcDomain(
+  chainId: number,
+  tokenAddress: string,
+  tokenName = 'USD Coin',
+  tokenVersion = '2',
+) {
   return {
-    name: 'USD Coin' as const,
-    version: '2' as const,
+    name: tokenName,
+    version: tokenVersion,
     chainId,
     verifyingContract: tokenAddress as `0x${string}`,
   };
