@@ -6,8 +6,9 @@
 /// So the operator pauses, waits until none is running, and only then stops the canister.
 module {
 
-  /// The refusal of a charge or a session open while paused.
-  public let PAUSED_PAYMENT : Text = "Payments are paused for an upgrade of this canister. Nothing was sent or charged; retry this same payment shortly.";
+  /// The refusal of a charge or a session open while paused. It speaks of this attempt only: a payment
+  /// that settled before the last upgrade, or on the ICP rail, is not remembered.
+  public let PAUSED_PAYMENT : Text = "Payments are paused for an upgrade of this canister. This attempt sent and charged nothing; retry this same payment shortly. If an earlier attempt got no answer, check that one before paying anew.";
 
   /// The answer while paused to a payment of which an earlier attempt was sent, or is still running.
   public let PAUSED_EARLIER_ATTEMPT : Text = "An earlier attempt at this payment was sent or is still being settled: do NOT pay again. Payments are paused for an upgrade of this canister. Wait for that attempt's result, or look the payment up on chain (on the ledger, for ICP) before paying anew.";

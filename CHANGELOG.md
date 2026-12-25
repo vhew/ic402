@@ -79,7 +79,8 @@ the read of its random seed is now tried again until it works.
 
 - **The same payment is sent again after a lost answer**, never a new one. `fetchX402` returns the signed
   payment with its error and `resendX402` goes on with it. The next `fetch_x402` call for a URL sends the
-  payment that is still open, without a new signature or confirmation.
+  payment that is still open, without a new signature or confirmation. A confirmation is good for one
+  payment: the same `confirm: true` call signs nothing again once that payment has ended.
 - **The right requirement is paid**: the one on the configured network and in the configured ledger's
   token, not the first one listed. Without one, the call is refused before any approval.
 - **A session survives a lost answer.** The next call sends the same voucher again.

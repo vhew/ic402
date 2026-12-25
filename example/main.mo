@@ -406,7 +406,7 @@ persistent actor KnowledgeBase {
   // 2.26.0: the paid routes' answer below the cycle floor (Gateway.cyclesBelowFloor; for EVM
   // payments, the EVM floor in paymentBelowFloor). Nothing is checked or charged, so a flood of
   // payments cannot run the canister toward its freezing threshold.
-  let LOW_CYCLES = "The canister is low on cycles, so it is not taking payments right now. Nothing was charged; try again later.";
+  let LOW_CYCLES = "The canister is low on cycles, so it is not taking payments right now. This request charged nothing. If you sent this payment before, do not pay again: send it again later.";
 
   // The floor for a payment this message is about to settle or open a session with. An EVM
   // (eip155:*) payment must also clear the sender's inbound reserve, plus the cycles each local
@@ -572,7 +572,7 @@ persistent actor KnowledgeBase {
       };
     };
     // A payment that already bought this URL is served below without a settle, so nothing that can
-    // refuse a new payment ("Nothing was charged") may answer it.
+    // refuse a new payment may answer it.
     let already = paidBefore(sig, request.url);
     // Every paid route below goes on to settle, so an EVM payment is held to the EVM floor too.
     if (already == null and paymentBelowFloor(sig.network, #settle)) { return Http.httpError(503, LOW_CYCLES) };

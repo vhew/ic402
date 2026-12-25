@@ -205,7 +205,9 @@ amount / recipient / asset / chain; for an ICP payment `asset` is the ledger it 
   `url` and `chainId`**: it sends the same payment again, with or without `confirm`, and nothing new is
   signed, counted or confirmed. The server remembers a payment until its content was handed over, until
   the seller refused it after it expired, or for an hour, and only in memory: a restart forgets it, and
-  the next call then proposes a new payment. With 100 such payments open it signs no more. A failure
+  the next call then proposes a new payment. A confirmation is good for one payment: the same
+  `confirm:true` call, repeated after that, gets a proposal. With 100 such payments open it signs no
+  more. A failure
   after the paid request is sent (network error, the time limit, an oversized body, a non-402
   status) is reported with `fundsMoved`: the payment may have settled, so do not pay again. A 402
   answer to the paid request is never retryable, and the error says until when the signed payment

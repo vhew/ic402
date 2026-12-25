@@ -844,9 +844,10 @@ emptied.
    - *A payment for a job:* the job is gone, whether or not it was delivered. Pay the operator or repay
      the buyer: `sweepEvm`, or `sweepIcp` from `#main`. New jobs use the same ids again,
      so tell buyers to forget the old one.
-6. `resumePayouts` on both, and `setEvmDrainMode(false)`. If the snapshot was taken while money was
-   paused (step 1 of §5), the canister came back paused: `pauseMoney(false)`, and check that
-   `moneyInFlight().paused` is `false`. The sweeps then pay what is still owed. A job that reads `#Settling` still waits for `resolveJob` (§6).
+6. `resumePayouts` on both, and `setEvmDrainMode(false)`, `pauseMoney(false)`. Do the last even if you did not
+   pause in step 1: a snapshot taken while money was paused (step 1 of §5) comes back paused. Check that
+   `moneyInFlight().paused` is `false`. The sweeps then pay what is still owed. A job that reads
+   `#Settling` still waits for `resolveJob` (§6).
 
 **Do not upgrade in between.** An upgrade forgets the hold. For 30 days after the load the new code finds
 the load again and holds again (after an upgrade in that time, call `resumePayouts` once more); later

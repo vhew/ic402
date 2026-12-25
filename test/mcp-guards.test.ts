@@ -1322,11 +1322,69 @@ describe('MCP server (index.ts over an in-memory transport)', () => {
       expect(s.paid).toHaveLength(3);
     });
 
+    // Fails on: an old confirm:true call that signs again once its payment is no longer open: handed
+    // over, given up after an hour, or refused and expired; or on a server that never proposed it.
+    it('and a confirmation is good for one payment', async () => {
+      const ends: Array<[Answer[], number]> = [
+        [[content], 0],
+        [[{ status: 500 }], 3_700],
+        [[...Array(4).fill({ status: 503 }), refused], 300],
+      ];
+      for (const [answers, seconds] of ends) {
+        const s = await shop(answers);
+        await s.buy();
+        await vi.advanceTimersByTimeAsync(seconds * SECOND);
+        if (seconds === 300) expect((await s.buy()).check).toContain('asks for a new payment');
+        const repeated = await s.buy();
+        expect(repeated.status).toBe('confirmation_required');
+        expect(repeated.proposal.note).toContain('NOT signed');
+        expect(s.sign).toHaveBeenCalledOnce();
+        expect(await reserved(s.call)).toBe('10000');
+        // That was a proposal, so a confirmation of it counts.
+        await s.buy();
+        expect(s.sign).toHaveBeenCalledTimes(2);
+        vi.useRealTimers();
+      }
+
+      const s = await shop([content]);
+      const unproposed = { ...s.confirmed, url: `${url}/other` };
+      expect((await s.result(s.call('fetch_x402', unproposed))).status).toBe(
+        'confirmation_required',
+      );
+      expect(s.sign).not.toHaveBeenCalled();
+    });
+
+    // Fails on: a fragment, which is never sent, taken for another purchase.
+    it('whatever the fragment of the URL', async () => {
+      const s = await shop([{ status: 500 }]);
+      await s.buy();
+      expect((await s.again({ url: `${url}#top` })).error.kind).toBe('http_error');
+      expect(s.paid.map((p) => p.url)).toEqual([url, url]);
+      expect(s.sign).toHaveBeenCalledOnce();
+    });
+
+    // Fails on: a payment forgotten at the hour while a send of it is under way (another call then has
+    // a second one signed).
+    it('also past the hour while it is being sent', async () => {
+      const s = await shop([{ status: 500 }, { ...content, after: 60 }]);
+      await s.buy(); // takes 60 s
+      await vi.advanceTimersByTimeAsync(3_530 * SECOND);
+      const sending = s.call('fetch_x402', { url });
+      await vi.advanceTimersByTimeAsync(30 * SECOND);
+      const [first, second] = await Promise.all([s.result(sending), s.again()]);
+      expect(first.body).toBe('the goods');
+      expect(second.body).toBe('the goods');
+      expect(s.paid).toHaveLength(2);
+    });
+
     // Fails on: no bound, or one that forgets a payment to make room.
     it('and signs no more once 100 are open', async () => {
       const s = await shop([{ status: 500 }]);
-      const buy = (n: number) =>
-        s.result(s.call('fetch_x402', { ...s.confirmed, url: `${url}/${n}` }), 0);
+      const buy = async (n: number) => {
+        const to = `${url}/${n}`;
+        await s.result(s.call('fetch_x402', { url: to }), 0); // the proposal, or the open payment
+        return s.result(s.call('fetch_x402', { ...s.confirmed, url: to }), 0);
+      };
       for (let n = 0; n < 100; n++) expect((await buy(n)).error.kind).toBe('http_error');
       expect((await buy(100)).error.message).toContain('Nothing was signed');
       expect(s.sign).toHaveBeenCalledTimes(100);

@@ -180,10 +180,27 @@ const signingPayments = new Set<string>();
 /** An ic402 canister hands over what a payment bought for an hour (Gateway.settledReceipt). */
 const OPEN_PAYMENT_MS = 3_600_000;
 const MAX_OPEN_PAYMENTS = 100;
+/**
+ * The payments proposed and not signed since, by key. A confirmation is good for one signature: the
+ * same confirm:true call, repeated once its payment is no longer open, gets a new proposal.
+ */
+const proposedPayments = new Set<string>();
+const MAX_PROPOSED_PAYMENTS = 1_000;
+
+function noteProposal(key: string): void {
+  proposedPayments.delete(key); // to the end: the oldest goes first
+  proposedPayments.add(key);
+  if (proposedPayments.size > MAX_PROPOSED_PAYMENTS) {
+    for (const oldest of proposedPayments) {
+      proposedPayments.delete(oldest);
+      break;
+    }
+  }
+}
 
 function openPayment(key: string): OpenPayment | undefined {
-  for (const [k, { signedAt }] of openPayments) {
-    if (Date.now() - signedAt > OPEN_PAYMENT_MS) openPayments.delete(k);
+  for (const [k, { signedAt, sending }] of openPayments) {
+    if (!sending && Date.now() - signedAt > OPEN_PAYMENT_MS) openPayments.delete(k);
   }
   return openPayments.get(key);
 }
@@ -1430,6 +1447,7 @@ server.tool(
     } catch (e) {
       return errorResult(e);
     }
+    target.hash = ''; // never sent, so it does not make another purchase
     const safeUrl = target.toString();
     // Before anything that can fail or sign: a payment already out for this URL goes first.
     const key = JSON.stringify([cid, safeUrl, chainId]);
@@ -1508,14 +1526,21 @@ server.tool(
       // C2 + H13: cap + confirmation gate BEFORE signing. The canister signs
       // from its own EVM address, so an attacker-chosen recipient/amount must
       // be capped and explicitly confirmed by the human.
+      const confirmed = confirm && proposedPayments.has(key);
       const gate = requireConfirmation({
         action: 'fetch_x402',
-        confirm,
+        confirm: confirmed,
         amountAtomic: opt.amount,
         recipient: opt.recipient,
         asset: opt.asset,
         chain: optionChainId,
-        note: `Signing an x402 payment for ${safeUrl}`,
+        note:
+          `Signing an x402 payment for ${safeUrl}` +
+          (confirm && !confirmed
+            ? '. NOT signed: a confirmation is good for one payment that this server proposed, and ' +
+              'that one was signed already, or the server restarted. If you may have paid for this ' +
+              'before, check that first.'
+            : ''),
         confirmWith: {
           url,
           chainId,
@@ -1525,10 +1550,14 @@ server.tool(
           chain: optionChainId,
         },
       });
-      if (gate) return gate;
+      if (gate) {
+        noteProposal(key);
+        return gate;
+      }
 
       // 2. Sign via canister (direct actor call)
       const actor = actorFactory(cid);
+      proposedPayments.delete(key);
       signingPayments.add(key);
       let signResult: Record<string, unknown>;
       try {

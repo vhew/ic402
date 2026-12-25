@@ -997,7 +997,8 @@ module {
 
     /// The result of a job for its EVM buyer, on a "read" signature (buyerActionDigest). Whoever holds
     /// that signature can read it, and it does not run out. null in the states in which getJobResult
-    /// gives none (nothing submitted yet, disputed, refunded). Synchronous: serve it as a query.
+    /// gives none: nothing submitted yet, disputed, refunded, expired, and #Settling, which an unconfirmed
+    /// payout can hold for long. Synchronous: serve it as a query.
     public func getJobResultEvm(jobId : Text, signature : [Nat8]) : { #ok : ?Blob; #err : Text } {
       let ?job = jobs.get(jobId) else return #err("Job not found");
       if (not authorizeEvmBuyer(job, "read", jobId, signature)) {
