@@ -143,6 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash scripts/check-patch-patterns.sh
+      - run: bash scripts/patch-local.sh --self-test
       # The session-expiry sweep DISARMS itself when no session state remains, which is only safe
       # while every session-creating path arms it back. A missed arm site is silent (sessions
       # never expire) and cannot be unit-tested — `mops test` has no timer system API — so the
@@ -192,6 +193,7 @@ jobs:
       # The check must still refuse what it exists to refuse on this moc and binaryen: the same
       # module optimized without --disable-compact-imports, and a function over the budget.
       - run: bash scripts/build-example.sh --self-test
+      - run: bash scripts/fetch-binaryen.sh --self-test
 
   # B4: the integration suite (test/integration.test.ts, 60 cases) exercises the canister
   # END-TO-END, but every case is gated `if (skip) return` and SILENTLY PASSES (counts as passed,
