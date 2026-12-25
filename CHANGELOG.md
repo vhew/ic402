@@ -4,10 +4,28 @@
 
 Follow-ups to 2.30.0's known residuals: the example now applies the EVM floor, and a CI gate
 narrows the depth residual (it checks the source text, so it narrows it rather than closing it).
-No library code changes: one doc comment in `Gateway.mo`.
+In the library one string changes, an RPC provider URL (first entry below), plus one doc comment
+in `Gateway.mo`. Two dead RPC defaults are replaced in the client.
 
 ### Fixed
 
+- **Avalanche mainnet: the third RPC provider had stopped resolving.** `EvmRpc.rpcServices(43114)`
+  listed `https://avax.meowrpc.com`, whose host no longer resolves (probed 2026-12-24;
+  DefiLlama/chainlist#3249 reported it in 2026-10). ic402 queries all three providers and needs
+  two to agree, so with one gone every Avalanche mainnet read and send needed both remaining
+  providers to answer and agree: one of them failing parked the payment (it failed closed; no
+  funds were at risk). The third provider is now `https://avalanche-mainnet.gateway.tenderly.co`.
+  - **A library source change, one string.** No type, Candid or stored-state change. The
+    provider table is static, so a canister gets the fix when it is upgraded to a build with
+    this version.
+  - Compared directly, it agrees with PublicNode on every receipt and block field the library's
+    types carry, and on a nonce, a fee history and a 500-block log read. That log read is why it
+    is not `avalanche.drpc.org`: the free dRPC endpoints and `api.avax.network` refuse more than
+    100 blocks, so two providers could never have agreed on it. Consensus through the EVM RPC
+    canister on mainnet was not exercised.
+  - A test pins both Avalanche lists, and `scripts/probe-evm-rpc-providers.sh`, in the
+    pre-release checklist, asks every provider in the table for its chain id. Nothing contacted
+    them before.
 - **`@ic402/client`: the default RPC for Ethereum mainnet and for Sepolia had stopped answering.**
   `https://eth.llamarpc.com` returns HTTP 525 and `https://rpc.sepolia.org` returns 404 (probed
   2026-12-24; upstream has reported both for a long time: dfinity/evm-rpc-canister#660,
